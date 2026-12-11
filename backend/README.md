@@ -14,6 +14,14 @@ The **single, centralized backend** for Campus Learning Companion. Both the [das
 
 Uses its own `.env` (see `.env.example` once added). Keep secrets out of version control.
 
+## Getting Started
+
+```bash
+cp .env.example .env
+npm install
+npm run dev
+```
+
 ## Status
 
-🚧 To be initialized by mentors. Keep the implementation clean and modular.
+Scaffolding initialized (Node.js + Express + ES Modules). Module routes, models, and services are structural placeholders ready for implementation.
