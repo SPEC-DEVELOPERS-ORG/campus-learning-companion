@@ -14,6 +14,16 @@ It has its **own environment configuration** and connects to the shared [backend
 
 Uses its own `.env` pointing at the shared backend's API base URL.
 
+## Getting Started
+
+```bash
+cp .env.example .env
+npm install
+npm run dev
+```
+
+Runs on `http://localhost:5174` by default.
+
 ## Status
 
-🚧 To be initialized by mentors.
+Scaffolding initialized (React + Vite) for Admin and Moderator workflows. Feature modules are structural placeholders ready for implementation.
