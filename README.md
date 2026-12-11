@@ -17,7 +17,20 @@ Campus Learning Companion helps students stay organized and learn more effective
 
 ## Getting Started
 
-Setup and usage instructions will be added as the project evolves.
+1. Copy `.env.example` to `.env` inside `backend/`, `frontend/`, and `dashboard/`.
+2. Install dependencies in each application:
+   ```bash
+   npm install
+   npm --prefix backend install
+   npm --prefix frontend install
+   npm --prefix dashboard install
+   ```
+3. Run each application in development mode:
+   ```bash
+   npm run dev:backend
+   npm run dev:frontend
+   npm run dev:dashboard
+   ```
 
 ## Maintained by
 
