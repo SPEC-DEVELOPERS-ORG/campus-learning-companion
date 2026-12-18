@@ -120,4 +120,104 @@ describe('api request', () => {
     await expect(api.get('/users/me')).rejects.toMatchObject({ status: 401 });
     expect(getAccessToken()).toBeNull();
   });
+
+  it('does not retry when refresh returns no token', async () => {
+    setAccessToken('expired-token');
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ success: false, message: 'Unauthorized' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    configureAuth({
+      refresh: async () => null,
+    });
+
+    await expect(api.get('/users/me')).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it('retries only once when the retried request is still unauthorized', async () => {
+    setAccessToken('expired-token');
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ success: false, message: 'Unauthorized' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const refresh = vi.fn(async () => {
+      setAccessToken('new-token');
+      return 'new-token';
+    });
+    configureAuth({ refresh });
+
+    await expect(api.get('/users/me')).rejects.toMatchObject({ status: 401 });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares a single refresh for concurrent 401 responses', async () => {
+    setAccessToken('expired-token');
+
+    let fetchCount = 0;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, options) => {
+      fetchCount += 1;
+      const auth = options.headers.get('Authorization');
+
+      if (auth === 'Bearer expired-token') {
+        return new Response(JSON.stringify({ success: false, message: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      return new Response(JSON.stringify({ success: true, data: { ok: true, n: fetchCount } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    let resolveRefresh;
+    const refresh = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+    configureAuth({ refresh });
+
+    const p1 = api.get('/one');
+    const p2 = api.get('/two');
+
+    // Let both requests hit the initial 401 and start refresh.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    setAccessToken('new-token');
+    resolveRefresh('new-token');
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.data.ok).toBe(true);
+    expect(r2.data.ok).toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    // 2 initial 401s + 2 retries = 4 calls.
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('omits Authorization header when no token is present', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await api.get('/public');
+    const [, options] = fetchMock.mock.calls[0];
+    expect(options.headers.get('Authorization')).toBeNull();
+  });
 });

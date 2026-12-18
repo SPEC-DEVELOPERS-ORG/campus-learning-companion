@@ -97,10 +97,14 @@ async function attemptRefresh() {
       .then((result) => {
         // Contract TBD: refresh handler should return the new access token string (or null).
         // We only store it when explicitly returned; we do not guess response shapes.
-        if (typeof result === 'string' && result) {
+        if (typeof result === 'string' && result.length > 0) {
           setAccessToken(result);
+          return true;
         }
-        return true;
+
+        // No token was produced. Treat as not refreshed so callers do not retry in a loop.
+        clearAccessToken();
+        return false;
       })
       .catch(() => {
         clearAccessToken();
