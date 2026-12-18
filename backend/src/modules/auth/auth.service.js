@@ -454,6 +454,60 @@ export async function verifyAccessToken(token) {
 }
 
 /**
+ * Get current authenticated user profile.
+ *
+ * @param {string} userId - User ObjectId from verified access token
+ * @returns {Promise<Object>} User profile
+ * @throws {AppError} 404 - If user not found
+ *
+ * SECURITY:
+ * - Only returns data for the authenticated user (from token)
+ * - Uses getAuthProfile() method which includes all profile fields
+ */
+export async function getCurrentUser(userId) {
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  return user.getAuthProfile();
+}
+
+/**
+ * Update current authenticated user profile.
+ *
+ * @param {string} userId - User ObjectId from verified access token
+ * @param {Object} updates - Profile updates
+ * @param {string} [updates.fullName] - New full name
+ * @param {boolean} [updates.profileVisibility] - New visibility setting
+ * @returns {Promise<Object>} Updated user profile
+ * @throws {AppError} 404 - If user not found
+ *
+ * SECURITY:
+ * - Only allows updating own profile (userId from token)
+ * - Only allows updating fullName and profileVisibility
+ * - Cannot change email, password, role, or universityId through this endpoint
+ */
+export async function updateProfile(userId, updates) {
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  // Apply allowed updates
+  if (updates.fullName !== undefined) {
+    user.fullName = updates.fullName;
+  }
+  if (updates.profileVisibility !== undefined) {
+    user.profileVisibility = updates.profileVisibility;
+  }
+
+  await user.save();
+
+  return user.getAuthProfile();
+}
+
+/**
  * Parse JWT expiry string to milliseconds.
  * Supports formats: '15m', '7d', '1h', '30s'
  *
