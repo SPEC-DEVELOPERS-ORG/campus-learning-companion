@@ -298,17 +298,27 @@ export async function logout(token) {
  * @param {string} data.email - User email
  * @param {string} data.universityId - University ObjectId
  * @returns {Promise<{ user: Object, resetToken: string }>}
- * @throws {AppError} 404 - If user not found
  *
  * SECURITY:
  * - Token stored as SHA-256 hash
  * - Return raw token to caller (for email sending)
  * - Token expires in 1 hour
+ * - Returns success for non-existent users to prevent user enumeration
  */
 export async function forgotPassword({ email, universityId }) {
   const user = await User.findOne({ email, universityId }).select('+passwordResetToken +passwordResetExpires');
+  
+  // Always return success to prevent user enumeration attacks
   if (!user) {
-    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+    // Return mock data with same structure to prevent timing attacks
+    return {
+      user: {
+        id: null,
+        email: email,
+        fullName: 'User',
+      },
+      resetToken: crypto.randomBytes(32).toString('hex'), // Generate but don't store
+    };
   }
 
   // Generate password reset token

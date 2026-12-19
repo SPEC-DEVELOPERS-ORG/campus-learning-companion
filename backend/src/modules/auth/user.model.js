@@ -255,7 +255,7 @@ userSchema.methods.getPublicProfile = function () {
  */
 userSchema.methods.getAuthProfile = function () {
   return {
-    _id: this._id,
+    id: this._id,
     fullName: this.fullName,
     email: this.email,
     role: this.role,
