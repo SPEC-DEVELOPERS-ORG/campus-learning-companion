@@ -14,6 +14,178 @@ function mapDuplicateError(err, code, message) {
   return err;
 }
 
+const TRANSACTION_UNSUPPORTED_CODE_NAMES = new Set([
+  'TransactionNotSupported',
+  'TransactionUnsupported',
+  'OperationNotSupportedInTransaction',
+]);
+
+function hasMongoLabel(err, label) {
+  if (!err) {
+    return false;
+  }
+  if (typeof err.hasErrorLabel === 'function' && err.hasErrorLabel(label)) {
+    return true;
+  }
+  return Array.isArray(err.errorLabels) && err.errorLabels.includes(label);
+}
+
+function isTransactionUnsupportedError(err) {
+  if (!err) {
+    return false;
+  }
+  const message = typeof err.message === 'string' ? err.message : '';
+  const codeName = typeof err.codeName === 'string' ? err.codeName : '';
+  if (TRANSACTION_UNSUPPORTED_CODE_NAMES.has(codeName)) {
+    return true;
+  }
+  if (!/transaction/i.test(message) && !/transaction/i.test(codeName)) {
+    return false;
+  }
+  return /(?:not supported|unsupported|only allowed on a replica set|replica set member|requires? a replica set|sharded cluster|mongos|does not support)/i.test(
+    `${message} ${codeName}`
+  );
+}
+
+function isTransientTransactionError(err) {
+  if (!err) {
+    return false;
+  }
+  return (
+    hasMongoLabel(err, 'TransientTransactionError') ||
+    err.code === 112 ||
+    err.codeName === 'WriteConflict'
+  );
+}
+
+function isMongoDatabaseError(err) {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const name = err.name || err.constructor?.name || '';
+  if (name.startsWith('Mongo') || name === 'MongooseServerSelectionError') {
+    return true;
+  }
+  if (
+    Array.isArray(err.errorLabels) &&
+    err.errorLabels.some(
+      (label) =>
+        label === 'TransientTransactionError' ||
+        label === 'UnknownTransactionCommitResult'
+    )
+  ) {
+    return true;
+  }
+  return (
+    name === 'MongooseError' &&
+    /buffering timed out|connection|disconnected|topology|server selection/i.test(
+      err.message || ''
+    )
+  );
+}
+
+function mapTermWriteError(err, duplicateCode, duplicateMessage) {
+  if (err instanceof AppError) {
+    return err;
+  }
+
+  const duplicate = mapDuplicateError(err, duplicateCode, duplicateMessage);
+  if (duplicate !== err) {
+    return duplicate;
+  }
+
+  if (err && err.name === 'ValidationError') {
+    const paths = Object.keys(err.errors || {});
+    const dateRelated =
+      paths.some((path) => path === 'startDate' || path === 'endDate') ||
+      /startDate|endDate|earlier|valid date/i.test(err.message || '');
+    if (dateRelated) {
+      return new AppError(
+        'startDate must be earlier than endDate',
+        HTTP_STATUS.BAD_REQUEST,
+        'INVALID_DATE_RANGE'
+      );
+    }
+    return new AppError('Term validation failed', HTTP_STATUS.BAD_REQUEST, 'VALIDATION_ERROR');
+  }
+
+  if (err && err.name === 'CastError') {
+    if (
+      err.path === 'startDate' ||
+      err.path === 'endDate' ||
+      /startDate|endDate/.test(err.message || '')
+    ) {
+      return new AppError(
+        'startDate must be earlier than endDate',
+        HTTP_STATUS.BAD_REQUEST,
+        'INVALID_DATE_RANGE'
+      );
+    }
+    return new AppError('Invalid term data', HTTP_STATUS.BAD_REQUEST, 'VALIDATION_ERROR');
+  }
+
+  if (isTransactionUnsupportedError(err)) {
+    return new AppError(
+      'Term transactions are not supported by the configured database topology',
+      503,
+      'TRANSACTIONS_UNAVAILABLE'
+    );
+  }
+
+  if (isTransientTransactionError(err)) {
+    return new AppError(
+      'Database transaction could not be completed due to concurrent activity. Please retry.',
+      HTTP_STATUS.CONFLICT,
+      'TRANSACTION_CONFLICT'
+    );
+  }
+
+  if (isMongoDatabaseError(err)) {
+    return new AppError(
+      'Database operation could not be completed. Please retry.',
+      503,
+      'DATABASE_UNAVAILABLE'
+    );
+  }
+
+  return err;
+}
+
+function assertValidTermDateRange(startDate, endDate) {
+  const start = new Date(startDate);
+  const end = new Date(endDate);
+  if (
+    Number.isNaN(start.getTime()) ||
+    Number.isNaN(end.getTime()) ||
+    start >= end
+  ) {
+    throw new AppError(
+      'startDate must be earlier than endDate',
+      HTTP_STATUS.BAD_REQUEST,
+      'INVALID_DATE_RANGE'
+    );
+  }
+}
+
+/**
+ * Run a current-term mutation in a MongoDB transaction using the existing
+ * Mongoose connection/model infrastructure. This requires a replica-set or
+ * sharded-cluster deployment; standalone MongoDB cannot run multi-document
+ * transactions.
+ */
+async function runInTransaction(TermModel, work) {
+  const session = await TermModel.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await work(session);
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
+
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -356,31 +528,38 @@ export function createAcademicService(deps = {}) {
     },
 
     async createTerm(payload, universityId) {
-      if (payload.startDate >= payload.endDate) {
-        throw new AppError(
-          'startDate must be earlier than endDate',
-          HTTP_STATUS.BAD_REQUEST,
-          'INVALID_DATE_RANGE'
-        );
-      }
+      assertValidTermDateRange(payload.startDate, payload.endDate);
 
-      // Note: Without a confirmed MongoDB replica-set, we unset any existing current term
-      // first; the partial unique index { universityId: 1, isCurrent: 1 } prevents two
-      // concurrent requests from both setting isCurrent: true.
-      if (payload.isCurrent) {
-        await models.Term.updateMany(
-          { universityId, isCurrent: true },
-          { $set: { isCurrent: false } }
-        );
-      }
-
-      try {
-        return await models.Term.create({
+      const createRecord = async (session) => {
+        const data = {
           ...payload,
           universityId,
-        });
+        };
+        if (session) {
+          // Mongoose requires the array form when passing options to Model.create().
+          const [created] = await models.Term.create([data], { session });
+          return created;
+        }
+        return models.Term.create(data);
+      };
+
+      try {
+        if (payload.isCurrent) {
+          // Demotion and creation must commit or abort together. This requires
+          // a transaction-capable MongoDB deployment (replica set/sharded cluster).
+          return await runInTransaction(models.Term, async (session) => {
+            await models.Term.updateMany(
+              { universityId, isCurrent: true },
+              { $set: { isCurrent: false }, $inc: { __v: 1 } },
+              { session }
+            );
+            return createRecord(session);
+          });
+        }
+
+        return await createRecord(null);
       } catch (err) {
-        throw mapDuplicateError(
+        throw mapTermWriteError(
           err,
           'CURRENT_TERM_CONFLICT',
           'Another term is already marked as current for this university'
@@ -397,37 +576,71 @@ export function createAcademicService(deps = {}) {
     },
 
     async updateTerm(id, payload, universityId) {
-      const existing = await models.Term.findOne({ _id: id, universityId });
-      if (!existing) {
-        throw new AppError('Term not found', HTTP_STATUS.NOT_FOUND, 'TERM_NOT_FOUND');
-      }
+      const update = buildAllowedUpdate(payload, [
+        'label',
+        'startDate',
+        'endDate',
+        'isCurrent',
+      ]);
 
-      const nextStart = payload.startDate ?? existing.startDate;
-      const nextEnd = payload.endDate ?? existing.endDate;
-      if (nextStart >= nextEnd) {
-        throw new AppError(
-          'startDate must be earlier than endDate',
-          HTTP_STATUS.BAD_REQUEST,
-          'INVALID_DATE_RANGE'
-        );
-      }
+      const applyUpdate = async (session) => {
+        const existing = session
+          ? await models.Term.findOne({ _id: id, universityId }, null, { session })
+          : await models.Term.findOne({ _id: id, universityId });
 
-      if (payload.isCurrent === true) {
-        await models.Term.updateMany(
-          { universityId, isCurrent: true, _id: { $ne: id } },
-          { $set: { isCurrent: false } }
+        if (!existing) {
+          throw new AppError('Term not found', HTTP_STATUS.NOT_FOUND, 'TERM_NOT_FOUND');
+        }
+
+        const nextStart = update.startDate !== undefined ? update.startDate : existing.startDate;
+        const nextEnd = update.endDate !== undefined ? update.endDate : existing.endDate;
+        assertValidTermDateRange(nextStart, nextEnd);
+
+        if (update.isCurrent === true) {
+          await models.Term.updateMany(
+            { universityId, isCurrent: true, _id: { $ne: id } },
+            { $set: { isCurrent: false }, $inc: { __v: 1 } },
+            { session }
+          );
+        }
+
+        const expectedVersion = existing.__v ?? 0;
+        const options = { new: true, runValidators: true };
+        if (session) {
+          options.session = session;
+        }
+        const updated = await models.Term.findOneAndUpdate(
+          { _id: id, universityId, __v: expectedVersion },
+          { $set: update, $inc: { __v: 1 } },
+          options
         );
-      }
+
+        if (!updated) {
+          const stillExists = session
+            ? await models.Term.findOne({ _id: id, universityId }, null, { session })
+            : await models.Term.findOne({ _id: id, universityId });
+          if (!stillExists) {
+            throw new AppError('Term not found', HTTP_STATUS.NOT_FOUND, 'TERM_NOT_FOUND');
+          }
+          throw new AppError(
+            'Term was modified concurrently. Please retry.',
+            HTTP_STATUS.CONFLICT,
+            'TERM_CONCURRENT_UPDATE'
+          );
+        }
+
+        return updated;
+      };
 
       try {
-        const updated = await models.Term.findOneAndUpdate(
-          { _id: id, universityId },
-          payload,
-          { new: true, runValidators: true }
-        );
-        return updated;
+        if (update.isCurrent === true) {
+          // Current-term demotion and the target update must commit or abort together.
+          return await runInTransaction(models.Term, (session) => applyUpdate(session));
+        }
+
+        return await applyUpdate(null);
       } catch (err) {
-        throw mapDuplicateError(
+        throw mapTermWriteError(
           err,
           'CURRENT_TERM_CONFLICT',
           'Another term is already marked as current for this university'
