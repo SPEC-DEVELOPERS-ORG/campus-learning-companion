@@ -182,6 +182,13 @@ async function validateTermDateSet(query, setPayload) {
     }
     const existing = await queryRead;
     if (!existing) {
+      // Guard against a concurrent insert/update making a term match before the
+      // atomic write executes by requiring the counterpart stored date to remain valid.
+      if (startDate === undefined) {
+        query.and([{ startDate: { $lt: toDate(endDate) } }]);
+      } else {
+        query.and([{ endDate: { $gt: toDate(startDate) } }]);
+      }
       return;
     }
     if (startDate === undefined) {

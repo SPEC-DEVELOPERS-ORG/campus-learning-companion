@@ -2603,4 +2603,37 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     assert.equal(metadataUpdate.update.$set.label, 'Spring 2026 Renamed');
     assert.equal(metadataUpdate.update.$inc.__v, 1);
   });
+
+  it('guards partial Term.findOneAndUpdate with a counterpart date predicate when initial lookup finds no match', async () => {
+    const calls = [];
+    const proposedEnd = new Date('2026-03-01');
+
+    await withCollectionStubs(
+      {
+        findOne: async () => null,
+        findOneAndUpdate: async (query, update) => {
+          calls.push({ op: 'findOneAndUpdate', query, update });
+          return null;
+        },
+      },
+      async () => {
+        await Term.findOneAndUpdate(
+          { _id: TERM_A, universityId: UNIV_A },
+          { $set: { endDate: proposedEnd } },
+          { runValidators: true }
+        );
+      }
+    );
+
+    assert.equal(calls.length, 1);
+    const andClauses = calls[0].query.$and || [];
+    assert.ok(
+      andClauses.some(
+        (clause) =>
+          clause.startDate &&
+          clause.startDate.$lt instanceof Date &&
+          clause.startDate.$lt.getTime() === proposedEnd.getTime()
+      )
+    );
+  });
 });
