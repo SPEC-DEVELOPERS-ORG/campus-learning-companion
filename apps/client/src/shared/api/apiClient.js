@@ -1,0 +1,172 @@
+import { API_BASE_URL, API_V1_PATH } from '../utils/config.js';
+import { normalizeError } from '../utils/errors.js';
+import { clearAccessToken, getAccessToken, setAccessToken } from '../auth/tokenStore.js';
+
+/**
+ * Low-level API client for /api/v1.
+ *
+ * Responsibilities:
+ * - build URLs
+ * - attach Authorization header from in-memory token store
+ * - include credentials for cookie-based auth flows (backend contract TBD)
+ * - parse JSON / empty responses
+ * - normalize errors
+ * - single-flight refresh-and-retry on 401 when a refresh handler is configured
+ *
+ * IMPORTANT: refresh endpoint/payload/response are NOT assumed here. Configure
+ * the refresh handler via `configureAuth()` once Fuad.S confirms the contract.
+ */
+
+let refreshAccessToken = null;
+let refreshInFlight = null;
+
+export function configureAuth({ refresh } = {}) {
+  refreshAccessToken = typeof refresh === 'function' ? refresh : null;
+}
+
+export function resetAuthConfig() {
+  refreshAccessToken = null;
+  refreshInFlight = null;
+}
+
+export async function apiRequest(path, options = {}) {
+  return requestWithAuth(path, options, { hasRetried: false });
+}
+
+async function requestWithAuth(path, options, { hasRetried }) {
+  const response = await rawRequest(path, options);
+
+  if (response.ok) {
+    return parseResponseBody(response);
+  }
+
+  const payload = await safeParsePayload(response);
+  const error = normalizeError({ status: response.status, payload });
+
+  const shouldAttemptRefresh =
+    response.status === 401 &&
+    !hasRetried &&
+    !options.skipAuthRefresh &&
+    typeof refreshAccessToken === 'function';
+
+  if (shouldAttemptRefresh) {
+    const refreshed = await attemptRefresh();
+    if (refreshed) {
+      return requestWithAuth(path, options, { hasRetried: true });
+    }
+  }
+
+  throw error;
+}
+
+async function rawRequest(path, options) {
+  const url = buildUrl(path);
+  const headers = new Headers(options.headers || {});
+
+  const hasBody = options.body !== undefined && options.body !== null;
+  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+
+  if (hasBody && !isFormData && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
+
+  const token = getAccessToken();
+  if (token && !options.skipAuthHeader) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  // `credentials: 'include'` is set so cookie-based refresh/logout can work when
+  // the backend contract is finalized. SameSite/domain/CSRF are backend decisions.
+  return fetch(url, {
+    ...options,
+    headers,
+    credentials: options.credentials ?? 'include',
+    body: serializeBody(options.body, headers),
+  });
+}
+
+async function attemptRefresh() {
+  if (!refreshAccessToken) return false;
+
+  if (!refreshInFlight) {
+    refreshInFlight = Promise.resolve()
+      .then(() => refreshAccessToken())
+      .then((result) => {
+        // Contract TBD: refresh handler should return the new access token string (or null).
+        // We only store it when explicitly returned; we do not guess response shapes.
+        if (typeof result === 'string' && result.length > 0) {
+          setAccessToken(result);
+          return true;
+        }
+
+        // No token was produced. Treat as not refreshed so callers do not retry in a loop.
+        clearAccessToken();
+        return false;
+      })
+      .catch(() => {
+        clearAccessToken();
+        return false;
+      })
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+
+  return refreshInFlight;
+}
+
+export function buildUrl(path) {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const basePath = normalizedPath.startsWith('/api/') ? '' : API_V1_PATH;
+  return `${API_BASE_URL}${basePath}${normalizedPath}`;
+}
+
+function serializeBody(body, headers) {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === 'string') return body;
+  if (typeof FormData !== 'undefined' && body instanceof FormData) return body;
+  if (body instanceof URLSearchParams) return body;
+
+  const contentType = headers.get('Content-Type') || '';
+  if (contentType.includes('application/json')) {
+    return JSON.stringify(body);
+  }
+  return body;
+}
+
+async function parseResponseBody(response) {
+  if (response.status === 204) return null;
+
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return response.json();
+  }
+
+  const text = await response.text();
+  return text.length > 0 ? text : null;
+}
+
+async function safeParsePayload(response) {
+  try {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      return await response.json();
+    }
+    const text = await response.text();
+    return text ? { message: text } : null;
+  } catch {
+    return null;
+  }
+}
+
+export const api = {
+  get: (path, options) => apiRequest(path, { ...options, method: 'GET' }),
+  post: (path, body, options) => apiRequest(path, { ...options, method: 'POST', body }),
+  patch: (path, body, options) => apiRequest(path, { ...options, method: 'PATCH', body }),
+  put: (path, body, options) => apiRequest(path, { ...options, method: 'PUT', body }),
+  delete: (path, options) => apiRequest(path, { ...options, method: 'DELETE' }),
+};
