@@ -290,14 +290,13 @@ button:disabled {
 
 .ai-body--welcome {
   display: flex;
-  align-items: center;
   justify-content: center;
 }
 
 .ai-body__inner {
   width: 100%;
   max-width: 768px;
-  margin: 0 auto;
+  margin: auto;
 }
 
 .ai-welcome {

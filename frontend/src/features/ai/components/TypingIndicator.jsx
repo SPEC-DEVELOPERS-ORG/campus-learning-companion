@@ -2,7 +2,7 @@ import { SparkleIcon } from './Icons.jsx';
 
 export function TypingIndicator() {
   return (
-    <li className="ai-message ai-message--assistant ai-typing" role="status" aria-live="polite">
+    <li className="ai-message ai-message--assistant ai-typing">
       <div className="ai-message__identity">
         <span className="ai-message__avatar" aria-hidden="true">
           <SparkleIcon className="ai-icon ai-icon--small" />

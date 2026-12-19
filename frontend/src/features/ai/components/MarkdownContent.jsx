@@ -66,7 +66,7 @@ export function MarkdownContent({ content }) {
       continue;
     }
 
-    const fenceMatch = line.match(/^```\s*([\w-]*)\s*$/);
+    const fenceMatch = line.match(/^```\s*([^\s`]*)?\s*$/);
 
     if (fenceMatch) {
       const language = fenceMatch[1];

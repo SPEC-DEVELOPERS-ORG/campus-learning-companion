@@ -93,7 +93,7 @@ export function AiAssistantPage() {
             <WelcomeSection onSelectQuestion={handleSelectQuestion} />
           ) : (
             <>
-              <ul className="ai-messages" aria-label="Conversation">
+              <ul className="ai-messages" aria-label="Conversation" aria-live="polite">
                 {messages.map((message) => (
                   <ConversationMessage key={message.id} message={message} />
                 ))}

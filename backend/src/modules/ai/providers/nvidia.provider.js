@@ -5,6 +5,7 @@ const NVIDIA_TEMPERATURE = 1;
 const NVIDIA_TOP_P = 0.95;
 
 const PROVIDER_ERROR_NAMES = new Set([
+  'NvidiaConfigurationError',
   'NvidiaPendingResponseError',
   'NvidiaHttpError',
   'NvidiaResponseValidationError',
@@ -26,6 +27,38 @@ function createTimeoutError() {
 }
 
 /**
+ * Validates the configured base URL and returns it. The NVIDIA API key is
+ * only ever sent to an HTTPS endpoint, so any http:, non-https protocol,
+ * malformed, or missing URL is rejected before fetch() is called.
+ */
+function assertSecureBaseUrl() {
+  const baseUrl = typeof env.aiBaseUrl === 'string' ? env.aiBaseUrl.trim() : '';
+
+  if (!baseUrl) {
+    throw createProviderError(
+      'The NVIDIA API base URL is not configured.',
+      'NvidiaConfigurationError'
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw createProviderError('The NVIDIA API base URL is invalid.', 'NvidiaConfigurationError');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw createProviderError(
+      'The NVIDIA API base URL must use HTTPS.',
+      'NvidiaConfigurationError'
+    );
+  }
+
+  return baseUrl;
+}
+
+/**
  * Calls the NVIDIA-hosted Nemotron chat-completions endpoint with a single
  * user message and returns the answer string.
  *
@@ -38,6 +71,8 @@ export async function generateAnswer({ question } = {}) {
   if (!apiKey) {
     throw createProviderError('NVIDIA API key is not configured.', 'NvidiaConfigurationError');
   }
+
+  const baseUrl = assertSecureBaseUrl();
 
   const controller = new AbortController();
   const timeoutError = createTimeoutError();
@@ -53,7 +88,7 @@ export async function generateAnswer({ question } = {}) {
 
   try {
     const response = await Promise.race([
-      fetch(`${env.aiBaseUrl}/chat/completions`, {
+      fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,

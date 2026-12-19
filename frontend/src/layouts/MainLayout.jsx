@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { matchPath, NavLink, Outlet, useLocation } from 'react-router-dom';
 import { AssistantControls } from '../features/ai/components/AssistantControls.jsx';
 import { isMockMode } from '../features/ai/api/aiService.js';
 
@@ -26,7 +26,7 @@ function BrandIcon() {
 
 export function MainLayout() {
   const { pathname } = useLocation();
-  const isAiRoute = pathname === '/ai' || pathname.startsWith('/ai/');
+  const isAiRoute = Boolean(matchPath('ai', pathname));
   const [aiActions, setAiActions] = useState(null);
 
   const registerAiActions = useCallback((actions) => {

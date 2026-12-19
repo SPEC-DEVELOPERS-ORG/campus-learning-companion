@@ -8,7 +8,7 @@ async function startServer() {
     await connectDB();
 
     const server = app.listen(env.port, () => {
-      logger.info(`Backend server listening on port ${env.port} (${env.nodeEnv})`);
+      logger.info(`Backend server listening on port ${env.port} (${env.nodeEnv || 'unknown'})`);
     });
 
     const shutdown = () => {

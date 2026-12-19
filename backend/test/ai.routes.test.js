@@ -6,8 +6,28 @@ import { MOCK_ANSWER } from '../src/modules/ai/providers/mock.provider.js';
 
 let server;
 let baseUrl;
+let savedEnv;
+
+function saveEnv() {
+  return {
+    aiProvider: env.aiProvider,
+    aiModel: env.aiModel,
+    aiBaseUrl: env.aiBaseUrl,
+    aiApiKey: env.aiApiKey,
+    aiTimeoutMs: env.aiTimeoutMs,
+    nodeEnv: env.nodeEnv,
+  };
+}
+
+function restoreEnv(saved) {
+  Object.assign(env, saved);
+}
 
 before(async () => {
+  savedEnv = saveEnv();
+  env.aiProvider = 'mock';
+  env.nodeEnv = 'test';
+
   server = await new Promise((resolve) => {
     const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
   });
@@ -17,6 +37,8 @@ before(async () => {
 });
 
 after(async () => {
+  restoreEnv(savedEnv);
+
   if (!server) {
     return;
   }
@@ -82,6 +104,26 @@ test('POST /api/v1/ai/ask returns safe validation errors', async (t) => {
 test('POST /api/v1/ai/ask rejects production requests with 503 AI_UNAVAILABLE', async () => {
   const previousNodeEnv = env.nodeEnv;
   env.nodeEnv = 'production';
+
+  try {
+    const { response, payload } = await postAsk({ question: 'Explain HTTP requests.' });
+
+    assert.equal(response.status, 503);
+    assert.deepEqual(payload, {
+      success: false,
+      error: {
+        code: 'AI_UNAVAILABLE',
+        message: 'The AI Assistant is not available in this environment.',
+      },
+    });
+  } finally {
+    env.nodeEnv = previousNodeEnv;
+  }
+});
+
+test('POST /api/v1/ai/ask returns 503 AI_UNAVAILABLE when NODE_ENV is missing', async () => {
+  const previousNodeEnv = env.nodeEnv;
+  env.nodeEnv = '';
 
   try {
     const { response, payload } = await postAsk({ question: 'Explain HTTP requests.' });

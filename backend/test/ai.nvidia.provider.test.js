@@ -104,6 +104,125 @@ test('nvidia provider sends the documented request and extracts the answer', asy
   }
 });
 
+test('nvidia provider accepts an HTTPS base URL and requests from it', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  let capturedUrl;
+
+  configureNvidiaEnv();
+  env.aiBaseUrl = 'https://integrate.api.nvidia.com/v1';
+
+  globalThis.fetch = async (url) => {
+    capturedUrl = url;
+    return createJsonResponse(createSuccessBody('HTTPS OK'));
+  };
+
+  try {
+    const answer = await generateAnswer({ question: TEST_QUESTION });
+    assert.equal(answer, 'HTTPS OK');
+    assert.equal(capturedUrl, 'https://integrate.api.nvidia.com/v1/chat/completions');
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia provider rejects a non-HTTPS base URL without calling fetch', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  configureNvidiaEnv();
+  env.aiBaseUrl = 'http://integrate.api.nvidia.com/v1';
+
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return createJsonResponse(createSuccessBody('should not be called'));
+  };
+
+  try {
+    await assert.rejects(
+      () => generateAnswer({ question: TEST_QUESTION }),
+      (error) => {
+        assert.equal(error.name, 'NvidiaConfigurationError');
+        assert.match(error.message, /HTTPS/);
+        assert.doesNotMatch(error.message, new RegExp(TEST_API_KEY));
+        assert.doesNotMatch(error.message, new RegExp(TEST_QUESTION));
+        return true;
+      }
+    );
+
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia provider rejects a malformed base URL without calling fetch', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  configureNvidiaEnv();
+  env.aiBaseUrl = 'not-a-valid-url';
+
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return createJsonResponse(createSuccessBody('should not be called'));
+  };
+
+  try {
+    await assert.rejects(
+      () => generateAnswer({ question: TEST_QUESTION }),
+      (error) => {
+        assert.equal(error.name, 'NvidiaConfigurationError');
+        assert.match(error.message, /base URL is invalid/);
+        assert.doesNotMatch(error.message, new RegExp(TEST_API_KEY));
+        assert.doesNotMatch(error.message, new RegExp(TEST_QUESTION));
+        return true;
+      }
+    );
+
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia provider rejects a missing base URL without calling fetch', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  configureNvidiaEnv();
+  env.aiBaseUrl = '';
+
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return createJsonResponse(createSuccessBody('should not be called'));
+  };
+
+  try {
+    await assert.rejects(
+      () => generateAnswer({ question: TEST_QUESTION }),
+      (error) => {
+        assert.equal(error.name, 'NvidiaConfigurationError');
+        assert.match(error.message, /base URL is not configured/);
+        assert.doesNotMatch(error.message, new RegExp(TEST_API_KEY));
+        assert.doesNotMatch(error.message, new RegExp(TEST_QUESTION));
+        return true;
+      }
+    );
+
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
 test('nvidia provider rejects a missing API key without making a network request', async (t) => {
   const savedEnv = saveEnv();
   const originalFetch = globalThis.fetch;
