@@ -2520,4 +2520,87 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
       assert.deepEqual(response.json.data.query, {});
     });
   });
+
+  it('compares canonical university IDs case-insensitively in getUniversityById and updateUniversity', async () => {
+    const univModel = createMemoryModel([['emailDomain']]);
+    const created = await univModel.create({
+      _id: UNIV_A,
+      name: 'Adama Science & Technology University',
+      emailDomain: 'astu.edu.et',
+      requestExpiryDays: 30,
+      isActive: true,
+    });
+    const service = createAcademicService({ University: univModel });
+    const uppercaseId = created._id.toUpperCase();
+
+    const fetched = await service.getUniversityById(uppercaseId, UNIV_A);
+    assert.equal(fetched._id, UNIV_A);
+
+    const updated = await service.updateUniversity(uppercaseId, { name: 'ASTU Updated' }, UNIV_A);
+    assert.equal(updated.name, 'ASTU Updated');
+
+    await assert.rejects(
+      () => service.getUniversityById(UNIV_B.toUpperCase(), UNIV_A),
+      (err) => err.statusCode === 404 && err.code === 'UNIVERSITY_NOT_FOUND'
+    );
+    await assert.rejects(
+      () => service.updateUniversity(UNIV_B.toUpperCase(), { name: 'Nope' }, UNIV_A),
+      (err) => err.statusCode === 404 && err.code === 'UNIVERSITY_NOT_FOUND'
+    );
+  });
+
+  it('propagates sort option to Term validation read and injects __v increment on direct model writes', async () => {
+    const calls = [];
+    const existing = {
+      _id: TERM_A,
+      universityId: UNIV_A,
+      label: 'Spring 2026',
+      startDate: new Date('2026-01-01'),
+      endDate: new Date('2026-06-01'),
+      isCurrent: false,
+      __v: 0,
+    };
+
+    await withCollectionStubs(
+      {
+        findOne: async (_filter, options = {}) => {
+          calls.push({ op: 'findOne', options });
+          return existing;
+        },
+        findOneAndUpdate: async (query, update, options = {}) => {
+          calls.push({ op: 'findOneAndUpdate', query, update, options });
+          return { ...existing, ...update.$set, __v: 1 };
+        },
+        updateOne: async (query, update, options = {}) => {
+          calls.push({ op: 'updateOne', query, update, options });
+          return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+        },
+      },
+      async () => {
+        await Term.findOneAndUpdate(
+          { universityId: UNIV_A },
+          { $set: { startDate: new Date('2026-02-01') } },
+          { sort: { createdAt: -1 }, runValidators: true }
+        );
+
+        await Term.updateOne(
+          { _id: TERM_A, universityId: UNIV_A },
+          { $set: { label: 'Spring 2026 Renamed' } }
+        );
+      }
+    );
+
+    const validationRead = calls.find((call) => call.op === 'findOne');
+    assert.ok(validationRead);
+    assert.deepEqual(validationRead.options.sort, { createdAt: -1 });
+
+    const findUpdate = calls.find((call) => call.op === 'findOneAndUpdate');
+    assert.ok(findUpdate);
+    assert.equal(findUpdate.update.$inc.__v, 1);
+
+    const metadataUpdate = calls.find((call) => call.op === 'updateOne');
+    assert.ok(metadataUpdate);
+    assert.equal(metadataUpdate.update.$set.label, 'Spring 2026 Renamed');
+    assert.equal(metadataUpdate.update.$inc.__v, 1);
+  });
 });

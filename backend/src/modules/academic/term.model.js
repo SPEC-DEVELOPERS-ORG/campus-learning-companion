@@ -173,6 +173,9 @@ async function validateTermDateSet(query, setPayload) {
   const pinnedDates = {};
   if (startDate === undefined || endDate === undefined) {
     let queryRead = query.model.findOne(query.getFilter()).select('startDate endDate');
+    if (query.options?.sort) {
+      queryRead = queryRead.sort(query.options.sort);
+    }
     const session = query.options?.session;
     if (session) {
       queryRead = queryRead.session(session);
@@ -267,10 +270,29 @@ const TermSchema = new mongoose.Schema(
 // metadata. Aggregation pipelines, upserts, replacements, malformed/mixed
 // structures, unknown operators and date-changing unsupported operators are
 // rejected by middleware.
+function ensureVersionIncrement(query) {
+  const update = query.getUpdate();
+  if (!isPlainObject(update)) {
+    return;
+  }
+  const hasOperators = Object.keys(update).some((key) => key.startsWith('$'));
+  if (!hasOperators) {
+    query.setUpdate({ $set: { ...update }, $inc: { __v: 1 } });
+    return;
+  }
+  if (!isPlainObject(update.$inc) || update.$inc.__v === undefined) {
+    query.setUpdate({
+      ...update,
+      $inc: { ...(isPlainObject(update.$inc) ? update.$inc : {}), __v: 1 },
+    });
+  }
+}
+
 TermSchema.pre('findOneAndUpdate', async function validateTermUpdateDateRange() {
   assertNoUpsert(this);
   const setPayload = inspectTermUpdate(this.getUpdate());
   await validateTermDateSet(this, setPayload);
+  ensureVersionIncrement(this);
 });
 
 TermSchema.pre(['updateOne', 'updateMany'], function validateTermMetadataUpdate() {
@@ -278,6 +300,7 @@ TermSchema.pre(['updateOne', 'updateMany'], function validateTermMetadataUpdate(
   assertNoUpsert(this);
   const setPayload = inspectTermUpdate(this.getUpdate());
   rejectDateFieldsInMetadataUpdate(setPayload, method);
+  ensureVersionIncrement(this);
 });
 
 TermSchema.pre(['replaceOne', 'findOneAndReplace'], function rejectTermReplacement() {

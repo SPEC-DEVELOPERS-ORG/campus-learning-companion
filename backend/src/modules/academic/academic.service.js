@@ -256,6 +256,23 @@ async function paginateQuery(Model, filter, { page, limit, sortBy, order }, allo
   };
 }
 
+function normalizeObjectId(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  const str = String(value).trim();
+  return /^[a-fA-F0-9]{24}$/.test(str) ? str.toLowerCase() : str;
+}
+
+function assertSameUniversityId(id, universityId) {
+  const normalizedId = normalizeObjectId(id);
+  const normalizedScope = normalizeObjectId(universityId);
+  if (!normalizedId || !normalizedScope || normalizedId !== normalizedScope) {
+    throw new AppError('University not found', HTTP_STATUS.NOT_FOUND, 'UNIVERSITY_NOT_FOUND');
+  }
+  return normalizedId;
+}
+
 /**
  * Create the Academic Structure service with injectable Mongoose models.
  */
@@ -291,10 +308,8 @@ export function createAcademicService(deps = {}) {
     },
 
     async getUniversityById(id, universityId) {
-      if (String(id) !== String(universityId)) {
-        throw new AppError('University not found', HTTP_STATUS.NOT_FOUND, 'UNIVERSITY_NOT_FOUND');
-      }
-      const university = await models.University.findOne({ _id: id });
+      const targetId = assertSameUniversityId(id, universityId);
+      const university = await models.University.findOne({ _id: targetId });
       if (!university) {
         throw new AppError('University not found', HTTP_STATUS.NOT_FOUND, 'UNIVERSITY_NOT_FOUND');
       }
@@ -302,12 +317,10 @@ export function createAcademicService(deps = {}) {
     },
 
     async updateUniversity(id, payload, universityId) {
-      if (String(id) !== String(universityId)) {
-        throw new AppError('University not found', HTTP_STATUS.NOT_FOUND, 'UNIVERSITY_NOT_FOUND');
-      }
+      const targetId = assertSameUniversityId(id, universityId);
       const update = buildAllowedUpdate(payload, ['name', 'requestExpiryDays', 'isActive']);
       try {
-        const updated = await models.University.findOneAndUpdate({ _id: id }, update, {
+        const updated = await models.University.findOneAndUpdate({ _id: targetId }, update, {
           new: true,
           runValidators: true,
         });
