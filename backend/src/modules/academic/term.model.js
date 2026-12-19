@@ -170,6 +170,7 @@ async function validateTermDateSet(query, setPayload) {
     throw makeValidationError('endDate', TERM_INVALID_DATE_MESSAGE);
   }
 
+  const pinnedDates = {};
   if (startDate === undefined || endDate === undefined) {
     let queryRead = query.model.findOne(query.getFilter()).select('startDate endDate');
     const session = query.options?.session;
@@ -185,17 +186,23 @@ async function validateTermDateSet(query, setPayload) {
       if (!isValidDateValue(startDate)) {
         throw makeValidationError('startDate', TERM_INVALID_DATE_MESSAGE);
       }
+      pinnedDates.startDate = existing.startDate;
     }
     if (endDate === undefined) {
       endDate = existing.endDate;
       if (!isValidDateValue(endDate)) {
         throw makeValidationError('endDate', TERM_INVALID_DATE_MESSAGE);
       }
+      pinnedDates.endDate = existing.endDate;
     }
   }
 
   if (toDate(startDate) >= toDate(endDate)) {
     throw makeValidationError('startDate', TERM_DATE_RANGE_MESSAGE);
+  }
+
+  if (Object.keys(pinnedDates).length > 0) {
+    query.and([pinnedDates]);
   }
 }
 

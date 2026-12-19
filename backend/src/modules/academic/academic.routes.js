@@ -25,12 +25,38 @@ export function rejectDeferredUniversityCreation(_req, _res, next) {
 }
 
 /**
+ * Academic-only strictness guard: reject client-supplied `universityId` in the
+ * raw body/query before shared scope middleware strips it. Runs after auth so
+ * unauthenticated requests fall through to the shared fail-closed scope check.
+ */
+export function rejectClientUniversityId(req, _res, next) {
+  if (!req.user || !req.user.userId) {
+    return next();
+  }
+
+  const hasOwn = (value, key) =>
+    value && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, key);
+
+  if (hasOwn(req.body, 'universityId') || hasOwn(req.query, 'universityId')) {
+    return next(
+      new AppError(
+        'Validation failed at universityId: universityId is not allowed in request input',
+        HTTP_STATUS.BAD_REQUEST,
+        'VALIDATION_ERROR'
+      )
+    );
+  }
+
+  return next();
+}
+
+/**
  * Create the Academic Structure router (/api/v1/{universities,departments,courses,curriculum,terms}).
  */
 export function createAcademicRouter(controller = academicController) {
   const router = Router();
 
-  router.use(authMiddleware, universityScopeMiddleware);
+  router.use(authMiddleware, rejectClientUniversityId, universityScopeMiddleware);
 
   // Universities
   router.get(

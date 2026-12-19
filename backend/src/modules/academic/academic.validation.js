@@ -20,6 +20,16 @@ const idParamSchema = z.object({
 
 const domainRegex = /^[a-z0-9.-]+\.[a-z]{2,}$/i;
 
+// API contract timestamps are full ISO 8601 UTC strings. Require the `Z`
+// designator (offset: false) and convert to Date only after string validation.
+const isoUtcDateTime = z
+  .string({
+    required_error: 'Date is required',
+    invalid_type_error: 'Date must be an ISO 8601 UTC timestamp',
+  })
+  .datetime({ offset: false, message: 'Date must be an ISO 8601 UTC timestamp' })
+  .transform((value) => new Date(value));
+
 export const academicValidation = {
   idParam: idParamSchema,
 
@@ -81,6 +91,7 @@ export const academicValidation = {
         name: z.string().trim().min(1).optional(),
         description: z.string().trim().optional(),
       })
+      .strict()
       .refine((data) => Object.keys(data).length > 0, {
         message: 'At least one field must be provided for update',
       }),
@@ -110,6 +121,7 @@ export const academicValidation = {
         name: z.string().trim().min(1).optional(),
         outline: z.string().optional(),
       })
+      .strict()
       .refine((data) => Object.keys(data).length > 0, {
         message: 'At least one field must be provided for update',
       }),
@@ -159,8 +171,8 @@ export const academicValidation = {
     body: z
       .object({
         label: z.string().trim().min(1, 'Term label is required'),
-        startDate: z.coerce.date(),
-        endDate: z.coerce.date(),
+        startDate: isoUtcDateTime,
+        endDate: isoUtcDateTime,
         isCurrent: z.boolean().default(false),
       })
       .refine((data) => data.startDate < data.endDate, {
@@ -174,8 +186,8 @@ export const academicValidation = {
     body: z
       .object({
         label: z.string().trim().min(1).optional(),
-        startDate: z.coerce.date().optional(),
-        endDate: z.coerce.date().optional(),
+        startDate: isoUtcDateTime.optional(),
+        endDate: isoUtcDateTime.optional(),
         isCurrent: z.boolean().optional(),
       })
       .refine((data) => Object.keys(data).length > 0, {

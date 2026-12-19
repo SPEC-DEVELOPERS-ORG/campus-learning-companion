@@ -68,11 +68,7 @@ function isMongoDatabaseError(err) {
   }
   if (
     Array.isArray(err.errorLabels) &&
-    err.errorLabels.some(
-      (label) =>
-        label === 'TransientTransactionError' ||
-        label === 'UnknownTransactionCommitResult'
-    )
+    err.errorLabels.includes('TransientTransactionError')
   ) {
     return true;
   }
@@ -82,6 +78,10 @@ function isMongoDatabaseError(err) {
       err.message || ''
     )
   );
+}
+
+function isUnknownTransactionCommitResult(err) {
+  return hasMongoLabel(err, 'UnknownTransactionCommitResult');
 }
 
 function mapTermWriteError(err, duplicateCode, duplicateMessage) {
@@ -132,6 +132,14 @@ function mapTermWriteError(err, duplicateCode, duplicateMessage) {
     );
   }
 
+  if (isUnknownTransactionCommitResult(err)) {
+    return new AppError(
+      'Transaction commit outcome is unknown. Reconcile persisted state before any further attempt.',
+      503,
+      'TRANSACTION_COMMIT_UNKNOWN'
+    );
+  }
+
   if (isTransientTransactionError(err)) {
     return new AppError(
       'Database transaction could not be completed due to concurrent activity. Please retry.',
@@ -163,6 +171,20 @@ function assertValidTermDateRange(startDate, endDate) {
       'startDate must be earlier than endDate',
       HTTP_STATUS.BAD_REQUEST,
       'INVALID_DATE_RANGE'
+    );
+  }
+}
+
+function assertBooleanIsCurrent(payload) {
+  if (
+    payload &&
+    payload.isCurrent !== undefined &&
+    typeof payload.isCurrent !== 'boolean'
+  ) {
+    throw new AppError(
+      'isCurrent must be a boolean',
+      HTTP_STATUS.BAD_REQUEST,
+      'VALIDATION_ERROR'
     );
   }
 }
@@ -337,9 +359,9 @@ export function createAcademicService(deps = {}) {
     },
 
     async updateDepartment(id, payload, universityId) {
-      const update = { ...payload };
-      if (payload.name !== undefined) {
-        update.normalizedName = payload.name.trim().toLowerCase();
+      const update = buildAllowedUpdate(payload, ['name', 'description']);
+      if (update.name !== undefined) {
+        update.normalizedName = update.name.trim().toLowerCase();
       }
       try {
         const updated = await models.Department.findOneAndUpdate(
@@ -399,10 +421,11 @@ export function createAcademicService(deps = {}) {
     },
 
     async updateCourse(id, payload, universityId) {
+      const update = buildAllowedUpdate(payload, ['code', 'name', 'outline']);
       try {
         const updated = await models.Course.findOneAndUpdate(
           { _id: id, universityId },
-          payload,
+          update,
           { new: true, runValidators: true }
         );
         if (!updated) {
@@ -528,6 +551,7 @@ export function createAcademicService(deps = {}) {
     },
 
     async createTerm(payload, universityId) {
+      assertBooleanIsCurrent(payload);
       assertValidTermDateRange(payload.startDate, payload.endDate);
 
       const createRecord = async (session) => {
@@ -576,6 +600,7 @@ export function createAcademicService(deps = {}) {
     },
 
     async updateTerm(id, payload, universityId) {
+      assertBooleanIsCurrent(payload);
       const update = buildAllowedUpdate(payload, [
         'label',
         'startDate',
@@ -609,8 +634,13 @@ export function createAcademicService(deps = {}) {
         if (session) {
           options.session = session;
         }
+        const writeFilter = { _id: id, universityId, __v: expectedVersion };
+        if (update.startDate !== undefined || update.endDate !== undefined) {
+          writeFilter.startDate = existing.startDate;
+          writeFilter.endDate = existing.endDate;
+        }
         const updated = await models.Term.findOneAndUpdate(
-          { _id: id, universityId, __v: expectedVersion },
+          writeFilter,
           { $set: update, $inc: { __v: 1 } },
           options
         );

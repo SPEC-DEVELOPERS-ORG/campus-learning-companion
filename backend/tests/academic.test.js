@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import express from 'express';
 import mongoose from 'mongoose';
+import { z } from 'zod';
 
 import { University } from '../src/modules/academic/university.model.js';
 import { Department } from '../src/modules/academic/department.model.js';
@@ -10,9 +12,14 @@ import { Term } from '../src/modules/academic/term.model.js';
 import { academicValidation } from '../src/modules/academic/academic.validation.js';
 import { createAcademicService } from '../src/modules/academic/academic.service.js';
 import { createAcademicController } from '../src/modules/academic/academic.controller.js';
-import { rejectDeferredUniversityCreation } from '../src/modules/academic/academic.routes.js';
+import {
+  createAcademicRouter,
+  rejectDeferredUniversityCreation,
+} from '../src/modules/academic/academic.routes.js';
+import { authMiddleware } from '../src/shared/middleware/auth.middleware.js';
 import { universityScopeMiddleware } from '../src/shared/middleware/universityScope.middleware.js';
 import { requireRole } from '../src/shared/middleware/role.middleware.js';
+import { validate } from '../src/shared/middleware/validate.middleware.js';
 import { ROLES } from '../src/shared/constants/roles.js';
 import { AppError } from '../src/shared/errors/AppError.js';
 
@@ -22,6 +29,87 @@ const DEPT_A = '675f00000000000000000011';
 const COURSE_A = '675f00000000000000000021';
 const TERM_A = '675f00000000000000000041';
 const TERM_B = '675f00000000000000000042';
+
+const TEST_USER = Object.freeze({
+  userId: '675f00000000000000000101',
+  role: ROLES.ADMIN,
+  universityId: UNIV_A,
+});
+
+function createRecordingController() {
+  const handler = (req, res) =>
+    res.status(200).json({
+      success: true,
+      data: {
+        universityId: req.universityId,
+        params: req.validated?.params,
+        body: req.validated?.body,
+      },
+    });
+
+  return new Proxy(
+    {},
+    {
+      get(_target, property) {
+        return typeof property === 'string' ? handler : undefined;
+      },
+    }
+  );
+}
+
+function createTestApp() {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    if (req.get('x-test-auth') === 'admin') {
+      req.user = TEST_USER;
+    }
+    next();
+  });
+  app.use('/api/v1', createAcademicRouter(createRecordingController()));
+  app.use((err, _req, res, _next) => {
+    res.status(err.statusCode || 500).json({
+      success: false,
+      error: {
+        code: err.code || 'INTERNAL_ERROR',
+        message: err.message,
+      },
+    });
+  });
+  return app;
+}
+
+async function withHttpServer(app, fn) {
+  const server = await new Promise((resolve, reject) => {
+    const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    instance.once('error', reject);
+  });
+
+  try {
+    const { port } = server.address();
+    return await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+}
+
+async function requestJson(baseUrl, path, { method = 'GET', body, authenticated = false } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (authenticated) headers['x-test-auth'] = 'admin';
+
+  const response = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return {
+    status: response.status,
+    json: await response.json(),
+  };
+}
 
 class FakeSession {
   constructor(id) {
@@ -606,6 +694,70 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     );
   });
 
+  it('rejects unsupported department and course PATCH fields through service allowlists', async () => {
+    const deptModel = createMemoryModel([['universityId', 'normalizedName']]);
+    const courseModel = createMemoryModel([['universityId', 'code']]);
+    deptModel.store.push({
+      _id: DEPT_A,
+      universityId: UNIV_A,
+      name: 'SE',
+      normalizedName: 'se',
+      description: '',
+    });
+    courseModel.store.push({
+      _id: COURSE_A,
+      universityId: UNIV_A,
+      code: 'SEng3041',
+      name: 'Architecture',
+      outline: '',
+    });
+    const service = createAcademicService({
+      Department: deptModel,
+      Course: courseModel,
+    });
+
+    for (const payload of [
+      { universityId: UNIV_B },
+      { normalizedName: 'hacked' },
+      { unknown: 'field' },
+      {},
+    ]) {
+      await assert.rejects(
+        () => service.updateDepartment(DEPT_A, payload, UNIV_A),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+    }
+    assert.equal(deptModel.store[0].universityId, UNIV_A);
+    assert.equal(deptModel.store[0].normalizedName, 'se');
+
+    const updatedDepartment = await service.updateDepartment(
+      DEPT_A,
+      { name: '  Software Engineering ' },
+      UNIV_A
+    );
+    assert.equal(updatedDepartment.normalizedName, 'software engineering');
+
+    for (const payload of [
+      { universityId: UNIV_B },
+      { unknown: 'field' },
+      {},
+    ]) {
+      await assert.rejects(
+        () => service.updateCourse(COURSE_A, payload, UNIV_A),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+    }
+    assert.equal(courseModel.store[0].universityId, UNIV_A);
+
+    const updatedCourse = await service.updateCourse(
+      COURSE_A,
+      { name: 'Software Architecture' },
+      UNIV_A
+    );
+    assert.equal(updatedCourse.name, 'Software Architecture');
+    assert.equal(updatedCourse.universityId, UNIV_A);
+  });
+
   it('switches current terms in a transaction, closes sessions, and avoids transactions for non-current operations', async () => {
     const termModel = createMemoryModel();
     const service = createAcademicService({ Term: termModel });
@@ -816,6 +968,56 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     );
   });
 
+  it('rejects non-boolean isCurrent values before term current-state decisions', async () => {
+    const termModel = createMemoryModel();
+    termModel.store.push(
+      {
+        _id: TERM_A,
+        universityId: UNIV_A,
+        label: 'Current',
+        startDate: new Date('2026-01-01'),
+        endDate: new Date('2026-06-01'),
+        isCurrent: true,
+        __v: 0,
+      },
+      {
+        _id: TERM_B,
+        universityId: UNIV_A,
+        label: 'Next',
+        startDate: new Date('2026-09-01'),
+        endDate: new Date('2027-01-15'),
+        isCurrent: false,
+        __v: 0,
+      }
+    );
+    const service = createAcademicService({ Term: termModel });
+
+    for (const value of ['false', 'true', 0, 1, null, {}]) {
+      await assert.rejects(
+        () =>
+          service.createTerm(
+            {
+              label: 'Invalid current flag',
+              startDate: new Date('2027-02-01'),
+              endDate: new Date('2027-06-01'),
+              isCurrent: value,
+            },
+            UNIV_A
+          ),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+      await assert.rejects(
+        () => service.updateTerm(TERM_B, { isCurrent: value }, UNIV_A),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+    }
+
+    assert.equal(termModel.store.length, 2);
+    assert.equal(termModel.store.find((term) => term._id === TERM_A).isCurrent, true);
+    assert.equal(termModel.store.find((term) => term._id === TERM_B).isCurrent, false);
+    assert.equal(termModel.sessions.length, 0);
+  });
+
   it('validates the complete resulting date range for partial term updates and create', async () => {
     const termModel = createMemoryModel();
     termModel.store.push({
@@ -905,6 +1107,33 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     const saved = termModel.store[0];
     assert.equal(saved.startDate < saved.endDate, true);
     assert.equal(termModel.sessions.length, 0);
+  });
+
+  it('pins observed term dates in service conditional writes against unversioned date edits', async () => {
+    const termModel = createMemoryModel();
+    termModel.store.push({
+      _id: TERM_A,
+      universityId: UNIV_A,
+      label: 'Sem',
+      startDate: new Date('2026-01-01'),
+      endDate: new Date('2026-06-01'),
+      isCurrent: true,
+      __v: 0,
+    });
+    const baseFindOneAndUpdate = termModel.findOneAndUpdate;
+    termModel.findOneAndUpdate = async (filter, update, options) => {
+      termModel.store[0].endDate = new Date('2026-02-01');
+      return baseFindOneAndUpdate(filter, update, options);
+    };
+    const service = createAcademicService({ Term: termModel });
+
+    await assert.rejects(
+      () => service.updateTerm(TERM_A, { startDate: new Date('2026-05-01') }, UNIV_A),
+      (err) => err.statusCode === 409 && err.code === 'TERM_CONCURRENT_UPDATE'
+    );
+    assert.equal(termModel.store[0].startDate.toISOString(), '2026-01-01T00:00:00.000Z');
+    assert.equal(termModel.store[0].endDate.toISOString(), '2026-02-01T00:00:00.000Z');
+    assert.equal(termModel.store[0].__v, 0);
   });
 
   it('returns 409 TERM_CONCURRENT_UPDATE for a stale version and never sends a false success', async () => {
@@ -1301,8 +1530,10 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     );
   });
 
-  it('rejects invalid single-document create options usage in the memory model like Mongoose', async () => {
+  it('memory model test double rejects single-document create options usage with an explicit guard', async () => {
     const termModel = createMemoryModel();
+    // This guard belongs only to the in-memory test double; it does not assert
+    // Mongoose create() behavior.
     await assert.rejects(
       () =>
         termModel.create(
@@ -1407,6 +1638,64 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
         );
       }
     );
+  });
+
+  it('pins stored counterpart term dates in partial findOneAndUpdate queries', async () => {
+    const observedStart = new Date('2026-01-01');
+    const observedEnd = new Date('2026-06-01');
+    const existing = {
+      _id: TERM_A,
+      universityId: UNIV_A,
+      label: 'Sem',
+      startDate: observedStart,
+      endDate: observedEnd,
+      isCurrent: true,
+      __v: 0,
+    };
+    const updates = [];
+    const filter = { _id: TERM_A, universityId: UNIV_A, __v: 0 };
+
+    await withCollectionStubs(
+      {
+        findOne: async () => existing,
+        findOneAndUpdate: async (query, update) => {
+          updates.push({ query, update });
+          return null;
+        },
+      },
+      async () => {
+        await Term.findOneAndUpdate(
+          filter,
+          { $set: { startDate: new Date('2026-03-01') } },
+          { runValidators: true }
+        );
+        await Term.findOneAndUpdate(
+          filter,
+          { $set: { endDate: new Date('2026-08-01') } },
+          { runValidators: true }
+        );
+        await Term.findOneAndUpdate(
+          filter,
+          {
+            $set: {
+              startDate: new Date('2026-03-01'),
+              endDate: new Date('2026-08-01'),
+            },
+          },
+          { runValidators: true }
+        );
+      }
+    );
+
+    assert.equal(updates.length, 3);
+    assert.equal(updates[0].query.$and.length, 1);
+    assert.equal(updates[0].query.$and[0].endDate.toISOString(), observedEnd.toISOString());
+    assert.equal(updates[1].query.$and.length, 1);
+    assert.equal(
+      updates[1].query.$and[0].startDate.toISOString(),
+      observedStart.toISOString()
+    );
+    assert.equal(updates[2].query.$and, undefined);
   });
 
   it('rejects invalid date values and unsupported date update shapes in real Mongoose term middleware', async () => {
@@ -1572,6 +1861,40 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
       arrayResult.termModel.store.find((term) => term._id === TERM_A).isCurrent,
       true
     );
+  });
+
+  it('maps UnknownTransactionCommitResult to an ambiguous commit error without retry guidance', async () => {
+    const methodError = new Error(
+      'Transaction commit failed: mongodb://user:secret@cluster.example.net/database'
+    );
+    methodError.name = 'MongoServerError';
+    methodError.hasErrorLabel = (label) => label === 'UnknownTransactionCommitResult';
+
+    const methodResult = await captureCurrentTermCreateError(methodError);
+    assert.equal(methodResult.err.statusCode, 503);
+    assert.equal(methodResult.err.code, 'TRANSACTION_COMMIT_UNKNOWN');
+    assert.match(methodResult.err.message, /reconcil/i);
+    assert.doesNotMatch(
+      methodResult.err.message,
+      /please retry|mongodb|secret|cluster/i
+    );
+    assert.equal(methodResult.termModel.sessions[0].aborted, true);
+    assert.equal(
+      methodResult.termModel.store.find((term) => term._id === TERM_A).isCurrent,
+      true
+    );
+
+    const labelArrayError = new Error('Commit result unknown: internal driver detail');
+    labelArrayError.name = 'MongoServerError';
+    labelArrayError.errorLabels = [
+      'TransientTransactionError',
+      'UnknownTransactionCommitResult',
+    ];
+    const arrayResult = await captureCurrentTermCreateError(labelArrayError);
+    assert.equal(arrayResult.err.statusCode, 503);
+    assert.equal(arrayResult.err.code, 'TRANSACTION_COMMIT_UNKNOWN');
+    assert.match(arrayResult.err.message, /reconcil/i);
+    assert.doesNotMatch(arrayResult.err.message, /please retry|internal driver/i);
   });
 
   it('maps write conflicts to TRANSACTION_CONFLICT rather than stale term version errors', async () => {
@@ -1914,5 +2237,287 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     assert.equal(calls[0].update.$set.label, 'Renamed');
     assert.equal(calls[0].update.$set.isCurrent, false);
     assert.equal(calls[0].update.$inc.__v, 1);
+  });
+
+  it('strictly rejects unsupported fields on department and course PATCH schemas', () => {
+    const validDepartment = academicValidation.updateDepartment.safeParse({
+      params: { id: DEPT_A },
+      body: { name: 'Software Engineering', description: 'Updated department' },
+    });
+    assert.equal(validDepartment.success, true);
+
+    for (const body of [
+      { name: 'Software Engineering', universityId: UNIV_B },
+      { description: 'Updated department', normalizedName: 'software engineering' },
+      { name: 'Software Engineering', unknown: 'field' },
+      { universityId: UNIV_B },
+      {},
+    ]) {
+      const parsed = academicValidation.updateDepartment.safeParse({
+        params: { id: DEPT_A },
+        body,
+      });
+      assert.equal(parsed.success, false, `Department PATCH should reject ${JSON.stringify(body)}`);
+    }
+
+    const validCourse = academicValidation.updateCourse.safeParse({
+      params: { id: COURSE_A },
+      body: { code: 'SEng3041', name: 'Software Architecture', outline: 'Updated outline' },
+    });
+    assert.equal(validCourse.success, true);
+
+    for (const body of [
+      { name: 'Software Architecture', universityId: UNIV_B },
+      { code: 'SEng3041', normalizedName: 'software architecture' },
+      { outline: 'Updated outline', unknown: 'field' },
+      { universityId: UNIV_B },
+      {},
+    ]) {
+      const parsed = academicValidation.updateCourse.safeParse({
+        params: { id: COURSE_A },
+        body,
+      });
+      assert.equal(parsed.success, false, `Course PATCH should reject ${JSON.stringify(body)}`);
+    }
+  });
+
+  it('accepts only full ISO 8601 UTC term timestamps and transforms them to Date', () => {
+    const validStart = '2026-09-01T00:00:00.000Z';
+    const validEnd = '2027-01-15T12:30:45.678Z';
+
+    const parsedCreate = academicValidation.createTerm.safeParse({
+      body: {
+        label: 'Semester 1',
+        startDate: validStart,
+        endDate: validEnd,
+      },
+    });
+    assert.equal(parsedCreate.success, true);
+    assert.equal(parsedCreate.data.body.startDate instanceof Date, true);
+    assert.equal(parsedCreate.data.body.endDate instanceof Date, true);
+    assert.equal(parsedCreate.data.body.startDate.toISOString(), validStart);
+    assert.equal(parsedCreate.data.body.endDate.toISOString(), validEnd);
+
+    const parsedWithoutMilliseconds = academicValidation.createTerm.safeParse({
+      body: {
+        label: 'Semester 2',
+        startDate: '2026-09-01T00:00:00Z',
+        endDate: '2027-01-15T00:00:00Z',
+      },
+    });
+    assert.equal(parsedWithoutMilliseconds.success, true);
+    assert.equal(
+      parsedWithoutMilliseconds.data.body.startDate.toISOString(),
+      '2026-09-01T00:00:00.000Z'
+    );
+
+    const invalidDateValues = [
+      null,
+      true,
+      false,
+      0,
+      1,
+      -1,
+      1710000000000,
+      '',
+      'not-a-date',
+      '2026-09-01',
+      '2026-09-01T00:00:00',
+      '2026-09-01T00:00:00+00:00',
+      '2026-09-01T03:00:00+03:00',
+    ];
+
+    for (const field of ['startDate', 'endDate']) {
+      for (const value of invalidDateValues) {
+        const createBody = {
+          label: 'Invalid Term',
+          startDate: field === 'startDate' ? value : validStart,
+          endDate: field === 'endDate' ? value : validEnd,
+        };
+        const createParsed = academicValidation.createTerm.safeParse({ body: createBody });
+        assert.equal(
+          createParsed.success,
+          false,
+          `createTerm should reject ${field}=${String(value)}`
+        );
+
+        const updateParsed = academicValidation.updateTerm.safeParse({
+          params: { id: TERM_A },
+          body: { [field]: value },
+        });
+        assert.equal(
+          updateParsed.success,
+          false,
+          `updateTerm should reject ${field}=${String(value)}`
+        );
+      }
+    }
+
+    const validPartialStart = academicValidation.updateTerm.safeParse({
+      params: { id: TERM_A },
+      body: { startDate: validStart },
+    });
+    assert.equal(validPartialStart.success, true);
+    assert.equal(validPartialStart.data.body.startDate instanceof Date, true);
+    assert.equal(validPartialStart.data.body.startDate.toISOString(), validStart);
+
+    const validPartialEnd = academicValidation.updateTerm.safeParse({
+      params: { id: TERM_A },
+      body: { endDate: validEnd },
+    });
+    assert.equal(validPartialEnd.success, true);
+    assert.equal(validPartialEnd.data.body.endDate.toISOString(), validEnd);
+
+    const labelOnly = academicValidation.updateTerm.safeParse({
+      params: { id: TERM_A },
+      body: { label: 'Renamed term' },
+    });
+    assert.equal(labelOnly.success, true);
+
+    const invalidRange = academicValidation.createTerm.safeParse({
+      body: {
+        label: 'Invalid Range',
+        startDate: '2027-01-01T00:00:00.000Z',
+        endDate: '2026-09-01T00:00:00.000Z',
+      },
+    });
+    assert.equal(invalidRange.success, false);
+    assert.match(invalidRange.error.issues[0].message, /earlier than endDate/);
+
+    const validRange = academicValidation.createTerm.safeParse({
+      body: {
+        label: 'Valid Range',
+        startDate: validStart,
+        endDate: validEnd,
+      },
+    });
+    assert.equal(validRange.success, true);
+    assert.equal(validRange.data.body.startDate < validRange.data.body.endDate, true);
+  });
+
+  it('rejects client-supplied universityId on Academic PATCH routes before scope stripping', async () => {
+    const app = createTestApp();
+
+    await withHttpServer(app, async (baseUrl) => {
+      const rejectedCases = [
+        [`/api/v1/universities/${UNIV_A}`, { name: 'Updated', universityId: UNIV_B }],
+        [`/api/v1/curriculum/${UNIV_A}`, { academicYear: 4, universityId: UNIV_B }],
+        [`/api/v1/departments/${DEPT_A}`, { name: 'Updated', universityId: UNIV_B }],
+        [`/api/v1/courses/${COURSE_A}`, { name: 'Updated', universityId: UNIV_B }],
+      ];
+
+      for (const [path, body] of rejectedCases) {
+        const response = await requestJson(baseUrl, path, {
+          method: 'PATCH',
+          body,
+          authenticated: true,
+        });
+        assert.equal(response.status, 400, `${path} should reject universityId`);
+        assert.equal(response.json.success, false);
+        assert.equal(response.json.error.code, 'VALIDATION_ERROR');
+      }
+
+      const queryResponse = await requestJson(
+        baseUrl,
+        `/api/v1/universities/${UNIV_A}?universityId=${UNIV_B}`,
+        {
+          method: 'PATCH',
+          body: { name: 'Updated' },
+          authenticated: true,
+        }
+      );
+      assert.equal(queryResponse.status, 400);
+      assert.equal(queryResponse.json.error.code, 'VALIDATION_ERROR');
+
+      const acceptedCases = [
+        [`/api/v1/universities/${UNIV_A}`, { name: 'Updated University' }],
+        [`/api/v1/curriculum/${UNIV_A}`, { academicYear: 4, semester: 2 }],
+        [`/api/v1/departments/${DEPT_A}`, { name: 'Updated Department' }],
+        [`/api/v1/courses/${COURSE_A}`, { name: 'Updated Course' }],
+      ];
+
+      for (const [path, body] of acceptedCases) {
+        const response = await requestJson(baseUrl, path, {
+          method: 'PATCH',
+          body,
+          authenticated: true,
+        });
+        assert.equal(response.status, 200, `${path} should accept supported fields`);
+        assert.equal(response.json.success, true);
+        assert.equal(response.json.data.universityId, UNIV_A);
+        assert.deepEqual(response.json.data.body, body);
+      }
+
+      for (const body of [{ name: 'Updated' }, { name: 'Updated', universityId: UNIV_B }]) {
+        const response = await requestJson(baseUrl, `/api/v1/universities/${UNIV_A}`, {
+          method: 'PATCH',
+          body,
+        });
+        assert.equal(response.status, 401);
+        assert.equal(response.json.error.code, 'UNAUTHENTICATED');
+      }
+    });
+  });
+
+  it('preserves shared scope stripping semantics for non-Academic strict routers', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      if (req.get('x-test-auth') === 'admin') {
+        req.user = TEST_USER;
+      }
+      next();
+    });
+
+    const router = express.Router();
+    router.use(authMiddleware, universityScopeMiddleware);
+    router.patch(
+      '/requests/:id',
+      validate(
+        z.object({
+          params: z.object({ id: z.string().regex(/^[a-fA-F0-9]{24}$/) }),
+          body: z.object({ title: z.string().trim().min(1) }).strict(),
+        })
+      ),
+      (req, res) => {
+        res.status(200).json({
+          success: true,
+          data: {
+            title: req.validated.body.title,
+            universityId: req.universityId,
+            rawBody: req.body,
+            query: req.query,
+          },
+        });
+      }
+    );
+    app.use('/api/v1', router);
+    app.use((err, _req, res, _next) => {
+      res.status(err.statusCode || 500).json({
+        success: false,
+        error: {
+          code: err.code || 'INTERNAL_ERROR',
+          message: err.message,
+        },
+      });
+    });
+
+    await withHttpServer(app, async (baseUrl) => {
+      const response = await requestJson(
+        baseUrl,
+        `/api/v1/requests/${DEPT_A}?universityId=${UNIV_B}`,
+        {
+          method: 'PATCH',
+          body: { title: 'Allowed', universityId: UNIV_B },
+          authenticated: true,
+        }
+      );
+
+      assert.equal(response.status, 200);
+      assert.equal(response.json.data.title, 'Allowed');
+      assert.equal(response.json.data.universityId, UNIV_A);
+      assert.deepEqual(response.json.data.rawBody, { title: 'Allowed' });
+      assert.deepEqual(response.json.data.query, {});
+    });
   });
 });
