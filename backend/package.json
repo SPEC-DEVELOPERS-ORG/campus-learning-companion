@@ -7,7 +7,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "NODE_ENV=development node --watch src/server.js",
+    "dev": "node --watch scripts/dev.js",
     "check": "node --check src/server.js"
   },
   "dependencies": {
