@@ -51,7 +51,44 @@ function hasForbiddenLeadingMagic(buffer) {
   );
 }
 
-function invalidTextError() {
+const MAX_OOXML_HEADER_BYTES = 256 * 1024;
+const MAX_OOXML_BUFFER_BYTES = 32 * 1024;
+const MAX_OOXML_ENTRIES = 128;
+const OLE2_HEADER_SIZE = 512;
+const MAX_OLE2_DIR_SCAN_BYTES = 16 * 1024;
+const MAX_OLE2_SKIP_BYTES = 4 * 1024 * 1024;
+
+const OOXML_PACKAGE_RULES = Object.freeze({
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': {
+    expectedDir: 'word/',
+    forbiddenDirs: ['ppt/', 'xl/'],
+  },
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': {
+    expectedDir: 'ppt/',
+    forbiddenDirs: ['word/', 'xl/'],
+  },
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': {
+    expectedDir: 'xl/',
+    forbiddenDirs: ['word/', 'ppt/'],
+  },
+});
+
+const OLE2_PACKAGE_RULES = Object.freeze({
+  'application/msword': {
+    expectedStreams: ['WordDocument'],
+    forbiddenStreams: ['PowerPoint Document', 'Workbook', 'Book'],
+  },
+  'application/vnd.ms-powerpoint': {
+    expectedStreams: ['PowerPoint Document'],
+    forbiddenStreams: ['WordDocument', 'Workbook', 'Book'],
+  },
+  'application/vnd.ms-excel': {
+    expectedStreams: ['Workbook', 'Book'],
+    forbiddenStreams: ['WordDocument', 'PowerPoint Document'],
+  },
+});
+
+function invalidFileContentError() {
   return new AppError(
     'Uploaded file content does not match its declared file type',
     HTTP_STATUS.BAD_REQUEST,
@@ -60,15 +97,282 @@ function invalidTextError() {
 }
 
 /**
- * Stateful chunk-boundary-safe validator for UTF-8 text uploads (`text/plain`, `text/markdown`).
- * Checks every chunk for NUL bytes, binary signatures, script/HTML prefixes across
- * whitespace padding/chunk splits, and valid UTF-8 sequences through EOF.
+ * Bounded streaming OOXML package inspector (`.docx`, `.pptx`, `.xlsx`).
+ * Walks ZIP local file headers (`PK\x03\x04`) without extracting or decompressing
+ * untrusted archive entries, rejecting generic ZIPs and cross-format Office renames.
+ */
+export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
+  const zipSig = Buffer.from(ZIP_MAGIC);
+  let buffer = Buffer.alloc(0);
+  let skipRemaining = 0;
+  let dataDescriptorMode = false;
+  let totalBytes = 0;
+  let entryCount = 0;
+  let hasContentTypes = false;
+  let hasExpectedDir = false;
+  let validated = false;
+
+  return {
+    onChunk(chunk) {
+      if (validated) {
+        return;
+      }
+
+      let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) {
+        return;
+      }
+
+      totalBytes += buf.length;
+
+      if (skipRemaining > 0) {
+        if (buf.length <= skipRemaining) {
+          skipRemaining -= buf.length;
+          return;
+        }
+        buf = buf.subarray(skipRemaining);
+        skipRemaining = 0;
+      }
+
+      if (totalBytes > MAX_OOXML_HEADER_BYTES && !hasContentTypes) {
+        throw invalidFileContentError();
+      }
+      if (totalBytes > MAX_OOXML_HEADER_BYTES && hasContentTypes) {
+        buffer = Buffer.alloc(0);
+        return;
+      }
+
+      buffer = buffer.length > 0 ? Buffer.concat([buffer, buf]) : buf;
+      if (buffer.length > MAX_OOXML_BUFFER_BYTES && !dataDescriptorMode) {
+        throw invalidFileContentError();
+      }
+
+      while (!validated && entryCount < MAX_OOXML_ENTRIES) {
+        if (dataDescriptorMode) {
+          const nextSigIdx = buffer.indexOf(zipSig);
+          if (nextSigIdx === -1) {
+            if (buffer.length > 3) {
+              buffer = buffer.subarray(buffer.length - 3);
+            }
+            break;
+          }
+          buffer = buffer.subarray(nextSigIdx);
+          dataDescriptorMode = false;
+        }
+
+        if (buffer.length < 30) {
+          break;
+        }
+
+        if (!hasMagicAt(buffer, ZIP_MAGIC, 0)) {
+          if (entryCount === 0) {
+            throw invalidFileContentError();
+          }
+          break;
+        }
+
+        const flags = buffer.readUInt16LE(6);
+        const compressedSize = buffer.readUInt32LE(18);
+        const fileNameLen = buffer.readUInt16LE(26);
+        const extraLen = buffer.readUInt16LE(28);
+
+        if (fileNameLen === 0 || fileNameLen > 512) {
+          throw invalidFileContentError();
+        }
+
+        const headerTotalSize = 30 + fileNameLen + extraLen;
+        if (headerTotalSize > MAX_OOXML_BUFFER_BYTES) {
+          throw invalidFileContentError();
+        }
+        if (buffer.length < headerTotalSize) {
+          break;
+        }
+
+        const entryName = buffer.subarray(30, 30 + fileNameLen).toString('utf8');
+        entryCount += 1;
+
+        if (forbiddenDirs.some((dir) => entryName.startsWith(dir))) {
+          throw invalidFileContentError();
+        }
+        if (entryName === '[Content_Types].xml') {
+          hasContentTypes = true;
+        }
+        if (entryName.startsWith(expectedDir)) {
+          hasExpectedDir = true;
+          validated = true;
+          buffer = Buffer.alloc(0);
+          return;
+        }
+
+        const remaining = buffer.subarray(headerTotalSize);
+        if (flags & 0x0008) {
+          dataDescriptorMode = true;
+          buffer = remaining;
+        } else if (remaining.length >= compressedSize) {
+          buffer = remaining.subarray(compressedSize);
+        } else {
+          skipRemaining = compressedSize - remaining.length;
+          buffer = Buffer.alloc(0);
+          break;
+        }
+      }
+    },
+
+    onEnd() {
+      if (validated) {
+        return;
+      }
+      if (entryCount === 0) {
+        throw invalidFileContentError();
+      }
+      // Require the format-specific root directory unless we hit the bounded
+      // header scan cap after already confirming an OOXML `[Content_Types].xml`.
+      if (!hasExpectedDir && !(hasContentTypes && totalBytes > MAX_OOXML_HEADER_BYTES)) {
+        throw invalidFileContentError();
+      }
+    },
+  };
+}
+
+/**
+ * Bounded streaming OLE2 Compound File Binary inspector (`.doc`, `.ppt`, `.xls`).
+ * Validates OLE2 header metadata, skips directly to the directory sector without buffering
+ * intermediate payloads, and verifies expected Office stream entries.
+ */
+export function createOle2StreamValidator({ expectedStreams, forbiddenStreams }) {
+  let headerBuf = Buffer.alloc(0);
+  let headerParsed = false;
+  let streamOffset = 0;
+  let dirStartOffset = 0;
+  let dirEndOffset = 0;
+  let dirBuf = Buffer.alloc(0);
+  let validated = false;
+
+  function inspectDirectoryEntries() {
+    while (dirBuf.length >= 128) {
+      const entry = dirBuf.subarray(0, 128);
+      dirBuf = dirBuf.subarray(128);
+
+      const nameByteLen = entry.readUInt16LE(64);
+      const objectType = entry[66];
+
+      if (nameByteLen >= 2 && nameByteLen <= 64 && nameByteLen % 2 === 0) {
+        const name = entry.subarray(0, nameByteLen - 2).toString('utf16le');
+        if (forbiddenStreams.includes(name)) {
+          throw invalidFileContentError();
+        }
+        if (objectType === 2 && expectedStreams.includes(name)) {
+          validated = true;
+          dirBuf = Buffer.alloc(0);
+          return;
+        }
+      }
+    }
+  }
+
+  return {
+    onChunk(chunk) {
+      if (validated) {
+        return;
+      }
+
+      let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) {
+        return;
+      }
+
+      if (!headerParsed) {
+        const needed = OLE2_HEADER_SIZE - headerBuf.length;
+        const take = Math.min(needed, buf.length);
+        headerBuf =
+          headerBuf.length > 0
+            ? Buffer.concat([headerBuf, buf.subarray(0, take)])
+            : buf.subarray(0, take);
+        streamOffset += take;
+        buf = buf.subarray(take);
+
+        if (headerBuf.length < OLE2_HEADER_SIZE) {
+          return;
+        }
+
+        if (!hasMagicAt(headerBuf, OLE2_MAGIC, 0) || headerBuf.readUInt16LE(28) !== 0xfffe) {
+          throw invalidFileContentError();
+        }
+
+        const sectorShift = headerBuf.readUInt16LE(30);
+        if (sectorShift !== 9 && sectorShift !== 12) {
+          throw invalidFileContentError();
+        }
+
+        const sectorSize = 1 << sectorShift;
+        const firstDirSector = headerBuf.readUInt32LE(48);
+        dirStartOffset = (firstDirSector + 1) * sectorSize;
+        if (dirStartOffset < OLE2_HEADER_SIZE || dirStartOffset > MAX_OLE2_SKIP_BYTES) {
+          throw invalidFileContentError();
+        }
+
+        dirEndOffset = dirStartOffset + Math.min(MAX_OLE2_DIR_SCAN_BYTES, sectorSize * 4);
+        headerParsed = true;
+        headerBuf = null;
+      }
+
+      if (buf.length === 0) {
+        return;
+      }
+
+      const chunkStart = streamOffset;
+      const chunkEnd = streamOffset + buf.length;
+      streamOffset = chunkEnd;
+
+      if (chunkEnd <= dirStartOffset) {
+        return;
+      }
+
+      if (chunkStart < dirEndOffset) {
+        const sliceStart = Math.max(0, dirStartOffset - chunkStart);
+        const sliceEnd = Math.min(buf.length, dirEndOffset - chunkStart);
+        const part = buf.subarray(sliceStart, sliceEnd);
+        dirBuf = dirBuf.length > 0 ? Buffer.concat([dirBuf, part]) : part;
+
+        inspectDirectoryEntries();
+        if (validated) {
+          return;
+        }
+      }
+
+      if (streamOffset >= dirEndOffset) {
+        throw invalidFileContentError();
+      }
+    },
+
+    onEnd() {
+      if (!validated) {
+        throw invalidFileContentError();
+      }
+    },
+  };
+}
+
+/**
+ * Stateful chunk-boundary-safe validator for text and Office package uploads.
+ * - Text (`text/plain`, `text/markdown`): validates UTF-8 across chunks, late NUL bytes,
+ *   and forbidden executable/script prefixes across whitespace padding.
+ * - OOXML (`.docx`, `.pptx`, `.xlsx`): bounded ZIP local header inspection.
+ * - OLE2 (`.doc`, `.ppt`, `.xls`): bounded OLE2 directory stream inspection.
  */
 export function createUploadStreamValidator(mimeType) {
   const normalizedMime = String(mimeType || '')
     .split(';')[0]
     .trim()
     .toLowerCase();
+
+  if (OOXML_PACKAGE_RULES[normalizedMime]) {
+    return createOoxmlStreamValidator(OOXML_PACKAGE_RULES[normalizedMime]);
+  }
+
+  if (OLE2_PACKAGE_RULES[normalizedMime]) {
+    return createOle2StreamValidator(OLE2_PACKAGE_RULES[normalizedMime]);
+  }
 
   if (!TEXT_MIME_TYPES.has(normalizedMime)) {
     return null;
@@ -87,14 +391,14 @@ export function createUploadStreamValidator(mimeType) {
       }
 
       if (buf.includes(0x00)) {
-        throw invalidTextError();
+        throw invalidFileContentError();
       }
 
       if (leadingMagicBytes.length < 8) {
         const needed = 8 - leadingMagicBytes.length;
         leadingMagicBytes = Buffer.concat([leadingMagicBytes, buf.subarray(0, needed)]);
         if (hasForbiddenLeadingMagic(leadingMagicBytes)) {
-          throw invalidTextError();
+          throw invalidFileContentError();
         }
       }
 
@@ -102,7 +406,7 @@ export function createUploadStreamValidator(mimeType) {
       try {
         decoded = decoder.decode(buf, { stream: true });
       } catch {
-        throw invalidTextError();
+        throw invalidFileContentError();
       }
 
       if (leadingTextSample.length < 32 && decoded.length > 0) {
@@ -111,7 +415,7 @@ export function createUploadStreamValidator(mimeType) {
           foundNonWhitespace = true;
           leadingTextSample += slice.slice(0, 32 - leadingTextSample.length);
           if (FORBIDDEN_TEXT_PREFIX_STREAM.test(leadingTextSample)) {
-            throw invalidTextError();
+            throw invalidFileContentError();
           }
         }
       }
@@ -121,11 +425,11 @@ export function createUploadStreamValidator(mimeType) {
       try {
         decoder.decode(new Uint8Array(0), { stream: false });
       } catch {
-        throw invalidTextError();
+        throw invalidFileContentError();
       }
 
       if (FORBIDDEN_TEXT_PREFIX_EOF.test(leadingTextSample)) {
-        throw invalidTextError();
+        throw invalidFileContentError();
       }
     },
   };

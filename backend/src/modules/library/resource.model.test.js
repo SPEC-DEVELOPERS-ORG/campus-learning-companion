@@ -1,7 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
-import { Resource, RESOURCE_STATUSES, RESOURCE_TYPES } from './resource.model.js';
+import {
+  ensureResourceIndexesReady,
+  Resource,
+  RESOURCE_STATUSES,
+  RESOURCE_TYPES,
+} from './resource.model.js';
 
 const UNIV_ID = new mongoose.Types.ObjectId();
 const COURSE_ID = new mongoose.Types.ObjectId();
@@ -16,6 +21,7 @@ describe('Resource Mongoose model', () => {
       PENDING: 'pending',
       APPROVED: 'approved',
       UNPUBLISHED: 'unpublished',
+      DELETING: 'deleting',
     });
   });
 
@@ -110,5 +116,72 @@ describe('Resource Mongoose model', () => {
     });
 
     await assert.rejects(() => doc.validate(), /examYear is only supported for exam resources/);
+  });
+
+  it('validates a deleting tombstone without fileHash so GridFS cleanup remains durable', async () => {
+    const doc = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      type: 'notes',
+      title: 'Deleting Resource Tombstone',
+      gridFsId: GRIDFS_ID,
+      status: RESOURCE_STATUSES.DELETING,
+    });
+
+    await doc.validate();
+    assert.equal(doc.status, 'deleting');
+    assert.equal(doc.fileHash, undefined);
+    assert.equal(String(doc.gridFsId), String(GRIDFS_ID));
+  });
+
+  it('verifies compound unique index readiness on startup and fails when missing', async () => {
+    let createIndexesCalled = false;
+    const readyModel = {
+      async createIndexes() {
+        createIndexesCalled = true;
+      },
+      collection: {
+        async indexes() {
+          return [
+            { key: { _id: 1 } },
+            {
+              key: { universityId: 1, fileHash: 1 },
+              unique: true,
+              partialFilterExpression: { fileHash: { $type: 'string' } },
+            },
+          ];
+        },
+      },
+    };
+
+    await assert.doesNotReject(() => ensureResourceIndexesReady(readyModel));
+    assert.equal(createIndexesCalled, true);
+
+    const missingModel = {
+      async createIndexes() {},
+      collection: {
+        async indexes() {
+          return [{ key: { _id: 1 } }];
+        },
+      },
+    };
+    await assert.rejects(() => ensureResourceIndexesReady(missingModel));
+
+    const nonUniqueModel = {
+      async createIndexes() {},
+      collection: {
+        async indexes() {
+          return [
+            {
+              key: { universityId: 1, fileHash: 1 },
+              unique: false,
+              partialFilterExpression: { fileHash: { $type: 'string' } },
+            },
+          ];
+        },
+      },
+    };
+    await assert.rejects(() => ensureResourceIndexesReady(nonUniqueModel));
   });
 });

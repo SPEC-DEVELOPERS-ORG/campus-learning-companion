@@ -6,6 +6,7 @@ export const RESOURCE_STATUSES = Object.freeze({
   PENDING: 'pending',
   APPROVED: 'approved',
   UNPUBLISHED: 'unpublished',
+  DELETING: 'deleting',
 });
 
 const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
@@ -116,6 +117,10 @@ const resourceSchema = new mongoose.Schema(
  * LIB-04 / LIB-05 / LIB-06 domain invariants enforced at persistence boundary.
  */
 resourceSchema.pre('validate', function validateResourceVariant(next) {
+  if (this.status === RESOURCE_STATUSES.DELETING) {
+    return next();
+  }
+
   if (this.type === 'video') {
     if (!this.externalUrl) {
       this.invalidate('externalUrl', 'Video resources require an externalUrl');
@@ -175,3 +180,32 @@ resourceSchema.set('toJSON', {
 });
 
 export const Resource = mongoose.models.Resource || mongoose.model('Resource', resourceSchema);
+
+/**
+ * Startup readiness contract for Phase 7:
+ * Ensures MongoDB has built `{ universityId: 1, fileHash: 1 }` partial unique index
+ * before Library write endpoints accept traffic. Call after `connectDB()` and before `app.listen()`.
+ */
+export async function ensureResourceIndexesReady(ResourceModel = Resource) {
+  if (typeof ResourceModel.createIndexes === 'function') {
+    await ResourceModel.createIndexes();
+  } else if (typeof ResourceModel.init === 'function') {
+    await ResourceModel.init();
+  }
+
+  if (typeof ResourceModel.collection?.indexes === 'function') {
+    const indexes = await ResourceModel.collection.indexes();
+    const hasUniqueHashIndex = indexes.some(
+      (idx) =>
+        idx?.unique === true &&
+        idx?.key?.universityId === 1 &&
+        idx?.key?.fileHash === 1 &&
+        idx?.partialFilterExpression?.fileHash?.$type === 'string'
+    );
+    if (!hasUniqueHashIndex) {
+      throw new Error(
+        'Missing required unique partial index { universityId: 1, fileHash: 1 } on resources collection'
+      );
+    }
+  }
+}

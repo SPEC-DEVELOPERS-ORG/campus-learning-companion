@@ -722,4 +722,220 @@ describe('Library HTTP routes', () => {
     assert.equal(res.status, 400);
     assert.equal(body.error.code, 'VALIDATION_ERROR');
   });
+
+  it('calls stream.abort() on destroyed download responses and detaches close listeners cleanly', async () => {
+    const { EventEmitter } = await import('node:events');
+    let abortCalled = false;
+    let destroyCalled = false;
+    const abortableStream = new PassThrough();
+    abortableStream.abort = async () => {
+      abortCalled = true;
+      abortableStream.destroy();
+    };
+    const origDestroy = abortableStream.destroy.bind(abortableStream);
+    abortableStream.destroy = (...args) => {
+      destroyCalled = true;
+      return origDestroy(...args);
+    };
+
+    const controller = createLibraryController({
+      service: {
+        async getDownloadStream() {
+          res.destroyed = true;
+          return {
+            stream: abortableStream,
+            fileName: 'lecture.pdf',
+            mimeType: 'application/pdf',
+            fileSize: 64,
+          };
+        },
+      },
+    });
+
+    const res = new EventEmitter();
+    res.destroyed = false;
+    res.setHeader = () => {};
+    await controller.downloadResource(
+      {
+        params: { id: '675f00000000000000000099' },
+        user: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        destroyed: false,
+      },
+      res,
+      () => {}
+    );
+    assert.equal(abortCalled, true);
+    assert.equal(destroyCalled, true);
+
+    // Also verify close listener registered on healthy response is detached on stream close.
+    const liveStream = new PassThrough();
+    const resLive = new EventEmitter();
+    const registeredCloseListeners = [];
+    const origOn = resLive.on.bind(resLive);
+    resLive.on = (event, listener) => {
+      if (event === 'close') {
+        registeredCloseListeners.push(listener);
+      }
+      return origOn(event, listener);
+    };
+    resLive.destroyed = false;
+    resLive.headersSent = false;
+    resLive.setHeader = () => {};
+    resLive.once = resLive.once.bind(resLive);
+    resLive.write = () => true;
+    resLive.end = () => resLive;
+    const controller2 = createLibraryController({
+      service: {
+        async getDownloadStream() {
+          return {
+            stream: liveStream,
+            fileName: 'lecture.pdf',
+            mimeType: 'application/pdf',
+            fileSize: 64,
+          };
+        },
+      },
+    });
+    await controller2.downloadResource(
+      {
+        params: { id: '675f00000000000000000098' },
+        user: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        destroyed: false,
+      },
+      resLive,
+      () => {}
+    );
+    const controllerCloseListener = registeredCloseListeners[0];
+    assert.ok(controllerCloseListener);
+    assert.equal(resLive.listeners('close').includes(controllerCloseListener), true);
+    liveStream.destroy();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resLive.listeners('close').includes(controllerCloseListener), false);
+  });
+
+  it('destroys active download stream without corrupting headers when error occurs mid-body', async () => {
+    const midStream = new PassThrough();
+    const streamApp = express();
+    const validId = '675f00000000000000000077';
+    streamApp.use(
+      '/api/v1/library',
+      createLibraryRouter({
+        service: {
+          async getDownloadStream() {
+            setTimeout(() => {
+              midStream.write(Buffer.from('%PDF-1.7\nfirst-chunk\n'));
+              setTimeout(() => {
+                midStream.destroy(new Error('Mid-stream read error'));
+              }, 10);
+            }, 10);
+            return {
+              stream: midStream,
+              fileName: 'mid-error.pdf',
+              mimeType: 'application/pdf',
+              fileSize: 2048,
+            };
+          },
+        },
+        authMiddleware: testAuthFromHeaders,
+      })
+    );
+    streamApp.use(errorHandler);
+
+    const streamServer = await new Promise((resolve) => {
+      const s = streamApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const targetUrl = `http://127.0.0.1:${streamServer.address().port}/api/v1/library/resources/${validId}/download`;
+      const result = await new Promise((resolve, reject) => {
+        const chunks = [];
+        const req = http.get(
+          targetUrl,
+          {
+            headers: {
+              'x-test-user-id': STUDENT_A,
+              'x-test-university-id': UNIV_A,
+              'x-test-role': ROLES.STUDENT,
+            },
+          },
+          (res) => {
+            res.on('data', (c) => chunks.push(c));
+            res.on('aborted', () =>
+              resolve({
+                aborted: true,
+                status: res.statusCode,
+                body: Buffer.concat(chunks).toString('utf8'),
+              })
+            );
+            res.on('close', () =>
+              resolve({
+                aborted: !res.complete,
+                status: res.statusCode,
+                body: Buffer.concat(chunks).toString('utf8'),
+              })
+            );
+            res.on('end', () =>
+              resolve({
+                aborted: false,
+                status: res.statusCode,
+                body: Buffer.concat(chunks).toString('utf8'),
+              })
+            );
+          }
+        );
+        req.on('error', reject);
+      });
+      assert.equal(result.status, 200);
+      assert.equal(result.aborted, true);
+      assert.match(result.body, /first-chunk/);
+    } finally {
+      midStream.destroy();
+      streamServer.closeAllConnections?.();
+      await new Promise((resolve) => streamServer.close(resolve));
+    }
+  });
+
+  it('rejects generic ZIP uploaded as .docx over HTTP and leaves zero orphaned GridFS files', async () => {
+    const nameBuf = Buffer.from('plain.txt', 'utf8');
+    const dataBuf = Buffer.from('not an office document', 'utf8');
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 8);
+    lfh.writeUInt32LE(dataBuf.length, 18);
+    lfh.writeUInt32LE(dataBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    const genericZip = Buffer.concat([lfh, nameBuf, dataBuf, eocd]);
+
+    const filesBefore = bucket.files.size;
+    const docsBefore = Resource.docs.length;
+    const form = new FormData();
+    form.set('courseId', COURSE_A);
+    form.set('type', 'notes');
+    form.set('title', 'Spoofed Word Doc');
+    form.set(
+      'file',
+      new Blob([genericZip], {
+        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      }),
+      'spoofed.docx'
+    );
+
+    const res = await fetch(`${baseUrl}/resources`, {
+      method: 'POST',
+      headers: {
+        'x-test-user-id': STUDENT_A,
+        'x-test-university-id': UNIV_A,
+        'x-test-role': ROLES.STUDENT,
+      },
+      body: form,
+    });
+    const body = await res.json();
+    assert.equal(res.status, 400);
+    assert.equal(body.error.code, 'INVALID_FILE_CONTENT');
+    assert.equal(bucket.files.size, filesBefore);
+    assert.equal(Resource.docs.length, docsBefore);
+  });
 });

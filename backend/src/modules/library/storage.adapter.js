@@ -7,6 +7,7 @@ import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
 
 export const LIBRARY_BUCKET_NAME = 'libraryFiles';
 export const DEFAULT_MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MiB
+export const DEFAULT_UPLOAD_INACTIVITY_TIMEOUT_MS = 30 * 1000;
 const HEADER_INSPECT_BYTES = 64;
 const MAX_FILENAME_LENGTH = 180;
 
@@ -111,6 +112,7 @@ export function createStorageAdapter({
       mimeType,
       metadata = {},
       maxBytes = DEFAULT_MAX_FILE_SIZE_BYTES,
+      inactivityTimeoutMs = DEFAULT_UPLOAD_INACTIVITY_TIMEOUT_MS,
       inspectHeader,
       createStreamValidator,
       signal,
@@ -144,13 +146,49 @@ export function createStorageAdapter({
         let headerLength = 0;
         let uploadStream = null;
         let meterTransform = null;
+        let stallTimer = null;
         const hasher = crypto.createHash('sha256');
+
+        const clearStallTimer = () => {
+          if (stallTimer) {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+          }
+        };
+
+        const resetStallTimer = () => {
+          clearStallTimer();
+          if (
+            settled ||
+            sourceEnded ||
+            !Number.isFinite(inactivityTimeoutMs) ||
+            inactivityTimeoutMs <= 0
+          ) {
+            return;
+          }
+          stallTimer = setTimeout(() => {
+            if (!settled && !sourceEnded && !stream.readableEnded) {
+              void fail(
+                new AppError(
+                  'Upload timed out due to inactivity before reaching end of file',
+                  HTTP_STATUS.BAD_REQUEST,
+                  'UPLOAD_STALLED'
+                )
+              );
+            }
+          }, inactivityTimeoutMs);
+          if (typeof stallTimer.unref === 'function') {
+            stallTimer.unref();
+          }
+        };
 
         const onMarkSourceEnded = () => {
           sourceEnded = true;
+          clearStallTimer();
         };
 
         const cleanupListeners = () => {
+          clearStallTimer();
           stream.removeListener('data', onInitialData);
           stream.removeListener('end', onInitialEnd);
           stream.removeListener('end', onMarkSourceEnded);
@@ -298,6 +336,7 @@ export function createStorageAdapter({
           meterTransform = new Transform({
             transform(chunk, _encoding, callback) {
               try {
+                resetStallTimer();
                 processChunk(chunk);
                 callback(null, chunk);
               } catch (err) {
@@ -384,6 +423,7 @@ export function createStorageAdapter({
           if (settled || headerChecked) {
             return;
           }
+          resetStallTimer();
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           headerChunks.push(buf);
           headerLength += buf.length;
@@ -415,6 +455,7 @@ export function createStorageAdapter({
         if (signal && typeof signal.addEventListener === 'function') {
           signal.addEventListener('abort', onAbortSignal, { once: true });
         }
+        resetStallTimer();
       });
     },
 
@@ -477,6 +518,16 @@ export function createStorageAdapter({
           'STORAGE_DELETE_FAILED'
         );
       }
+    },
+
+    /**
+     * List staged/older GridFS metadata docs without loading binary chunks
+     * so reconciliation jobs can safely identify unowned files past a grace window.
+     */
+    async listUploadCandidatesOlderThan({ olderThan, limit = 100 } = {}) {
+      const bucket = getBucket();
+      const filter = olderThan ? { uploadDate: { $lt: olderThan } } : {};
+      return bucket.find(filter).limit(limit).toArray();
     },
   };
 }

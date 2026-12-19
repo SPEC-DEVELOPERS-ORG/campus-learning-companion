@@ -26,6 +26,19 @@ function extractActor(req) {
   };
 }
 
+function closeDownloadStream(stream) {
+  if (!stream) {
+    return;
+  }
+  if (typeof stream.abort === 'function') {
+    void Promise.resolve(stream.abort()).catch(() => {});
+    return;
+  }
+  if (typeof stream.destroy === 'function' && !stream.destroyed) {
+    stream.destroy();
+  }
+}
+
 /**
  * Create the thin Library HTTP controller.
  * Delegates business logic, validation, and staged upload rollback to service/validation layers.
@@ -79,9 +92,7 @@ export function createLibraryController({ service = libraryService } = {}) {
     });
 
     if (res.destroyed || req.destroyed) {
-      if (typeof stream.destroy === 'function' && !stream.destroyed) {
-        stream.destroy();
-      }
+      closeDownloadStream(stream);
       return;
     }
 
@@ -95,8 +106,8 @@ export function createLibraryController({ service = libraryService } = {}) {
     }
 
     const onClientClose = () => {
-      if (!res.writableEnded && typeof stream.destroy === 'function' && !stream.destroyed) {
-        stream.destroy();
+      if (!res.writableEnded) {
+        closeDownloadStream(stream);
       }
     };
 
@@ -121,6 +132,10 @@ export function createLibraryController({ service = libraryService } = {}) {
     });
 
     stream.on('end', () => {
+      res.removeListener('close', onClientClose);
+    });
+
+    stream.on('close', () => {
       res.removeListener('close', onClientClose);
     });
 

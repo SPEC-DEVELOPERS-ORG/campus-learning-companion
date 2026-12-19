@@ -33,6 +33,7 @@ function createMockGridFsBucket() {
               _id: id,
               filename,
               length: buffer.length,
+              uploadDate: new Date(),
               metadata: options.metadata || {},
               buffer,
             });
@@ -52,18 +53,41 @@ function createMockGridFsBucket() {
       return writable;
     },
 
-    find(query) {
-      const match = query?._id ? files.get(String(query._id)) : undefined;
-      const list = match ? [match] : [];
-      return {
-        limit() {
-          return {
-            async toArray() {
-              return list;
-            },
-          };
+    find(query = {}) {
+      let list = [...files.values()].filter((entry) => {
+        if (query._id) {
+          return String(entry._id) === String(query._id);
+        }
+        if (query.uploadDate?.$lt instanceof Date) {
+          return (entry.uploadDate || new Date(0)).getTime() < query.uploadDate.$lt.getTime();
+        }
+        if (query.uploadDate?.$lte instanceof Date) {
+          return (entry.uploadDate || new Date(0)).getTime() <= query.uploadDate.$lte.getTime();
+        }
+        return true;
+      });
+      const cursor = {
+        sort(spec = {}) {
+          if (spec.uploadDate) {
+            const dir = spec.uploadDate;
+            list = [...list].sort(
+              (a, b) =>
+                ((a.uploadDate || new Date(0)).getTime() -
+                  (b.uploadDate || new Date(0)).getTime()) *
+                dir
+            );
+          }
+          return cursor;
+        },
+        limit(count) {
+          list = list.slice(0, count);
+          return cursor;
+        },
+        async toArray() {
+          return list;
         },
       };
+      return cursor;
     },
 
     openDownloadStream(id) {
@@ -300,5 +324,99 @@ describe('GridFS storage adapter', () => {
       (err) => err.code === 'INVALID_FILE_CONTENT'
     );
     assert.equal(bucket.files.size, 1);
+  });
+
+  it('aborts and cleans up GridFS upload when source stream stalls past inactivityTimeoutMs', async () => {
+    const bucket = createMockGridFsBucket();
+    const adapter = createStorageAdapter({ getBucket: () => bucket });
+    const stalled = new PassThrough();
+
+    const uploadPromise = adapter.uploadFromStream({
+      stream: stalled,
+      filename: 'stalled.pdf',
+      mimeType: 'application/pdf',
+      inactivityTimeoutMs: 25,
+      inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+    });
+
+    stalled.write(Buffer.from('%PDF-1.7\n' + 'A'.repeat(80)));
+
+    await assert.rejects(
+      () => uploadPromise,
+      (err) => err.code === 'UPLOAD_STALLED'
+    );
+    assert.equal(bucket.files.size, 0);
+    assert.equal(bucket.abortedIds.length, 1);
+  });
+
+  it('aborts partial upload when GridFS uploadStream emits an error mid-stream', async () => {
+    const baseBucket = createMockGridFsBucket();
+    const failingBucket = {
+      ...baseBucket,
+      openUploadStream(filename, options) {
+        const writable = baseBucket.openUploadStream(filename, options);
+        const origWrite = writable.write.bind(writable);
+        let writeCount = 0;
+        writable.write = (chunk, encoding, cb) => {
+          writeCount += 1;
+          if (writeCount >= 2) {
+            process.nextTick(() => writable.destroy(new Error('GridFS chunk write failed')));
+            return false;
+          }
+          return origWrite(chunk, encoding, cb);
+        };
+        return writable;
+      },
+    };
+    const adapter = createStorageAdapter({ getBucket: () => failingBucket });
+
+    const source = Readable.from([
+      Buffer.from('%PDF-1.7\n' + 'A'.repeat(64)),
+      Buffer.from('B'.repeat(64)),
+    ]);
+
+    await assert.rejects(
+      () =>
+        adapter.uploadFromStream({
+          stream: source,
+          filename: 'chunk-fail.pdf',
+          mimeType: 'application/pdf',
+          inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+        }),
+      (err) => err.code === 'STORAGE_UPLOAD_FAILED'
+    );
+    assert.equal(baseBucket.files.size, 0);
+    assert.equal(baseBucket.abortedIds.length, 1);
+  });
+
+  it('lists GridFS upload candidates older than the reconciliation cutoff', async () => {
+    const bucket = createMockGridFsBucket();
+    const adapter = createStorageAdapter({ getBucket: () => bucket });
+
+    const aged = await adapter.uploadFromStream({
+      stream: Readable.from([Buffer.from('%PDF-1.7\nAged file content')]),
+      filename: 'aged.pdf',
+      mimeType: 'application/pdf',
+      metadata: { universityId: 'univ-1', uploaderId: 'user-1' },
+      inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+    });
+    const fresh = await adapter.uploadFromStream({
+      stream: Readable.from([Buffer.from('%PDF-1.7\nFresh file content')]),
+      filename: 'fresh.pdf',
+      mimeType: 'application/pdf',
+      metadata: { universityId: 'univ-1', uploaderId: 'user-1' },
+      inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+    });
+
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+    bucket.files.get(String(aged.gridFsId)).uploadDate = tenMinutesAgo;
+
+    const candidates = await adapter.listUploadCandidatesOlderThan({
+      olderThan: new Date(Date.now() - 60 * 1000),
+      limit: 10,
+    });
+    assert.equal(candidates.length, 1);
+    assert.equal(String(candidates[0]._id), String(aged.gridFsId));
+    assert.notEqual(String(candidates[0]._id), String(fresh.gridFsId));
   });
 });

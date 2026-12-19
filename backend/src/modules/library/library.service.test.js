@@ -22,12 +22,45 @@ function createMemoryResourceModel() {
       if (key === '$or') {
         return value.some((clause) => matchesFilter(doc, clause));
       }
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
-        if (value instanceof RegExp) {
-          return value.test(String(doc[key] || ''));
-        }
-        if (Array.isArray(value.$in)) {
-          return value.$in.includes(doc[key]);
+      if (value instanceof RegExp) {
+        return value.test(String(doc[key] || ''));
+      }
+      if (
+        value &&
+        typeof value === 'object' &&
+        !(value instanceof Date) &&
+        !(value instanceof mongoose.Types.ObjectId) &&
+        !Array.isArray(value)
+      ) {
+        const keys = Object.keys(value);
+        if (keys.some((k) => k.startsWith('$'))) {
+          if ('$in' in value && !value.$in.includes(doc[key])) {
+            return false;
+          }
+          if ('$ne' in value && String(doc[key]) === String(value.$ne)) {
+            return false;
+          }
+          if ('$exists' in value) {
+            const exists = doc[key] !== undefined;
+            if (Boolean(value.$exists) !== exists) {
+              return false;
+            }
+          }
+          if ('$lte' in value) {
+            const actual = doc[key] instanceof Date ? doc[key].getTime() : Number(doc[key]);
+            const bound = value.$lte instanceof Date ? value.$lte.getTime() : Number(value.$lte);
+            if (!(actual <= bound)) {
+              return false;
+            }
+          }
+          if ('$gte' in value) {
+            const actual = doc[key] instanceof Date ? doc[key].getTime() : Number(doc[key]);
+            const bound = value.$gte instanceof Date ? value.$gte.getTime() : Number(value.$gte);
+            if (!(actual >= bound)) {
+              return false;
+            }
+          }
+          return true;
         }
       }
       return String(doc[key]) === String(value);
@@ -91,8 +124,17 @@ function createMemoryResourceModel() {
       if (idx < 0) {
         return null;
       }
-      const patch = update?.$set ? update.$set : update;
-      docs[idx] = { ...docs[idx], ...patch, updatedAt: new Date() };
+      const next = { ...docs[idx], updatedAt: new Date() };
+      const patch = update?.$set ? update.$set : !update?.$unset ? update : null;
+      if (patch) {
+        Object.assign(next, patch);
+      }
+      if (update?.$unset) {
+        for (const field of Object.keys(update.$unset)) {
+          delete next[field];
+        }
+      }
+      docs[idx] = next;
       return wrapDoc(docs[idx]);
     },
 
@@ -152,8 +194,25 @@ function createMemoryStorage() {
   return {
     files,
     deleted,
-    seedFile(id, content, mimeType = 'application/pdf') {
-      files.set(String(id), { buffer: Buffer.from(content), mimeType, filename: 'file.pdf' });
+    seedFile(id, content, mimeType = 'application/pdf', extra = {}) {
+      files.set(String(id), {
+        buffer: Buffer.from(content),
+        mimeType,
+        filename: extra.filename || 'file.pdf',
+        uploadDate: extra.uploadDate || new Date(),
+        metadata: extra.metadata || {},
+      });
+    },
+    async listUploadCandidatesOlderThan({ olderThan, limit = 100 } = {}) {
+      return [...files.entries()]
+        .filter(([, entry]) => entry.uploadDate.getTime() <= olderThan.getTime())
+        .slice(0, limit)
+        .map(([id, entry]) => ({
+          _id: id,
+          filename: entry.filename,
+          uploadDate: entry.uploadDate,
+          metadata: entry.metadata,
+        }));
     },
     async openDownloadStream(gridFsId) {
       const entry = files.get(String(gridFsId));
@@ -851,5 +910,323 @@ describe('Library service business rules and isolation', () => {
     });
     assert.equal(beforeCap.pagination.totalPages, 10000);
     assert.equal(beforeCap.pagination.hasMore, true);
+  });
+
+  it('rejects invalid ObjectIds on moderation methods with VALIDATION_ERROR', async () => {
+    const { service } = makeHarness();
+    const actor = { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR };
+
+    for (const op of [
+      () =>
+        service.approveResourceForModeration({ resourceId: 'bad-id', universityId: UNIV_A, actor }),
+      () =>
+        service.approveResourceForModeration({
+          resourceId: COURSE_A1,
+          universityId: 'bad-univ',
+          actor,
+        }),
+      () => service.rejectResourceForModeration({ resourceId: 'bad-id', universityId: UNIV_A }),
+      () =>
+        service.rejectResourceForModeration({ resourceId: COURSE_A1, universityId: 'bad-univ' }),
+      () =>
+        service.unpublishResourceForModeration({
+          resourceId: 'bad-id',
+          universityId: UNIV_A,
+          actor,
+          reason: 'Outdated',
+        }),
+    ]) {
+      await assert.rejects(op, (err) => err.code === 'VALIDATION_ERROR' && err.statusCode === 400);
+    }
+  });
+
+  it('allows only one winner when approval and rejection race concurrently', async () => {
+    const { Resource, storageAdapter, service } = makeHarness();
+
+    const baseFindOneAndUpdate = Resource.findOneAndUpdate.bind(Resource);
+    Resource.findOneAndUpdate = async (filter, update) => {
+      await Promise.resolve();
+      return baseFindOneAndUpdate(filter, update);
+    };
+
+    const g1 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g1, '%PDF-1.7\nrace-1');
+    const pending1 = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Race 1' },
+      file: {
+        gridFsId: g1,
+        fileHash: 'r'.repeat(64),
+        filename: 'r1.pdf',
+        mimeType: 'application/pdf',
+        size: 15,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    const race1 = await Promise.allSettled([
+      service.approveResourceForModeration({
+        resourceId: pending1.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+      service.rejectResourceForModeration({ resourceId: pending1.id, universityId: UNIV_A }),
+    ]);
+
+    assert.equal(race1[0].status, 'fulfilled');
+    assert.equal(race1[1].status, 'rejected');
+    assert.equal(storageAdapter.files.has(String(g1)), true);
+
+    const g2 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g2, '%PDF-1.7\nrace-2');
+    const pending2 = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Race 2' },
+      file: {
+        gridFsId: g2,
+        fileHash: 's'.repeat(64),
+        filename: 'r2.pdf',
+        mimeType: 'application/pdf',
+        size: 15,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    const race2 = await Promise.allSettled([
+      service.rejectResourceForModeration({ resourceId: pending2.id, universityId: UNIV_A }),
+      service.approveResourceForModeration({
+        resourceId: pending2.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+    ]);
+
+    assert.equal(race2[0].status, 'fulfilled');
+    assert.equal(race2[1].status, 'rejected');
+    assert.equal(race2[1].reason.code, 'RESOURCE_NOT_FOUND');
+    assert.equal(storageAdapter.files.has(String(g2)), false);
+  });
+
+  it('uses a durable deleting tombstone when GridFS deletion fails and reconciles aged orphans safely', async () => {
+    const { Resource, storageAdapter, service } = makeHarness();
+    const gridFsId = new mongoose.Types.ObjectId();
+    const fileHash = 'd'.repeat(64);
+    storageAdapter.seedFile(gridFsId, '%PDF-1.7\nto-reject');
+
+    const pending = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Rejected Upload' },
+      file: {
+        gridFsId,
+        fileHash,
+        filename: 'reject.pdf',
+        mimeType: 'application/pdf',
+        size: 18,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    const origDelete = storageAdapter.deleteFile.bind(storageAdapter);
+    let failDelete = true;
+    storageAdapter.deleteFile = async (id) => {
+      if (failDelete) {
+        throw new Error('GridFS network hiccup');
+      }
+      return origDelete(id);
+    };
+
+    await assert.rejects(
+      () => service.rejectResourceForModeration({ resourceId: pending.id, universityId: UNIV_A }),
+      /GridFS network hiccup/
+    );
+
+    // Tombstone remains durable with gridFsId, hides resource from reads, and clears fileHash so re-upload works.
+    const tombstone = Resource.docs.find((d) => String(d._id) === pending.id);
+    assert.equal(tombstone.status, 'deleting');
+    assert.equal(String(tombstone.gridFsId), String(gridFsId));
+    assert.equal(tombstone.fileHash, undefined);
+    await assert.rejects(
+      () =>
+        service.getResourceById({
+          resourceId: pending.id,
+          actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+        }),
+      (err) => err.statusCode === 404
+    );
+
+    // Same content hash can now be uploaded cleanly while GridFS cleanup retries.
+    const gReupload = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gReupload, '%PDF-1.7\nto-reject');
+    const reuploaded = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Clean Reupload' },
+      file: {
+        gridFsId: gReupload,
+        fileHash,
+        filename: 'reupload.pdf',
+        mimeType: 'application/pdf',
+        size: 18,
+      },
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(reuploaded.status, 'approved');
+
+    // Retrying reject completes GridFS deletion and removes tombstone.
+    failDelete = false;
+    const retryResult = await service.rejectResourceForModeration({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+    });
+    assert.equal(retryResult.deleted, true);
+    assert.equal(storageAdapter.files.has(String(gridFsId)), false);
+    assert.equal(
+      Resource.docs.some((d) => String(d._id) === pending.id),
+      false
+    );
+
+    // Storage reconciliation cleans aged unowned GridFS blobs without touching owned resources.
+    const oldUnownedId = new mongoose.Types.ObjectId();
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+    storageAdapter.seedFile(oldUnownedId, '%PDF-1.7\norphan', 'application/pdf', {
+      uploadDate: tenMinutesAgo,
+    });
+    storageAdapter.files.get(String(gReupload)).uploadDate = tenMinutesAgo;
+
+    const report = await service.reconcileLibraryStorage({ graceWindowMs: 60_000, limit: 20 });
+    assert.equal(report.orphansCleared, 1);
+    assert.equal(storageAdapter.files.has(String(oldUnownedId)), false);
+    assert.equal(storageAdapter.files.has(String(gReupload)), true);
+  });
+
+  it('recovers committed Resource inserts on ambiguous create errors and never deletes unverified GridFS files', async () => {
+    const { Resource, storageAdapter, service } = makeHarness();
+    const origCreate = Resource.create.bind(Resource);
+    const origFindOne = Resource.findOne.bind(Resource);
+
+    // Case A: MongoDB commits insert before returning network error -> recover committed resource & keep binary.
+    const gCommitted = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gCommitted, '%PDF-1.7\ncommitted');
+    Resource.create = async (input) => {
+      await origCreate(input);
+      throw new Error('ECONNRESET after commit');
+    };
+
+    const recovered = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Recovered Note' },
+      file: {
+        gridFsId: gCommitted,
+        fileHash: 'c'.repeat(64),
+        filename: 'committed.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(recovered.status, 'pending');
+    assert.equal(storageAdapter.files.has(String(gCommitted)), true);
+
+    // Case B: Insert fails and ownership verification query also fails -> preserve GridFS binary.
+    const gUncertain = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gUncertain, '%PDF-1.7\nuncertain');
+    Resource.create = async () => {
+      throw new Error('Write concern timeout');
+    };
+    let findOneCallCount = 0;
+    Resource.findOne = async (filter) => {
+      findOneCallCount += 1;
+      if (findOneCallCount >= 2) {
+        throw new Error('Topology destroyed');
+      }
+      return origFindOne(filter);
+    };
+
+    await assert.rejects(
+      () =>
+        service.createResource({
+          payload: { courseId: COURSE_A1, type: 'notes', title: 'Uncertain Note' },
+          file: {
+            gridFsId: gUncertain,
+            fileHash: 'u'.repeat(64),
+            filename: 'uncertain.pdf',
+            mimeType: 'application/pdf',
+            size: 19,
+          },
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      /Write concern timeout/
+    );
+    assert.equal(storageAdapter.files.has(String(gUncertain)), true);
+
+    // Case C: Insert fails and ownership check confirms no Resource -> clean up staged GridFS binary.
+    Resource.findOne = origFindOne;
+    const gConfirmedMissing = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gConfirmedMissing, '%PDF-1.7\ncleanup');
+
+    await assert.rejects(
+      () =>
+        service.createResource({
+          payload: { courseId: COURSE_A1, type: 'notes', title: 'Missing Note' },
+          file: {
+            gridFsId: gConfirmedMissing,
+            fileHash: 'm'.repeat(64),
+            filename: 'missing.pdf',
+            mimeType: 'application/pdf',
+            size: 16,
+          },
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      /Write concern timeout/
+    );
+    assert.equal(storageAdapter.files.has(String(gConfirmedMissing)), false);
+  });
+
+  it('keeps vectorCleanupPending true until a real AI unpublish hook is registered and runs reconciliation', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+      },
+    });
+
+    const gId = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gId, '%PDF-1.7\nai-unpublish');
+    const created = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'AI Resource' },
+      file: {
+        gridFsId: gId,
+        fileHash: 'v'.repeat(64),
+        filename: 'ai.pdf',
+        mimeType: 'application/pdf',
+        size: 22,
+      },
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+
+    // Placeholder hook leaves vectorCleanupPending: true and returns explicit pending_hook status.
+    const unpublished = await service.unpublishResourceForModeration({
+      resourceId: created.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(unpublished.status, 'unpublished');
+    assert.equal(unpublished.vectorCleanupStatus, 'pending_hook');
+    assert.equal(Resource.docs[0].vectorCleanupPending, true);
+
+    await service.reconcilePendingVectorCleanups();
+    assert.equal(Resource.docs[0].vectorCleanupPending, true);
+
+    // Wiring Module 6 hook enables reconciliation to complete pending vector cleanups.
+    const cleanedIds = [];
+    service.registerHooks({
+      async onResourceUnpublished({ resource }) {
+        cleanedIds.push(String(resource._id));
+      },
+    });
+
+    const reconcileResult = await service.reconcilePendingVectorCleanups();
+    assert.equal(reconcileResult.succeeded, 1);
+    assert.deepEqual(cleanedIds, [created.id]);
+    assert.equal(Resource.docs[0].vectorCleanupPending, false);
   });
 });
