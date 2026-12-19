@@ -1,0 +1,613 @@
+/**
+ * AUTH SERVICE TESTS
+ * Tests for authentication business logic.
+ *
+ * TEST COVERAGE:
+ * 1. User Registration (email verification token generation)
+ * 2. Email Verification (token hash validation)
+ * 3. Login (credentials validation, JWT generation)
+ * 4. Token Refresh (rotation, family tracking)
+ * 5. Token Reuse Detection (family revocation)
+ * 6. Logout (single token revocation)
+ * 7. Password Reset (token generation and validation)
+ * 8. Access Token Verification (JWT decode)
+ *
+ * DEPENDENCIES:
+ * - MongoDB connection (via mongoose)
+ * - User model
+ * - RefreshToken model
+ * - jsonwebtoken
+ *
+ * RUN: node backend/src/modules/auth/auth.service.test.js
+ */
+
+import mongoose from 'mongoose';
+import jwt from 'jsonwebtoken';
+import { User } from './user.model.js';
+import { RefreshToken } from './refreshToken.model.js';
+import * as authService from './auth.service.js';
+import { env } from '../../config/env.js';
+
+let testUniversityId;
+
+// === TEST RUNNER ===
+(async function runTests() {
+  let failureCount = 0;
+
+  try {
+    // Connect to MongoDB
+    await mongoose.connect(env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test');
+    console.log('✓ Connected to MongoDB');
+
+    // Setup: Create test university ID
+    testUniversityId = new mongoose.Types.ObjectId();
+
+    // Run tests
+    await test1_Register_CreatesUser_AndReturnsVerificationToken();
+    await test2_Register_ThrowsError_IfEmailAlreadyExists();
+    await test3_VerifyEmail_MarksEmailVerified_WithValidToken();
+    await test4_VerifyEmail_ThrowsError_WithInvalidToken();
+    await test5_Login_ReturnsTokens_WithValidCredentials();
+    await test6_Login_ThrowsError_IfEmailNotVerified();
+    await test7_Login_ThrowsError_WithInvalidPassword();
+    await test8_Refresh_RotatesToken_WithValidRefreshToken();
+    await test9_Refresh_RevokesFamily_OnTokenReuse();
+    await test10_Logout_RevokesToken();
+    await test11_ForgotPassword_GeneratesResetToken();
+    await test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens();
+    await test13_VerifyAccessToken_DecodesValidToken();
+    await test14_TokenRotation_MaintainsSameFamily();
+
+    // Summary
+    if (failureCount === 0) {
+      console.log('\n✅ All 14 tests passed');
+      process.exitCode = 0;
+    } else {
+      console.log(`\n❌ ${failureCount} test(s) failed`);
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error('Fatal error:', err);
+    process.exitCode = 1;
+  } finally {
+    await mongoose.connection.close();
+  }
+
+  /**
+   * Test helper: Run a single test and track failures.
+   */
+  async function runTest(name, fn) {
+    try {
+      await fn();
+      console.log(`✓ ${name}`);
+    } catch (err) {
+      console.error(`✗ ${name}`);
+      console.error(`  Error: ${err.message}`);
+      failureCount++;
+    }
+  }
+
+  // === TESTS ===
+
+  async function test1_Register_CreatesUser_AndReturnsVerificationToken() {
+    await runTest('Test 1: Register creates user and returns verification token', async () => {
+      await User.deleteMany({ email: 'test1@university.edu' });
+
+      const result = await authService.register({
+        email: 'test1@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Assert user created
+      if (!result.user || !result.user.id) throw new Error('User not created');
+      if (result.user.email !== 'test1@university.edu') throw new Error('Email mismatch');
+      if (result.user.role !== 'student') throw new Error('Default role should be student');
+      if (result.user.emailVerified !== false) throw new Error('Email should not be verified initially');
+
+      // Assert verification token returned (raw token, not hash)
+      if (!result.verificationToken || result.verificationToken.length !== 64) {
+        throw new Error('Verification token should be 32-byte hex string (64 chars)');
+      }
+
+      // Assert token stored as hash in database
+      const user = await User.findById(result.user.id).select('+emailVerificationToken +emailVerificationExpires');
+      if (!user.emailVerificationToken) throw new Error('Token hash not stored');
+      if (user.emailVerificationToken === result.verificationToken) {
+        throw new Error('Token should be hashed in database, not plaintext');
+      }
+
+      // Verify hash matches
+      const expectedHash = User.hashToken(result.verificationToken);
+      if (user.emailVerificationToken !== expectedHash) throw new Error('Token hash mismatch');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test1@university.edu' });
+    });
+  }
+
+  async function test2_Register_ThrowsError_IfEmailAlreadyExists() {
+    await runTest('Test 2: Register throws error if email already exists', async () => {
+      await User.deleteMany({ email: 'test2@university.edu' });
+
+      // Create first user
+      await authService.register({
+        email: 'test2@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Attempt to create duplicate user
+      try {
+        await authService.register({
+          email: 'test2@university.edu',
+          password: 'AnotherPass123!',
+          fullName: 'Duplicate User',
+          universityId: testUniversityId.toString(),
+        });
+        throw new Error('Should have thrown USER_ALREADY_EXISTS error');
+      } catch (err) {
+        if (err.code !== 'USER_ALREADY_EXISTS') throw err;
+      }
+
+      // Cleanup
+      await User.deleteMany({ email: 'test2@university.edu' });
+    });
+  }
+
+  async function test3_VerifyEmail_MarksEmailVerified_WithValidToken() {
+    await runTest('Test 3: VerifyEmail marks email as verified with valid token', async () => {
+      await User.deleteMany({ email: 'test3@university.edu' });
+
+      // Register user
+      const { user, verificationToken } = await authService.register({
+        email: 'test3@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Verify email
+      const result = await authService.verifyEmail(verificationToken);
+
+      // Assert email marked as verified
+      if (result.emailVerified !== true) throw new Error('Email should be verified');
+
+      // Assert token cleared in database
+      const updatedUser = await User.findById(user.id).select('+emailVerificationToken +emailVerificationExpires');
+      if (updatedUser.emailVerificationToken !== null) throw new Error('Token should be cleared');
+      if (updatedUser.emailVerificationExpires !== null) throw new Error('Token expiry should be cleared');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test3@university.edu' });
+    });
+  }
+
+  async function test4_VerifyEmail_ThrowsError_WithInvalidToken() {
+    await runTest('Test 4: VerifyEmail throws error with invalid token', async () => {
+      const invalidToken = 'a'.repeat(64);
+
+      try {
+        await authService.verifyEmail(invalidToken);
+        throw new Error('Should have thrown INVALID_VERIFICATION_TOKEN error');
+      } catch (err) {
+        if (err.code !== 'INVALID_VERIFICATION_TOKEN') throw err;
+      }
+    });
+  }
+
+  async function test5_Login_ReturnsTokens_WithValidCredentials() {
+    await runTest('Test 5: Login returns tokens with valid credentials', async () => {
+      await User.deleteMany({ email: 'test5@university.edu' });
+      await RefreshToken.deleteMany({});
+
+      // Register and verify user
+      const { user, verificationToken } = await authService.register({
+        email: 'test5@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+
+      // Login
+      const result = await authService.login({
+        email: 'test5@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+        deviceInfo: 'test-device',
+      });
+
+      // Assert tokens returned
+      if (!result.accessToken) throw new Error('Access token missing');
+      if (!result.refreshToken) throw new Error('Refresh token missing');
+      if (!result.refreshTokenExpiresAt) throw new Error('Refresh token expiry missing');
+
+      // Verify access token payload
+      const accessPayload = jwt.verify(result.accessToken, env.jwtAccessSecret);
+      if (accessPayload.userId !== user.id.toString()) throw new Error('Access token userId mismatch');
+      if (accessPayload.role !== 'student') throw new Error('Access token role mismatch');
+      if (accessPayload.universityId !== testUniversityId.toString()) {
+        throw new Error('Access token universityId mismatch');
+      }
+
+      // Verify refresh token stored in database
+      const refreshPayload = jwt.verify(result.refreshToken, env.jwtRefreshSecret);
+      const tokenDoc = await RefreshToken.findOne({ tokenId: refreshPayload.jti });
+      if (!tokenDoc) throw new Error('Refresh token not stored in database');
+      if (tokenDoc.userId.toString() !== user.id.toString()) throw new Error('Refresh token userId mismatch');
+      if (tokenDoc.deviceInfo !== 'test-device') throw new Error('Device info not stored');
+      if (tokenDoc.isRevoked) throw new Error('Token should not be revoked initially');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test5@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test6_Login_ThrowsError_IfEmailNotVerified() {
+    await runTest('Test 6: Login throws error if email not verified', async () => {
+      await User.deleteMany({ email: 'test6@university.edu' });
+
+      // Register user (email not verified)
+      await authService.register({
+        email: 'test6@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Attempt login
+      try {
+        await authService.login({
+          email: 'test6@university.edu',
+          password: 'SecurePass123!',
+          universityId: testUniversityId.toString(),
+        });
+        throw new Error('Should have thrown EMAIL_NOT_VERIFIED error');
+      } catch (err) {
+        if (err.code !== 'EMAIL_NOT_VERIFIED') throw err;
+      }
+
+      // Cleanup
+      await User.deleteMany({ email: 'test6@university.edu' });
+    });
+  }
+
+  async function test7_Login_ThrowsError_WithInvalidPassword() {
+    await runTest('Test 7: Login throws error with invalid password', async () => {
+      await User.deleteMany({ email: 'test7@university.edu' });
+
+      // Register and verify user
+      const { verificationToken } = await authService.register({
+        email: 'test7@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+
+      // Attempt login with wrong password
+      try {
+        await authService.login({
+          email: 'test7@university.edu',
+          password: 'WrongPassword123!',
+          universityId: testUniversityId.toString(),
+        });
+        throw new Error('Should have thrown INVALID_CREDENTIALS error');
+      } catch (err) {
+        if (err.code !== 'INVALID_CREDENTIALS') throw err;
+      }
+
+      // Cleanup
+      await User.deleteMany({ email: 'test7@university.edu' });
+    });
+  }
+
+  async function test8_Refresh_RotatesToken_WithValidRefreshToken() {
+    await runTest('Test 8: Refresh rotates token with valid refresh token', async () => {
+      await User.deleteMany({ email: 'test8@university.edu' });
+      await RefreshToken.deleteMany({});
+
+      // Register, verify, and login
+      const { verificationToken } = await authService.register({
+        email: 'test8@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      const loginResult = await authService.login({
+        email: 'test8@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      const oldRefreshToken = loginResult.refreshToken;
+      const oldPayload = jwt.verify(oldRefreshToken, env.jwtRefreshSecret);
+
+      // Refresh token
+      const refreshResult = await authService.refresh(oldRefreshToken);
+
+      // Assert new tokens returned
+      if (!refreshResult.accessToken) throw new Error('New access token missing');
+      if (!refreshResult.refreshToken) throw new Error('New refresh token missing');
+      if (refreshResult.refreshToken === oldRefreshToken) throw new Error('Refresh token should be rotated');
+
+      // Assert old token revoked
+      const oldTokenDoc = await RefreshToken.findOne({ tokenId: oldPayload.jti });
+      if (!oldTokenDoc.isRevoked) throw new Error('Old token should be revoked');
+
+      // Assert new token stored
+      const newPayload = jwt.verify(refreshResult.refreshToken, env.jwtRefreshSecret);
+      const newTokenDoc = await RefreshToken.findOne({ tokenId: newPayload.jti });
+      if (!newTokenDoc) throw new Error('New token not stored');
+      if (newTokenDoc.isRevoked) throw new Error('New token should not be revoked');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test8@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test9_Refresh_RevokesFamily_OnTokenReuse() {
+    await runTest('Test 9: Refresh revokes family on token reuse', async () => {
+      await User.deleteMany({ email: 'test9@university.edu' });
+      await RefreshToken.deleteMany({});
+
+      // Register, verify, and login
+      const { verificationToken } = await authService.register({
+        email: 'test9@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      const loginResult = await authService.login({
+        email: 'test9@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      const oldRefreshToken = loginResult.refreshToken;
+
+      // Refresh token once (valid rotation)
+      const refreshResult = await authService.refresh(oldRefreshToken);
+      const familyId = jwt.decode(refreshResult.refreshToken).familyId;
+
+      // Attempt to reuse old token (should revoke family)
+      try {
+        await authService.refresh(oldRefreshToken);
+        throw new Error('Should have thrown TOKEN_REUSE_DETECTED error');
+      } catch (err) {
+        if (err.code !== 'TOKEN_REUSE_DETECTED') throw err;
+      }
+
+      // Assert all tokens in family revoked
+      const refreshPayload = jwt.verify(refreshResult.refreshToken, env.jwtRefreshSecret);
+      const newTokenDoc = await RefreshToken.findOne({ tokenId: refreshPayload.jti });
+      const tokens = await RefreshToken.find({ family: newTokenDoc.family });
+      if (tokens.length === 0) throw new Error('Tokens should exist in database');
+      const allRevoked = tokens.every((t) => t.isRevoked);
+      if (!allRevoked) throw new Error('All tokens in family should be revoked');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test9@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test10_Logout_RevokesToken() {
+    await runTest('Test 10: Logout revokes token', async () => {
+      await User.deleteMany({ email: 'test10@university.edu' });
+      await RefreshToken.deleteMany({});
+
+      // Register, verify, and login
+      const { verificationToken } = await authService.register({
+        email: 'test10@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      const loginResult = await authService.login({
+        email: 'test10@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Logout
+      await authService.logout(loginResult.refreshToken);
+
+      // Assert token revoked
+      const payload = jwt.verify(loginResult.refreshToken, env.jwtRefreshSecret);
+      const tokenDoc = await RefreshToken.findOne({ tokenId: payload.jti });
+      if (!tokenDoc.isRevoked) throw new Error('Token should be revoked');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test10@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test11_ForgotPassword_GeneratesResetToken() {
+    await runTest('Test 11: ForgotPassword generates reset token', async () => {
+      await User.deleteMany({ email: 'test11@university.edu' });
+
+      // Register and verify user
+      const { verificationToken } = await authService.register({
+        email: 'test11@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+
+      // Request password reset
+      const result = await authService.forgotPassword({
+        email: 'test11@university.edu',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Assert reset token returned
+      if (!result.resetToken || result.resetToken.length !== 64) {
+        throw new Error('Reset token should be 32-byte hex string (64 chars)');
+      }
+
+      // Assert token stored as hash in database
+      const user = await User.findOne({ email: 'test11@university.edu' }).select('+passwordResetToken +passwordResetExpires');
+      if (!user.passwordResetToken) throw new Error('Reset token hash not stored');
+      if (user.passwordResetToken === result.resetToken) {
+        throw new Error('Token should be hashed in database, not plaintext');
+      }
+
+      // Verify hash matches
+      const expectedHash = User.hashToken(result.resetToken);
+      if (user.passwordResetToken !== expectedHash) throw new Error('Token hash mismatch');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test11@university.edu' });
+    });
+  }
+
+  async function test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens() {
+    await runTest('Test 12: ResetPassword updates password and revokes all tokens', async () => {
+      await User.deleteMany({ email: 'test12@university.edu' });
+      await RefreshToken.deleteMany({});
+
+      // Register, verify, and login
+      const { user, verificationToken } = await authService.register({
+        email: 'test12@university.edu',
+        password: 'OldPassword123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      await authService.login({
+        email: 'test12@university.edu',
+        password: 'OldPassword123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Request password reset
+      const { resetToken } = await authService.forgotPassword({
+        email: 'test12@university.edu',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Reset password
+      await authService.resetPassword({
+        token: resetToken,
+        newPassword: 'NewPassword123!',
+      });
+
+      // Assert password updated (verify by login)
+      const loginResult = await authService.login({
+        email: 'test12@university.edu',
+        password: 'NewPassword123!',
+        universityId: testUniversityId.toString(),
+      });
+      if (!loginResult.accessToken) throw new Error('Should be able to login with new password');
+
+      // Assert old password no longer works
+      try {
+        await authService.login({
+          email: 'test12@university.edu',
+          password: 'OldPassword123!',
+          universityId: testUniversityId.toString(),
+        });
+        throw new Error('Old password should not work');
+      } catch (err) {
+        if (err.code !== 'INVALID_CREDENTIALS') throw err;
+      }
+
+      // Assert all old refresh tokens revoked
+      const tokens = await RefreshToken.find({ userId: user.id, isRevoked: false });
+      if (tokens.length !== 1) {
+        throw new Error('All old tokens should be revoked (only new token should exist)');
+      }
+
+      // Cleanup
+      await User.deleteMany({ email: 'test12@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test13_VerifyAccessToken_DecodesValidToken() {
+    await runTest('Test 13: VerifyAccessToken decodes valid token', async () => {
+      await User.deleteMany({ email: 'test13@university.edu' });
+
+      // Register, verify, and login
+      const { verificationToken } = await authService.register({
+        email: 'test13@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      const loginResult = await authService.login({
+        email: 'test13@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Verify access token
+      const payload = await authService.verifyAccessToken(loginResult.accessToken);
+
+      // Assert payload structure
+      if (!payload.userId) throw new Error('userId missing from payload');
+      if (payload.role !== 'student') throw new Error('role mismatch');
+      if (payload.universityId !== testUniversityId.toString()) throw new Error('universityId mismatch');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test13@university.edu' });
+    });
+  }
+
+  async function test14_TokenRotation_MaintainsSameFamily() {
+    await runTest('Test 14: Token rotation maintains same family', async () => {
+      await User.deleteMany({ email: 'test14@university.edu' });
+      await RefreshToken.deleteMany({});
+
+      // Register, verify, and login
+      const { verificationToken } = await authService.register({
+        email: 'test14@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      const loginResult = await authService.login({
+        email: 'test14@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Extract family ID from first token
+      const firstPayload = jwt.verify(loginResult.refreshToken, env.jwtRefreshSecret);
+      const firstDoc = await RefreshToken.findOne({ tokenId: firstPayload.jti });
+      const originalFamily = firstDoc.family;
+
+      // Rotate token 3 times
+      let currentToken = loginResult.refreshToken;
+      for (let i = 0; i < 3; i++) {
+        const refreshResult = await authService.refresh(currentToken);
+        currentToken = refreshResult.refreshToken;
+      }
+
+      // Assert all tokens have same family
+      const tokens = await RefreshToken.find({ family: originalFamily });
+      if (tokens.length !== 4) throw new Error('Should have 4 tokens in family (1 login + 3 refreshes)');
+
+      // Assert only latest token is active
+      const activeTokens = tokens.filter((t) => !t.isRevoked);
+      if (activeTokens.length !== 1) throw new Error('Only latest token should be active');
+
+      // Cleanup
+      await User.deleteMany({ email: 'test14@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+})();

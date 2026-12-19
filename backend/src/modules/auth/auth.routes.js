@@ -1,6 +1,81 @@
 import { Router } from 'express';
+import { authController } from './auth.controller.js';
+import { authValidation } from './auth.validation.js';
+import { validate } from '../../shared/middleware/validate.middleware.js';
+import { authMiddleware } from '../../shared/middleware/auth.middleware.js';
 
 const router = Router();
 
-// Auth routes (/register, /verify-email, /login, /logout, /refresh, /forgot-password, /reset-password, /me, /profile)
+/**
+ * PUBLIC ROUTES (no authentication required)
+ */
+
+// POST /auth/register - Register new user
+router.post(
+  '/register',
+  validate(authValidation.register),
+  authController.register
+);
+
+// POST /auth/verify-email - Verify email with token
+router.post(
+  '/verify-email',
+  validate(authValidation.verifyEmail),
+  authController.verifyEmail
+);
+
+// POST /auth/login - Authenticate and get tokens
+router.post(
+  '/login',
+  validate(authValidation.login),
+  authController.login
+);
+
+// POST /auth/refresh - Rotate refresh token
+router.post(
+  '/refresh',
+  validate(authValidation.refresh),
+  authController.refresh
+);
+
+// POST /auth/logout - Revoke refresh token
+router.post(
+  '/logout',
+  validate(authValidation.logout),
+  authController.logout
+);
+
+// POST /auth/forgot-password - Request password reset
+router.post(
+  '/forgot-password',
+  validate(authValidation.forgotPassword),
+  authController.forgotPassword
+);
+
+// POST /auth/reset-password - Reset password with token
+router.post(
+  '/reset-password',
+  validate(authValidation.resetPassword),
+  authController.resetPassword
+);
+
+/**
+ * PROTECTED ROUTES (authentication required)
+ */
+
+// GET /auth/me - Get current user profile
+router.get(
+  '/me',
+  authMiddleware,
+  authController.getCurrentUser
+);
+
+// PATCH /auth/profile - Update current user profile
+router.patch(
+  '/profile',
+  authMiddleware,
+  validate(authValidation.updateProfile),
+  authController.updateProfile
+);
+
 export default router;
