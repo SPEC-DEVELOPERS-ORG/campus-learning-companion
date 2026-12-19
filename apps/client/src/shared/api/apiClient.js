@@ -64,13 +64,12 @@ async function rawRequest(path, options) {
   const headers = new Headers(options.headers || {});
 
   const hasBody = options.body !== undefined && options.body !== null;
-  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
-  const isUrlSearchParams =
-    typeof URLSearchParams !== 'undefined' && options.body instanceof URLSearchParams;
+  const isJsonBody = hasBody && isJsonCompatible(options.body);
 
   // FormData and URLSearchParams carry their own Content-Type (the browser sets
   // the multipart boundary; URLSearchParams uses x-www-form-urlencoded).
-  if (hasBody && !isFormData && !isUrlSearchParams && !headers.has('Content-Type')) {
+  // The same predicate decides the default Content-Type and JSON.stringify.
+  if (isJsonBody && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   if (!headers.has('Accept')) {
@@ -82,6 +81,10 @@ async function rawRequest(path, options) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
+  // Serialize OUTSIDE the fetch error handler: a serialization failure (e.g. a
+  // circular object) is a caller error and must not look like a network error.
+  const body = serializeBody(options.body, isJsonBody);
+
   // `credentials: 'include'` is set so cookie-based refresh/logout can work when
   // the backend contract is finalized. SameSite/domain/CSRF are backend decisions.
   try {
@@ -89,18 +92,35 @@ async function rawRequest(path, options) {
       ...options,
       headers,
       credentials: options.credentials ?? 'include',
-      body: serializeBody(options.body, headers),
+      body,
     });
   } catch (error) {
+    // Preserve AppError instances and abort/cancellation errors so callers can
+    // tell cancellation from connectivity failure.
+    if (isAppError(error) || isAbortError(error)) throw error;
     // fetch() rejects (usually with TypeError) on network failure. Normalize at
     // the API entry point so callers always get an AppError.
-    if (isAppError(error)) throw error;
     throw new AppError('Unable to reach the server. Check your connection and try again.', {
       code: 'NETWORK_ERROR',
       status: 0,
       cause: error,
     });
   }
+}
+
+/**
+ * Only plain objects and arrays are treated as JSON bodies. Class instances
+ * (Date, Blob, custom models, …) are passed through untouched.
+ */
+function isJsonCompatible(body) {
+  if (Array.isArray(body)) return true;
+  if (body === null || typeof body !== 'object') return false;
+  const prototype = Object.getPrototypeOf(body);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function isAbortError(error) {
+  return Boolean(error) && (error.name === 'AbortError' || error.code === 'ABORT_ERR');
 }
 
 async function attemptRefresh() {
@@ -140,16 +160,10 @@ export function buildUrl(path) {
   return `${API_BASE_URL}${basePath}${normalizedPath}`;
 }
 
-function serializeBody(body, headers) {
+function serializeBody(body, isJsonBody = false) {
   if (body === undefined || body === null) return undefined;
   if (typeof body === 'string') return body;
-  if (typeof FormData !== 'undefined' && body instanceof FormData) return body;
-  if (body instanceof URLSearchParams) return body;
-
-  const contentType = headers.get('Content-Type') || '';
-  if (contentType.includes('application/json')) {
-    return JSON.stringify(body);
-  }
+  if (isJsonBody) return JSON.stringify(body);
   return body;
 }
 

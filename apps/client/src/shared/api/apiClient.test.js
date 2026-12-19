@@ -159,6 +159,104 @@ describe('api request', () => {
     expect(options.body).toBe(JSON.stringify({ title: 'Need notes' }));
   });
 
+  it('serializes arrays as JSON with the default Content-Type', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await api.post('/batch', [{ id: 1 }, { id: 2 }]);
+
+    const [, options] = fetchMock.mock.calls[0];
+    expect(options.headers.get('Content-Type')).toBe('application/json');
+    expect(options.body).toBe(JSON.stringify([{ id: 1 }, { id: 2 }]));
+  });
+
+  it('passes binary bodies through unchanged without a JSON Content-Type', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const bytes = new Uint8Array([1, 2, 3]);
+    const buffer = new ArrayBuffer(4);
+    const blob = new Blob(['hello']);
+
+    await api.post('/upload-bytes', bytes);
+    await api.post('/upload-buffer', buffer);
+    await api.post('/upload-blob', blob);
+
+    const [, bytesOptions] = fetchMock.mock.calls[0];
+    const [, bufferOptions] = fetchMock.mock.calls[1];
+    const [, blobOptions] = fetchMock.mock.calls[2];
+    expect(bytesOptions.headers.get('Content-Type')).toBeNull();
+    expect(bytesOptions.body).toBe(bytes);
+    expect(bufferOptions.headers.get('Content-Type')).toBeNull();
+    expect(bufferOptions.body).toBe(buffer);
+    expect(blobOptions.headers.get('Content-Type')).toBeNull();
+    expect(blobOptions.body).toBe(blob);
+  });
+
+  it('passes strings and class instances through without a JSON Content-Type', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    class Payload {
+      constructor() {
+        this.value = 1;
+      }
+    }
+    const instance = new Payload();
+
+    await api.post('/text', 'raw text body');
+    await api.post('/instance', instance);
+
+    const [, textOptions] = fetchMock.mock.calls[0];
+    const [, instanceOptions] = fetchMock.mock.calls[1];
+    expect(textOptions.headers.get('Content-Type')).toBeNull();
+    expect(textOptions.body).toBe('raw text body');
+    expect(instanceOptions.headers.get('Content-Type')).toBeNull();
+    expect(instanceOptions.body).toBe(instance);
+  });
+
+  it('preserves an explicit Content-Type header', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await api.post('/custom', { id: 1 }, { headers: { 'Content-Type': 'application/vnd.api+json' } });
+
+    const [, options] = fetchMock.mock.calls[0];
+    expect(options.headers.get('Content-Type')).toBe('application/vnd.api+json');
+    expect(options.body).toBe(JSON.stringify({ id: 1 }));
+  });
+
+  it('does not report serialization failures as network errors', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    const circular = { name: 'loop' };
+    circular.self = circular;
+
+    await expect(api.post('/x', circular)).rejects.toThrow(TypeError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('preserves abort errors instead of reporting NETWORK_ERROR', async () => {
+    const abortError = new DOMException('The operation was aborted.', 'AbortError');
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(abortError);
+
+    await expect(api.get('/x')).rejects.toBe(abortError);
+  });
+
   it('refreshes once on 401 then retries request', async () => {
     setAccessToken('expired-token');
     const fetchMock = vi
