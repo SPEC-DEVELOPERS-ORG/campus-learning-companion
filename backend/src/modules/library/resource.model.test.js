@@ -1,0 +1,113 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import mongoose from 'mongoose';
+import { Resource, RESOURCE_STATUSES, RESOURCE_TYPES } from './resource.model.js';
+
+const UNIV_ID = new mongoose.Types.ObjectId();
+const COURSE_ID = new mongoose.Types.ObjectId();
+const USER_ID = new mongoose.Types.ObjectId();
+const GRIDFS_ID = new mongoose.Types.ObjectId();
+const VALID_HASH = 'a'.repeat(64);
+
+describe('Resource Mongoose model', () => {
+  it('defines the expected resource types and statuses', () => {
+    assert.deepEqual(RESOURCE_TYPES, ['notes', 'slides', 'book', 'video', 'exam']);
+    assert.deepEqual(RESOURCE_STATUSES, {
+      PENDING: 'pending',
+      APPROVED: 'approved',
+      UNPUBLISHED: 'unpublished',
+    });
+  });
+
+  it('defines the university-scoped partial unique index on (universityId, fileHash)', () => {
+    const indexes = Resource.schema.indexes();
+    const hashIndex = indexes.find(
+      ([fields]) => fields.universityId === 1 && fields.fileHash === 1
+    );
+    assert.ok(hashIndex, 'Expected compound index on { universityId: 1, fileHash: 1 }');
+    const [, options] = hashIndex;
+    assert.equal(options.unique, true);
+    assert.deepEqual(options.partialFilterExpression, { fileHash: { $type: 'string' } });
+  });
+
+  it('defines search indexes for approved resources and exam filtering', () => {
+    const indexes = Resource.schema.indexes();
+    const courseIndex = indexes.find(
+      ([fields]) => fields.universityId === 1 && fields.status === 1 && fields.courseId === 1
+    );
+    const filterIndex = indexes.find(
+      ([fields]) =>
+        fields.universityId === 1 &&
+        fields.status === 1 &&
+        fields.type === 1 &&
+        fields.examYear === 1
+    );
+    assert.ok(courseIndex);
+    assert.ok(filterIndex);
+  });
+
+  it('validates a file-backed exam resource with examYear and omits externalUrl', async () => {
+    const doc = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      type: 'exam',
+      title: 'Algorithms Final Exam 2024',
+      fileHash: VALID_HASH,
+      gridFsId: GRIDFS_ID,
+      examYear: 2024,
+      status: 'pending',
+    });
+
+    await doc.validate();
+    assert.equal(doc.examYear, 2024);
+    assert.equal(doc.externalUrl, undefined);
+  });
+
+  it('validates a video resource without fileHash or gridFsId so partial unique index ignores it', async () => {
+    const doc = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      type: 'video',
+      title: 'Graph Algorithms Lecture',
+      externalUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      status: 'approved',
+    });
+
+    await doc.validate();
+    assert.equal(doc.fileHash, undefined);
+    assert.equal(doc.gridFsId, undefined);
+    assert.equal('fileHash' in doc.toObject(), false);
+  });
+
+  it('rejects video resource with fileHash or gridFsId', async () => {
+    const doc = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      type: 'video',
+      title: 'Invalid Video With File',
+      externalUrl: 'https://example.com/video',
+      fileHash: VALID_HASH,
+      gridFsId: GRIDFS_ID,
+    });
+
+    await assert.rejects(() => doc.validate(), /Video resources must not contain a fileHash/);
+  });
+
+  it('rejects examYear on non-exam resources', async () => {
+    const doc = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      type: 'notes',
+      title: 'Lecture Notes',
+      fileHash: VALID_HASH,
+      gridFsId: GRIDFS_ID,
+      examYear: 2024,
+    });
+
+    await assert.rejects(() => doc.validate(), /examYear is only supported for exam resources/);
+  });
+});
