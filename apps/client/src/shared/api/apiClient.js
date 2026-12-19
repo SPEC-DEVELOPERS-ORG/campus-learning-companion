@@ -1,5 +1,5 @@
 import { API_BASE_URL, API_V1_PATH } from '../utils/config.js';
-import { normalizeError } from '../utils/errors.js';
+import { AppError, isAppError, normalizeError } from '../utils/errors.js';
 import { clearAccessToken, getAccessToken, setAccessToken } from '../auth/tokenStore.js';
 
 /**
@@ -65,8 +65,12 @@ async function rawRequest(path, options) {
 
   const hasBody = options.body !== undefined && options.body !== null;
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+  const isUrlSearchParams =
+    typeof URLSearchParams !== 'undefined' && options.body instanceof URLSearchParams;
 
-  if (hasBody && !isFormData && !headers.has('Content-Type')) {
+  // FormData and URLSearchParams carry their own Content-Type (the browser sets
+  // the multipart boundary; URLSearchParams uses x-www-form-urlencoded).
+  if (hasBody && !isFormData && !isUrlSearchParams && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   if (!headers.has('Accept')) {
@@ -80,12 +84,23 @@ async function rawRequest(path, options) {
 
   // `credentials: 'include'` is set so cookie-based refresh/logout can work when
   // the backend contract is finalized. SameSite/domain/CSRF are backend decisions.
-  return fetch(url, {
-    ...options,
-    headers,
-    credentials: options.credentials ?? 'include',
-    body: serializeBody(options.body, headers),
-  });
+  try {
+    return await fetch(url, {
+      ...options,
+      headers,
+      credentials: options.credentials ?? 'include',
+      body: serializeBody(options.body, headers),
+    });
+  } catch (error) {
+    // fetch() rejects (usually with TypeError) on network failure. Normalize at
+    // the API entry point so callers always get an AppError.
+    if (isAppError(error)) throw error;
+    throw new AppError('Unable to reach the server. Check your connection and try again.', {
+      code: 'NETWORK_ERROR',
+      status: 0,
+      cause: error,
+    });
+  }
 }
 
 async function attemptRefresh() {

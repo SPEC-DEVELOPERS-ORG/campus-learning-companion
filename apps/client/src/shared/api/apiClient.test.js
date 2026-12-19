@@ -72,6 +72,93 @@ describe('api request', () => {
     await expect(api.get('/x')).rejects.toMatchObject({ message: 'Bad', code: 'BAD', status: 400 });
   });
 
+  it('normalizes rejected fetch promises as NETWORK_ERROR', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+
+    await expect(api.get('/x')).rejects.toMatchObject({
+      code: 'NETWORK_ERROR',
+      status: 0,
+    });
+  });
+
+  it('does not retry or refresh on network errors', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new TypeError('Failed to fetch'));
+    const refresh = vi.fn(async () => 'new-token');
+    configureAuth({ refresh });
+
+    await expect(api.get('/x')).rejects.toMatchObject({ code: 'NETWORK_ERROR', status: 0 });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('does not set a JSON Content-Type for URLSearchParams bodies', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const body = new URLSearchParams({ email: 'a@b.com', password: 'secret' });
+
+    await api.post('/auth/login', body);
+
+    const [, options] = fetchMock.mock.calls[0];
+    expect(options.headers.get('Content-Type')).toBeNull();
+    expect(options.body).toBe(body);
+  });
+
+  it('respects an explicit Content-Type for URLSearchParams bodies', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const body = new URLSearchParams({ grant_type: 'refresh' });
+
+    await api.post('/auth/refresh', body, {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    });
+
+    const [, options] = fetchMock.mock.calls[0];
+    expect(options.headers.get('Content-Type')).toBe('application/x-www-form-urlencoded');
+    expect(options.body).toBe(body);
+  });
+
+  it('does not set a Content-Type for FormData bodies', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const body = new FormData();
+    body.append('file', new Blob(['hello']), 'hello.txt');
+
+    await api.post('/library/upload', body);
+
+    const [, options] = fetchMock.mock.calls[0];
+    expect(options.headers.get('Content-Type')).toBeNull();
+    expect(options.body).toBe(body);
+  });
+
+  it('keeps JSON serialization for plain object bodies', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await api.post('/requests', { title: 'Need notes' });
+
+    const [, options] = fetchMock.mock.calls[0];
+    expect(options.headers.get('Content-Type')).toBe('application/json');
+    expect(options.body).toBe(JSON.stringify({ title: 'Need notes' }));
+  });
+
   it('refreshes once on 401 then retries request', async () => {
     setAccessToken('expired-token');
     const fetchMock = vi
