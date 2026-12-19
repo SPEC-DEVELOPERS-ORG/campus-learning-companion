@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { Resource, RESOURCE_STATUSES } from './resource.model.js';
+import { MAX_RESOURCE_PAGE } from './library.validation.js';
 import { storageAdapter } from './storage.adapter.js';
 import { academicService } from '../academic/academic.service.js';
 import { ROLES } from '../../shared/constants/roles.js';
@@ -25,10 +26,33 @@ function toIsoString(value) {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
+function formatErrorMessage(err) {
+  if (err && typeof err === 'object' && typeof err.message === 'string' && err.message) {
+    return err.message;
+  }
+  if (err === null || err === undefined) {
+    return 'Unknown error';
+  }
+  return String(err);
+}
+
+function buildPaginationMeta({ page, limit, total }) {
+  const rawTotalPages = total === 0 ? 0 : Math.ceil(total / limit);
+  const totalPages = Math.min(rawTotalPages, MAX_RESOURCE_PAGE);
+
+  return {
+    page,
+    limit,
+    total,
+    totalPages,
+    hasMore: page < totalPages,
+  };
+}
+
 /**
  * Serialize a Resource record for HTTP responses.
- * Explicitly omits `gridFsId` so internal GridFS identifiers are never leaked
- * as public download URLs.
+ * Explicitly omits `gridFsId` and internal lifecycle flags so GridFS IDs
+ * are never exposed as public download URLs.
  */
 export function serializeResource(doc) {
   const plain = typeof doc?.toObject === 'function' ? doc.toObject() : { ...doc };
@@ -146,6 +170,7 @@ function buildDefaultHooks() {
 
     /**
      * Unpublish integration hook (AI vector chunk deletion, LIB-07):
+     * Must be idempotent so retries complete safely if downstream cleanup failed once.
      * Contract: ({ resource, actor, reason }) => Promise<void>
      */
     async onResourceUnpublished({ resource }) {
@@ -179,7 +204,7 @@ export function createLibraryService(deps = {}) {
       await storage.deleteFile(file.gridFsId);
     } catch (cleanupErr) {
       logger.warn('Failed to roll back uploaded GridFS file', {
-        message: cleanupErr.message,
+        message: formatErrorMessage(cleanupErr),
       });
     }
   }
@@ -190,7 +215,7 @@ export function createLibraryService(deps = {}) {
     } catch (err) {
       logger.warn('Post-approval integration hook failed', {
         resourceId: String(resource._id || resource.id),
-        message: err.message,
+        message: formatErrorMessage(err),
       });
     }
   }
@@ -199,15 +224,26 @@ export function createLibraryService(deps = {}) {
     registerHooks,
 
     /**
+     * Discard a staged GridFS upload when request validation fails before persistence.
+     */
+    async discardStagedUpload(file) {
+      await cleanupUploadedFile(file);
+    },
+
+    /**
      * Upload a file-backed resource or register an external video URL.
      * - LIB-01: Students create `pending` resources.
      * - LIB-02: Moderators and Admins create `approved` resources.
      * - LIB-04: Video resources use `externalUrl` only (no uploaded file).
      * - LIB-06: Duplicate SHA-256 `fileHash` within the same university is blocked.
+     *
+     * Once ResourceModel.create succeeds, the persisted Resource owns the GridFS file;
+     * post-create hook failures must never delete the persisted binary.
      */
     async createResource({ payload, file, actor }) {
       const context = assertActorContext(actor);
 
+      let created;
       try {
         if (payload.type === 'video') {
           if (file?.gridFsId || file?.fileHash) {
@@ -273,7 +309,6 @@ export function createLibraryService(deps = {}) {
           docInput.fileSize = file.size;
         }
 
-        let created;
         try {
           created = await ResourceModel.create(docInput);
         } catch (err) {
@@ -286,16 +321,16 @@ export function createLibraryService(deps = {}) {
           }
           throw err;
         }
-
-        if (created.status === RESOURCE_STATUSES.APPROVED) {
-          await notifyApprovedSafely(created, context);
-        }
-
-        return serializeResource(created);
       } catch (err) {
         await cleanupUploadedFile(file);
         throw err;
       }
+
+      if (created.status === RESOURCE_STATUSES.APPROVED) {
+        await notifyApprovedSafely(created, context);
+      }
+
+      return serializeResource(created);
     },
 
     /**
@@ -333,17 +368,9 @@ export function createLibraryService(deps = {}) {
         ResourceModel.countDocuments(filter),
       ]);
 
-      const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
-
       return {
         items: docs.map(serializeResource),
-        pagination: {
-          page,
-          limit,
-          total,
-          totalPages,
-          hasMore: page * limit < total,
-        },
+        pagination: buildPaginationMeta({ page, limit, total }),
       };
     },
 
@@ -450,7 +477,9 @@ export function createLibraryService(deps = {}) {
       });
     },
 
-    // --- Cross-module in-process service interfaces (Moderation & AI) ---
+    // --- In-process Library persistence primitives invoked by Module 4 (Moderation) & Module 6 (AI) ---
+    // Note: Authorization, audit trails (MOD-03), and moderation policy decisions live in Module 4.
+    // Library exposes these module-boundary methods so external modules never import `Resource` or GridFS directly.
 
     /**
      * Query-based pending resource list for Module 4 (Moderation, MOD-02).
@@ -468,31 +497,34 @@ export function createLibraryService(deps = {}) {
         ResourceModel.find(filter).sort({ createdAt: 1 }).skip(skip).limit(limit),
         ResourceModel.countDocuments(filter),
       ]);
-      const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
       return {
         items: docs.map(serializeResource),
-        pagination: {
-          page,
-          limit,
-          total,
-          totalPages,
-          hasMore: page * limit < total,
-        },
+        pagination: buildPaginationMeta({ page, limit, total }),
       };
     },
 
     /**
-     * Approve a pending resource (Module 4 integration) and trigger AI/Request hooks.
+     * Atomically approve a pending resource (Module 4 boundary) and notify downstream hooks.
      */
     async approveResourceForModeration({ resourceId, universityId, actor }) {
-      const resource = await ResourceModel.findOne({
-        _id: resourceId,
-        universityId: String(universityId),
-      });
-      if (!resource) {
-        throw new AppError('Resource not found', HTTP_STATUS.NOT_FOUND, 'RESOURCE_NOT_FOUND');
-      }
-      if (resource.status !== RESOURCE_STATUSES.PENDING) {
+      const approved = await ResourceModel.findOneAndUpdate(
+        {
+          _id: resourceId,
+          universityId: String(universityId),
+          status: RESOURCE_STATUSES.PENDING,
+        },
+        { $set: { status: RESOURCE_STATUSES.APPROVED } },
+        { new: true }
+      );
+
+      if (!approved) {
+        const existing = await ResourceModel.findOne({
+          _id: resourceId,
+          universityId: String(universityId),
+        });
+        if (!existing) {
+          throw new AppError('Resource not found', HTTP_STATUS.NOT_FOUND, 'RESOURCE_NOT_FOUND');
+        }
         throw new AppError(
           'Only pending resources can be approved',
           HTTP_STATUS.BAD_REQUEST,
@@ -500,25 +532,29 @@ export function createLibraryService(deps = {}) {
         );
       }
 
-      resource.status = RESOURCE_STATUSES.APPROVED;
-      await resource.save();
-      await notifyApprovedSafely(resource, actor);
-
-      return serializeResource(resource);
+      await notifyApprovedSafely(approved, actor);
+      return serializeResource(approved);
     },
 
     /**
-     * Reject a pending resource (Module 4 integration): deletes record, fileHash, and GridFS binary.
+     * Atomically claim and delete a pending resource before removing its GridFS binary.
+     * Prevents concurrent approval/rejection races from deleting an approved file.
      */
     async rejectResourceForModeration({ resourceId, universityId }) {
-      const resource = await ResourceModel.findOne({
+      const claimed = await ResourceModel.findOneAndDelete({
         _id: resourceId,
         universityId: String(universityId),
+        status: RESOURCE_STATUSES.PENDING,
       });
-      if (!resource) {
-        throw new AppError('Resource not found', HTTP_STATUS.NOT_FOUND, 'RESOURCE_NOT_FOUND');
-      }
-      if (resource.status !== RESOURCE_STATUSES.PENDING) {
+
+      if (!claimed) {
+        const existing = await ResourceModel.findOne({
+          _id: resourceId,
+          universityId: String(universityId),
+        });
+        if (!existing) {
+          throw new AppError('Resource not found', HTTP_STATUS.NOT_FOUND, 'RESOURCE_NOT_FOUND');
+        }
         throw new AppError(
           'Only pending resources can be rejected',
           HTTP_STATUS.BAD_REQUEST,
@@ -526,37 +562,62 @@ export function createLibraryService(deps = {}) {
         );
       }
 
-      if (resource.gridFsId) {
-        await storage.deleteFile(resource.gridFsId);
+      if (claimed.gridFsId) {
+        await storage.deleteFile(claimed.gridFsId);
       }
-      await ResourceModel.deleteOne({ _id: resource._id, universityId: String(universityId) });
-      return { deleted: true, id: String(resource._id) };
+
+      return { deleted: true, id: String(claimed._id) };
     },
 
     /**
-     * Unpublish an approved resource (Module 4 integration) and remove vector chunks (LIB-07).
+     * Atomically unpublish an approved resource (LIB-07) and execute downstream vector cleanup
+     * idempotently so retries after cleanup failures finish without republishing.
      */
     async unpublishResourceForModeration({ resourceId, universityId, actor, reason }) {
-      const resource = await ResourceModel.findOne({
-        _id: resourceId,
-        universityId: String(universityId),
-      });
+      let resource = await ResourceModel.findOneAndUpdate(
+        {
+          _id: resourceId,
+          universityId: String(universityId),
+          status: RESOURCE_STATUSES.APPROVED,
+        },
+        { $set: { status: RESOURCE_STATUSES.UNPUBLISHED, vectorCleanupPending: true } },
+        { new: true }
+      );
+
       if (!resource) {
-        throw new AppError('Resource not found', HTTP_STATUS.NOT_FOUND, 'RESOURCE_NOT_FOUND');
-      }
-      if (resource.status !== RESOURCE_STATUSES.APPROVED) {
-        throw new AppError(
-          'Only approved resources can be unpublished',
-          HTTP_STATUS.BAD_REQUEST,
-          'INVALID_RESOURCE_STATUS'
-        );
+        const existing = await ResourceModel.findOne({
+          _id: resourceId,
+          universityId: String(universityId),
+        });
+        if (!existing) {
+          throw new AppError('Resource not found', HTTP_STATUS.NOT_FOUND, 'RESOURCE_NOT_FOUND');
+        }
+        if (existing.status !== RESOURCE_STATUSES.UNPUBLISHED) {
+          throw new AppError(
+            'Only approved resources can be unpublished',
+            HTTP_STATUS.BAD_REQUEST,
+            'INVALID_RESOURCE_STATUS'
+          );
+        }
+        if (existing.vectorCleanupPending === false) {
+          return serializeResource(existing);
+        }
+        resource = existing;
       }
 
-      resource.status = RESOURCE_STATUSES.UNPUBLISHED;
-      await resource.save();
       await hooks.onResourceUnpublished({ resource, actor, reason });
 
-      return serializeResource(resource);
+      const finalized = await ResourceModel.findOneAndUpdate(
+        {
+          _id: resourceId,
+          universityId: String(universityId),
+          status: RESOURCE_STATUSES.UNPUBLISHED,
+        },
+        { $set: { vectorCleanupPending: false } },
+        { new: true }
+      );
+
+      return serializeResource(finalized || resource);
     },
 
     /**

@@ -16,6 +16,11 @@ export const REPORT_CATEGORIES = Object.freeze([
 const OBJECT_ID_REGEX = /^[a-fA-F0-9]{24}$/;
 const MIN_EXAM_YEAR = 1990;
 const MAX_EXAM_YEAR = 2100;
+export const MAX_RESOURCE_PAGE = 10000;
+const TEXT_MIME_TYPES = new Set(['text/plain', 'text/markdown', 'text/x-markdown']);
+const FORBIDDEN_TEXT_PREFIX_STREAM = /^(#!|<\?php|<script[\s>/]|<!doctype\s+html|<html[\s>/])/i;
+const FORBIDDEN_TEXT_PREFIX_EOF =
+  /^(#!|<\?php|<script(?:[\s>/]|$)|<!doctype\s+html|<html(?:[\s>/]|$))/i;
 
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
 const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04]; // PK\x03\x04 (OOXML)
@@ -37,28 +42,108 @@ function hasMagicAt(buffer, bytes, offset = 0) {
   return true;
 }
 
-function isSafeUtf8Text(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-    return false;
-  }
-  // Reject NUL bytes (binary content disguised as text) and common binary headers.
-  if (buffer.includes(0x00)) {
-    return false;
-  }
-  if (
+function hasForbiddenLeadingMagic(buffer) {
+  return (
     hasMagicAt(buffer, [0x4d, 0x5a]) || // MZ (PE/EXE)
     hasMagicAt(buffer, [0x7f, 0x45, 0x4c, 0x46]) || // ELF
     hasMagicAt(buffer, PDF_MAGIC) ||
     hasMagicAt(buffer, ZIP_MAGIC)
-  ) {
-    return false;
+  );
+}
+
+function invalidTextError() {
+  return new AppError(
+    'Uploaded file content does not match its declared file type',
+    HTTP_STATUS.BAD_REQUEST,
+    'INVALID_FILE_CONTENT'
+  );
+}
+
+/**
+ * Stateful chunk-boundary-safe validator for UTF-8 text uploads (`text/plain`, `text/markdown`).
+ * Checks every chunk for NUL bytes, binary signatures, script/HTML prefixes across
+ * whitespace padding/chunk splits, and valid UTF-8 sequences through EOF.
+ */
+export function createUploadStreamValidator(mimeType) {
+  const normalizedMime = String(mimeType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+
+  if (!TEXT_MIME_TYPES.has(normalizedMime)) {
+    return null;
   }
 
-  const sample = buffer.toString('utf8').trimStart();
-  if (/^(#!|<\?php|<script\b|<!doctype\s+html|<html\b)/i.test(sample)) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let leadingMagicBytes = Buffer.alloc(0);
+  let leadingTextSample = '';
+  let foundNonWhitespace = false;
+
+  return {
+    onChunk(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) {
+        return;
+      }
+
+      if (buf.includes(0x00)) {
+        throw invalidTextError();
+      }
+
+      if (leadingMagicBytes.length < 8) {
+        const needed = 8 - leadingMagicBytes.length;
+        leadingMagicBytes = Buffer.concat([leadingMagicBytes, buf.subarray(0, needed)]);
+        if (hasForbiddenLeadingMagic(leadingMagicBytes)) {
+          throw invalidTextError();
+        }
+      }
+
+      let decoded;
+      try {
+        decoded = decoder.decode(buf, { stream: true });
+      } catch {
+        throw invalidTextError();
+      }
+
+      if (leadingTextSample.length < 32 && decoded.length > 0) {
+        const slice = foundNonWhitespace ? decoded : decoded.trimStart();
+        if (slice.length > 0) {
+          foundNonWhitespace = true;
+          leadingTextSample += slice.slice(0, 32 - leadingTextSample.length);
+          if (FORBIDDEN_TEXT_PREFIX_STREAM.test(leadingTextSample)) {
+            throw invalidTextError();
+          }
+        }
+      }
+    },
+
+    onEnd() {
+      try {
+        decoder.decode(new Uint8Array(0), { stream: false });
+      } catch {
+        throw invalidTextError();
+      }
+
+      if (FORBIDDEN_TEXT_PREFIX_EOF.test(leadingTextSample)) {
+        throw invalidTextError();
+      }
+    },
+  };
+}
+
+function isSafeUtf8Text(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     return false;
   }
-  return true;
+  const validator = createUploadStreamValidator('text/plain');
+  try {
+    // Use streaming decode during header inspection so multi-byte UTF-8 chars split
+    // across the header boundary are validated cleanly by `onEnd()` at EOF.
+    validator.onChunk(buffer);
+    return !FORBIDDEN_TEXT_PREFIX_EOF.test(buffer.toString('utf8').trimStart());
+  } catch {
+    return false;
+  }
 }
 
 export const ALLOWED_FILE_RULES = Object.freeze({
@@ -359,7 +444,7 @@ export const libraryValidation = {
       type: optionalTypeFilterSchema,
       examYear: optionalExamYearSchema,
       search: optionalSearchSchema,
-      page: positiveIntQuerySchema(1, 10000),
+      page: positiveIntQuerySchema(1, MAX_RESOURCE_PAGE),
       limit: positiveIntQuerySchema(20, 100),
     }),
   }),

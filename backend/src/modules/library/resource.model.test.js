@@ -62,6 +62,7 @@ describe('Resource Mongoose model', () => {
     await doc.validate();
     assert.equal(doc.examYear, 2024);
     assert.equal(doc.externalUrl, undefined);
+    assert.equal('vectorCleanupPending' in doc.toJSON(), false);
   });
 
   it('validates a video resource without fileHash or gridFsId so partial unique index ignores it', async () => {

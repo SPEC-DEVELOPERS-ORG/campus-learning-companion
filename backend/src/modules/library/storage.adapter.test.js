@@ -3,8 +3,8 @@ import { PassThrough, Readable, Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
-import { createStorageAdapter } from './storage.adapter.js';
-import { inspectUploadedFileHeader } from './library.validation.js';
+import { createStorageAdapter, sanitizeFileName } from './storage.adapter.js';
+import { createUploadStreamValidator, inspectUploadedFileHeader } from './library.validation.js';
 
 function createMockGridFsBucket() {
   const files = new Map();
@@ -207,5 +207,98 @@ describe('GridFS storage adapter', () => {
       (err) => err.code === 'FILE_TOO_LARGE'
     );
     assert.equal(bucket.files.size, 0);
+  });
+
+  it('preserves validated file extension when shortening overly long filenames', () => {
+    const longName = `${'chapter-notes-'.repeat(20)}.pdf`;
+    const safe = sanitizeFileName(longName);
+    assert.ok(safe.length <= 180);
+    assert.ok(safe.endsWith('.pdf'));
+  });
+
+  it('aborts unfinished GridFS upload when source stream closes before EOF or signal aborts', async () => {
+    const bucket = createMockGridFsBucket();
+    const adapter = createStorageAdapter({ getBucket: () => bucket });
+
+    // Premature close after header inspection without emitting 'end'
+    const stream = new PassThrough();
+    const uploadPromise = adapter.uploadFromStream({
+      stream,
+      filename: 'interrupted.pdf',
+      mimeType: 'application/pdf',
+      inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+    });
+
+    stream.write(Buffer.from('%PDF-1.7\n' + 'x'.repeat(80)));
+    await new Promise((resolve) => setImmediate(resolve));
+    stream.destroy();
+
+    await assert.rejects(
+      () => uploadPromise,
+      (err) => err.code === 'UPLOAD_INTERRUPTED'
+    );
+    assert.equal(bucket.files.size, 0);
+
+    // AbortSignal cancellation mid-stream
+    const ac = new AbortController();
+    const stream2 = new PassThrough();
+    const uploadPromise2 = adapter.uploadFromStream({
+      stream: stream2,
+      filename: 'aborted.pdf',
+      mimeType: 'application/pdf',
+      inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+      signal: ac.signal,
+    });
+
+    stream2.write(Buffer.from('%PDF-1.7\n' + 'y'.repeat(80)));
+    await new Promise((resolve) => setImmediate(resolve));
+    ac.abort();
+
+    await assert.rejects(
+      () => uploadPromise2,
+      (err) => err.code === 'UPLOAD_INTERRUPTED'
+    );
+    assert.equal(bucket.files.size, 0);
+  });
+
+  it('validates UTF-8 multi-byte text streams across 64-byte header boundary and rejects late NUL bytes', async () => {
+    const bucket = createMockGridFsBucket();
+    const adapter = createStorageAdapter({ getBucket: () => bucket });
+
+    // Valid UTF-8 char 'é' (0xC3 0xA9) spanning byte 63..64 across small chunks
+    const validText = Buffer.concat([
+      Buffer.from('a'.repeat(63)),
+      Buffer.from([0xc3, 0xa9]),
+      Buffer.from(' end'),
+    ]);
+    const chunks = [];
+    for (let i = 0; i < validText.length; i += 5) {
+      chunks.push(validText.subarray(i, i + 5));
+    }
+
+    const uploaded = await adapter.uploadFromStream({
+      stream: Readable.from(chunks),
+      filename: 'utf8.txt',
+      mimeType: 'text/plain',
+      inspectHeader: (header) => inspectUploadedFileHeader('text/plain', header),
+      createStreamValidator: () => createUploadStreamValidator('text/plain'),
+    });
+    assert.equal(uploaded.size, validText.length);
+    assert.equal(bucket.files.size, 1);
+
+    // Late NUL byte after 80 valid ASCII bytes must abort and remove GridFS upload
+    const badText = Readable.from([Buffer.from('A'.repeat(80)), Buffer.from('bad\x00byte')]);
+    await assert.rejects(
+      () =>
+        adapter.uploadFromStream({
+          stream: badText,
+          filename: 'late-null.txt',
+          mimeType: 'text/plain',
+          inspectHeader: (header) => inspectUploadedFileHeader('text/plain', header),
+          createStreamValidator: () => createUploadStreamValidator('text/plain'),
+        }),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+    assert.equal(bucket.files.size, 1);
   });
 });

@@ -1,6 +1,6 @@
 import { libraryService } from './library.service.js';
 import { libraryValidation, parseLibraryRequest } from './library.validation.js';
-import { sanitizeFileName, storageAdapter } from './storage.adapter.js';
+import { sanitizeFileName } from './storage.adapter.js';
 import { sendSuccess } from '../../shared/utils/response.js';
 import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
 import { AppError } from '../../shared/errors/AppError.js';
@@ -28,20 +28,15 @@ function extractActor(req) {
 
 /**
  * Create the thin Library HTTP controller.
- * Delegates all business logic and storage operations to service/adapter layers.
+ * Delegates business logic, validation, and staged upload rollback to service/validation layers.
  */
-export function createLibraryController({
-  service = libraryService,
-  storage = storageAdapter,
-} = {}) {
+export function createLibraryController({ service = libraryService } = {}) {
   const createResource = asyncHandler(async (req, res) => {
     let parsed;
     try {
       parsed = parseLibraryRequest(libraryValidation.createResource, req);
     } catch (err) {
-      if (req.file?.gridFsId) {
-        await storage.deleteFile(req.file.gridFsId).catch(() => {});
-      }
+      await service.discardStagedUpload(req.file);
       throw err;
     }
 
@@ -50,6 +45,8 @@ export function createLibraryController({
       file: req.file,
       actor: extractActor(req),
     });
+
+    req.libraryResourceCreated = true;
 
     return sendSuccess(res, { resource }, HTTP_STATUS.CREATED);
   });
@@ -81,6 +78,13 @@ export function createLibraryController({
       actor: extractActor(req),
     });
 
+    if (res.destroyed || req.destroyed) {
+      if (typeof stream.destroy === 'function' && !stream.destroyed) {
+        stream.destroy();
+      }
+      return;
+    }
+
     res.setHeader('Content-Type', mimeType || 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
@@ -101,6 +105,9 @@ export function createLibraryController({
     stream.on('error', () => {
       res.removeListener('close', onClientClose);
       if (!res.headersSent) {
+        res.removeHeader('Content-Type');
+        res.removeHeader('Content-Disposition');
+        res.removeHeader('Content-Length');
         next(
           new AppError(
             'Failed to stream resource file',

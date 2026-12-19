@@ -8,6 +8,7 @@ import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
 export const LIBRARY_BUCKET_NAME = 'libraryFiles';
 export const DEFAULT_MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MiB
 const HEADER_INSPECT_BYTES = 64;
+const MAX_FILENAME_LENGTH = 180;
 
 function isValidObjectId(value) {
   if (!value) {
@@ -26,7 +27,8 @@ function toObjectId(value, code = 'INVALID_FILE_ID') {
 }
 
 /**
- * Strip path traversal segments and control characters from uploaded filenames.
+ * Strip path traversal segments and control characters from uploaded filenames,
+ * shortening long stems while preserving the validated file extension.
  */
 export function sanitizeFileName(filename, fallback = 'resource') {
   const base = path.basename(String(filename || fallback));
@@ -34,7 +36,26 @@ export function sanitizeFileName(filename, fallback = 'resource') {
     .replace(/[\r\n\t\x00-\x1f\x7f"\\/;]/g, '_')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned.slice(0, 180) || fallback;
+
+  if (!cleaned) {
+    return fallback;
+  }
+
+  if (cleaned.length <= MAX_FILENAME_LENGTH) {
+    return cleaned;
+  }
+
+  const ext = path.extname(cleaned);
+  if (ext && ext.length < MAX_FILENAME_LENGTH) {
+    const stemMax = MAX_FILENAME_LENGTH - ext.length;
+    const stem = cleaned
+      .slice(0, cleaned.length - ext.length)
+      .slice(0, stemMax)
+      .trimEnd();
+    return `${stem || 'file'}${ext}`;
+  }
+
+  return cleaned.slice(0, MAX_FILENAME_LENGTH);
 }
 
 function getDefaultBucket(bucketName = LIBRARY_BUCKET_NAME) {
@@ -82,7 +103,7 @@ export function createStorageAdapter({
   return {
     /**
      * Stream an incoming Readable into GridFS while computing SHA-256 and
-     * enforcing file size and leading-byte inspection without full-file RAM buffering.
+     * enforcing inclusive file size, header inspection, chunk validation, and abort cleanup.
      */
     async uploadFromStream({
       stream,
@@ -91,18 +112,33 @@ export function createStorageAdapter({
       metadata = {},
       maxBytes = DEFAULT_MAX_FILE_SIZE_BYTES,
       inspectHeader,
+      createStreamValidator,
+      signal,
     }) {
       if (!stream || typeof stream.on !== 'function') {
         throw new AppError('Upload stream is required', HTTP_STATUS.BAD_REQUEST, 'UPLOAD_REQUIRED');
       }
 
+      if (signal?.aborted) {
+        if (typeof stream.destroy === 'function' && !stream.destroyed) {
+          stream.destroy();
+        }
+        throw new AppError(
+          'Upload was aborted before completion',
+          HTTP_STATUS.BAD_REQUEST,
+          'UPLOAD_INTERRUPTED'
+        );
+      }
+
       const bucket = getBucket();
       const safeFilename = sanitizeFileName(filename);
+      const streamValidator =
+        typeof createStreamValidator === 'function' ? createStreamValidator() : null;
 
       return new Promise((resolve, reject) => {
         let settled = false;
         let headerChecked = false;
-        let sourceEnded = false;
+        let sourceEnded = Boolean(stream.readableEnded);
         let bytesRead = 0;
         let headerChunks = [];
         let headerLength = 0;
@@ -110,11 +146,20 @@ export function createStorageAdapter({
         let meterTransform = null;
         const hasher = crypto.createHash('sha256');
 
-        const cleanupStreams = () => {
+        const onMarkSourceEnded = () => {
+          sourceEnded = true;
+        };
+
+        const cleanupListeners = () => {
           stream.removeListener('data', onInitialData);
           stream.removeListener('end', onInitialEnd);
+          stream.removeListener('end', onMarkSourceEnded);
           stream.removeListener('error', onSourceError);
           stream.removeListener('limit', onLimitExceeded);
+          stream.removeListener('close', onSourceClose);
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbortSignal);
+          }
         };
 
         const fail = async (error) => {
@@ -122,7 +167,7 @@ export function createStorageAdapter({
             return;
           }
           settled = true;
-          cleanupStreams();
+          cleanupListeners();
 
           if (typeof stream.destroy === 'function' && !stream.destroyed) {
             stream.destroy();
@@ -145,6 +190,16 @@ export function createStorageAdapter({
           );
         };
 
+        const onAbortSignal = () => {
+          void fail(
+            new AppError(
+              'Upload was aborted before completion',
+              HTTP_STATUS.BAD_REQUEST,
+              'UPLOAD_INTERRUPTED'
+            )
+          );
+        };
+
         const onLimitExceeded = () => {
           void fail(
             new AppError(
@@ -157,6 +212,18 @@ export function createStorageAdapter({
 
         const onSourceError = (err) => {
           void fail(err);
+        };
+
+        const onSourceClose = () => {
+          if (!settled && !sourceEnded && !stream.readableEnded) {
+            void fail(
+              new AppError(
+                'Upload stream closed before reaching end of file',
+                HTTP_STATUS.BAD_REQUEST,
+                'UPLOAD_INTERRUPTED'
+              )
+            );
+          }
         };
 
         const startGridFsPipe = (initialBuffer) => {
@@ -183,7 +250,7 @@ export function createStorageAdapter({
               return;
             }
             settled = true;
-            cleanupStreams();
+            cleanupListeners();
             resolve({
               gridFsId: uploadStream.id,
               fileHash: hasher.digest('hex'),
@@ -202,6 +269,9 @@ export function createStorageAdapter({
                 'FILE_TOO_LARGE'
               );
             }
+            if (streamValidator && typeof streamValidator.onChunk === 'function') {
+              streamValidator.onChunk(chunk);
+            }
             hasher.update(chunk);
           };
 
@@ -212,7 +282,15 @@ export function createStorageAdapter({
             return;
           }
 
-          if (sourceEnded) {
+          if (sourceEnded || stream.readableEnded) {
+            try {
+              if (streamValidator && typeof streamValidator.onEnd === 'function') {
+                streamValidator.onEnd();
+              }
+            } catch (err) {
+              void fail(err);
+              return;
+            }
             uploadStream.end(initialBuffer);
             return;
           }
@@ -222,6 +300,16 @@ export function createStorageAdapter({
               try {
                 processChunk(chunk);
                 callback(null, chunk);
+              } catch (err) {
+                callback(err);
+              }
+            },
+            flush(callback) {
+              try {
+                if (streamValidator && typeof streamValidator.onEnd === 'function') {
+                  streamValidator.onEnd();
+                }
+                callback();
               } catch (err) {
                 callback(err);
               }
@@ -236,8 +324,16 @@ export function createStorageAdapter({
             if (settled) {
               return;
             }
-            if (sourceEnded) {
+            if (sourceEnded || stream.readableEnded) {
               stream.removeListener('end', onInitialEnd);
+              try {
+                if (streamValidator && typeof streamValidator.onEnd === 'function') {
+                  streamValidator.onEnd();
+                }
+              } catch (err) {
+                void fail(err);
+                return;
+              }
               uploadStream.end();
               return;
             }
@@ -310,10 +406,15 @@ export function createStorageAdapter({
           }
         };
 
+        stream.on('end', onMarkSourceEnded);
         stream.on('data', onInitialData);
         stream.on('end', onInitialEnd);
         stream.on('error', onSourceError);
         stream.on('limit', onLimitExceeded);
+        stream.on('close', onSourceClose);
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onAbortSignal, { once: true });
+        }
       });
     },
 

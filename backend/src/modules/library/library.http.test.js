@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import mongoose from 'mongoose';
+import { createLibraryController } from './library.controller.js';
 import { createLibraryRouter } from './library.routes.js';
 import { createLibraryService } from './library.service.js';
 import { createStorageAdapter } from './storage.adapter.js';
@@ -487,5 +489,237 @@ describe('Library HTTP routes', () => {
     });
     assert.equal(detailRes.status, 200);
     assert.equal((await detailRes.json()).data.resource.id, approvedId);
+  });
+
+  it('enforces inclusive maxFileSizeBytes boundary (accepts 512 bytes, rejects 513 bytes)', async () => {
+    const prefix = Buffer.from('%PDF-1.7\n');
+    const exact512 = Buffer.concat([prefix, Buffer.alloc(512 - prefix.length, 0x41)]);
+    assert.equal(exact512.length, 512);
+
+    const exactForm = new FormData();
+    exactForm.append('courseId', COURSE_A);
+    exactForm.append('type', 'notes');
+    exactForm.append('title', 'Exact 512 Bytes');
+    exactForm.append('file', new Blob([exact512], { type: 'application/pdf' }), 'exact512.pdf');
+
+    const exactRes = await fetch(`${baseUrl}/resources`, {
+      method: 'POST',
+      headers: {
+        'x-test-user-id': MOD_A,
+        'x-test-university-id': UNIV_A,
+        'x-test-role': ROLES.MODERATOR,
+      },
+      body: exactForm,
+    });
+    const exactBody = await exactRes.json();
+    assert.equal(exactRes.status, 201);
+    assert.equal(exactBody.data.resource.fileSize, 512);
+
+    const filesBeforeOver = bucket.files.size;
+    const over513 = Buffer.concat([prefix, Buffer.alloc(513 - prefix.length, 0x42)]);
+    assert.equal(over513.length, 513);
+
+    const overForm = new FormData();
+    overForm.append('courseId', COURSE_A);
+    overForm.append('type', 'notes');
+    overForm.append('title', 'Over 513 Bytes');
+    overForm.append('file', new Blob([over513], { type: 'application/pdf' }), 'over513.pdf');
+
+    const overRes = await fetch(`${baseUrl}/resources`, {
+      method: 'POST',
+      headers: {
+        'x-test-user-id': MOD_A,
+        'x-test-university-id': UNIV_A,
+        'x-test-role': ROLES.MODERATOR,
+      },
+      body: overForm,
+    });
+    const overBody = await overRes.json();
+    assert.equal(overRes.status, 400);
+    assert.equal(overBody.error.code, 'FILE_TOO_LARGE');
+    assert.equal(bucket.files.size, filesBeforeOver);
+  });
+
+  it('aborts and cleans up GridFS upload when HTTP client disconnects mid-request', async () => {
+    const filesBefore = bucket.files.size;
+    const port = server.address().port;
+    const boundary = '----LibraryAbortTestBoundary';
+
+    await new Promise((resolve) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/v1/library/resources',
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'x-test-user-id': STUDENT_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.STUDENT,
+        },
+      });
+
+      req.on('error', () => {
+        resolve();
+      });
+
+      const headerPart =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="courseId"\r\n\r\n${COURSE_A}\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="type"\r\n\r\nnotes\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="title"\r\n\r\nAborted Upload\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="aborted.pdf"\r\n` +
+        `Content-Type: application/pdf\r\n\r\n%PDF-1.7\n` +
+        'x'.repeat(100);
+
+      req.write(headerPart);
+      setTimeout(() => {
+        req.destroy();
+        setTimeout(resolve, 40);
+      }, 20);
+    });
+
+    assert.equal(bucket.files.size, filesBefore);
+  });
+
+  it('validates UTF-8 text uploads over multipart HTTP regardless of chunking', async () => {
+    const filesBefore = bucket.files.size;
+    const badTextForm = new FormData();
+    badTextForm.append('courseId', COURSE_A);
+    badTextForm.append('type', 'notes');
+    badTextForm.append('title', 'Padded Script Text');
+    badTextForm.append(
+      'file',
+      new Blob([`${' '.repeat(80)}<script>alert(1)</script>`], { type: 'text/plain' }),
+      'notes.txt'
+    );
+
+    const badRes = await fetch(`${baseUrl}/resources`, {
+      method: 'POST',
+      headers: {
+        'x-test-user-id': STUDENT_A,
+        'x-test-university-id': UNIV_A,
+        'x-test-role': ROLES.STUDENT,
+      },
+      body: badTextForm,
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal((await badRes.json()).error.code, 'INVALID_FILE_CONTENT');
+    assert.equal(bucket.files.size, filesBefore);
+  });
+
+  it('removes file headers before JSON error when download stream fails before first byte', async () => {
+    const validId = '675f00000000000000000099';
+
+    const errApp = express();
+    errApp.use(
+      '/api/v1/library',
+      createLibraryRouter({
+        service: {
+          async getDownloadStream() {
+            const failingStream = new Readable({
+              read() {
+                this.destroy(new Error('Chunk checksum error'));
+              },
+            });
+            return {
+              stream: failingStream,
+              fileName: 'lecture.pdf',
+              mimeType: 'application/pdf',
+              fileSize: 1234,
+            };
+          },
+        },
+        authMiddleware: testAuthFromHeaders,
+      })
+    );
+    errApp.use(errorHandler);
+
+    const errServer = await new Promise((resolve) => {
+      const s = errApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const errUrl = `http://127.0.0.1:${errServer.address().port}/api/v1/library/resources/${validId}/download`;
+      const res = await fetch(errUrl, {
+        headers: {
+          'x-test-user-id': STUDENT_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.STUDENT,
+        },
+      });
+      const body = await res.json();
+      assert.equal(res.status, 500);
+      assert.equal(body.success, false);
+      assert.equal(body.error.code, 'STORAGE_DOWNLOAD_FAILED');
+      assert.match(res.headers.get('content-type') || '', /application\/json/i);
+      assert.equal(res.headers.get('content-disposition'), null);
+      assert.equal(res.headers.get('content-length'), String(JSON.stringify(body).length));
+    } finally {
+      errServer.closeAllConnections?.();
+      await new Promise((resolve) => errServer.close(resolve));
+    }
+  });
+
+  it('destroys download stream immediately when response is already destroyed after await', async () => {
+    let streamDestroyed = false;
+    const mockStream = new PassThrough();
+    const originalDestroy = mockStream.destroy.bind(mockStream);
+    mockStream.destroy = (...args) => {
+      streamDestroyed = true;
+      return originalDestroy(...args);
+    };
+
+    const controller = createLibraryController({
+      service: {
+        async getDownloadStream() {
+          res.destroyed = true;
+          return {
+            stream: mockStream,
+            fileName: 'notes.pdf',
+            mimeType: 'application/pdf',
+            fileSize: 100,
+          };
+        },
+      },
+    });
+
+    const headers = {};
+    const res = {
+      destroyed: false,
+      setHeader(name, value) {
+        headers[name] = value;
+      },
+      on() {},
+    };
+    const req = {
+      params: { id: '675f00000000000000000099' },
+      user: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+      destroyed: false,
+    };
+
+    let nextCalled = false;
+    await controller.downloadResource(req, res, () => {
+      nextCalled = true;
+    });
+    assert.equal(streamDestroyed, true);
+    assert.equal(Object.keys(headers).length, 0);
+    assert.equal(nextCalled, false);
+  });
+
+  it('rejects page query above 10000 over HTTP', async () => {
+    const res = await fetch(`${baseUrl}/resources?limit=1&page=10001`, {
+      headers: {
+        'x-test-user-id': STUDENT_A,
+        'x-test-university-id': UNIV_A,
+        'x-test-role': ROLES.STUDENT,
+      },
+    });
+    const body = await res.json();
+    assert.equal(res.status, 400);
+    assert.equal(body.error.code, 'VALIDATION_ERROR');
   });
 });

@@ -86,6 +86,25 @@ function createMemoryResourceModel() {
       return match ? wrapDoc(match) : null;
     },
 
+    async findOneAndUpdate(filter, update) {
+      const idx = docs.findIndex((d) => matchesFilter(d, filter));
+      if (idx < 0) {
+        return null;
+      }
+      const patch = update?.$set ? update.$set : update;
+      docs[idx] = { ...docs[idx], ...patch, updatedAt: new Date() };
+      return wrapDoc(docs[idx]);
+    },
+
+    async findOneAndDelete(filter) {
+      const idx = docs.findIndex((d) => matchesFilter(d, filter));
+      if (idx < 0) {
+        return null;
+      }
+      const [removed] = docs.splice(idx, 1);
+      return wrapDoc(removed);
+    },
+
     find(filter) {
       let matched = docs.filter((d) => matchesFilter(d, filter));
       const queryChain = {
@@ -592,5 +611,245 @@ describe('Library service business rules and isolation', () => {
       (err) => err.code === 'INTEGRATION_NOT_READY'
     );
     assert.equal(rawStorage.files.has(String(g3)), false);
+  });
+
+  it('prevents approval/rejection race conditions from deleting an approved binary', async () => {
+    const { Resource, service, storageAdapter } = makeHarness();
+
+    const g1 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g1, '%PDF-1.7 race');
+    const pending = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Concurrent Target' },
+      file: {
+        gridFsId: g1,
+        fileHash: '1'.repeat(63) + 'a',
+        filename: 'race.pdf',
+        mimeType: 'application/pdf',
+        size: 13,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    // Simulate race where findOneAndUpdate wins for approve before reject can claim pending state.
+    const originalFindOneAndDelete = Resource.findOneAndDelete;
+    let rejectPromise;
+    let released = false;
+    Resource.findOneAndUpdate = new Proxy(Resource.findOneAndUpdate, {
+      async apply(target, thisArg, args) {
+        const res = await Reflect.apply(target, thisArg, args);
+        if (!released) {
+          released = true;
+          rejectPromise = service.rejectResourceForModeration({
+            resourceId: pending.id,
+            universityId: UNIV_A,
+          });
+        }
+        return res;
+      },
+    });
+
+    const approved = await service.approveResourceForModeration({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(approved.status, 'approved');
+    await assert.rejects(
+      () => rejectPromise,
+      (err) => err.code === 'INVALID_RESOURCE_STATUS'
+    );
+    assert.equal(storageAdapter.files.has(String(g1)), true);
+
+    // Reverse race: reject claims pending first; subsequent approve fails cleanly.
+    const g2 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g2, '%PDF-1.7 race2');
+    const pending2 = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Reject Wins' },
+      file: {
+        gridFsId: g2,
+        fileHash: '2'.repeat(63) + 'b',
+        filename: 'race2.pdf',
+        mimeType: 'application/pdf',
+        size: 14,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    Resource.findOneAndDelete = originalFindOneAndDelete;
+    const [approveRes, rejectRes] = await Promise.allSettled([
+      service.rejectResourceForModeration({ resourceId: pending2.id, universityId: UNIV_A }),
+      service.approveResourceForModeration({
+        resourceId: pending2.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+    ]);
+    assert.equal(approveRes.status, 'fulfilled');
+    assert.equal(rejectRes.status, 'rejected');
+    assert.equal(rejectRes.reason.code, 'RESOURCE_NOT_FOUND');
+    assert.equal(storageAdapter.files.has(String(g2)), false);
+  });
+
+  it('retains GridFS ownership after ResourceModel.create even if post-approval hook rejects with null/undefined', async () => {
+    for (const rejectionValue of [new Error('hook boom'), null, undefined]) {
+      const Resource = createMemoryResourceModel();
+      const storageAdapter = createMemoryStorage();
+      const service = createLibraryService({
+        Resource,
+        storageAdapter,
+        hooks: {
+          async verifyCourse() {
+            return { _id: COURSE_A1 };
+          },
+          async onResourceApproved() {
+            return Promise.reject(rejectionValue);
+          },
+        },
+      });
+
+      const gid = new mongoose.Types.ObjectId();
+      storageAdapter.seedFile(gid, '%PDF-1.7 mod-owned');
+      const created = await service.createResource({
+        payload: { courseId: COURSE_A1, type: 'notes', title: 'Owned Binary' },
+        file: {
+          gridFsId: gid,
+          fileHash: '7'.repeat(64),
+          filename: 'owned.pdf',
+          mimeType: 'application/pdf',
+          size: 18,
+        },
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      });
+
+      assert.equal(created.status, 'approved');
+      assert.equal(storageAdapter.files.has(String(gid)), true);
+    }
+  });
+
+  it('allows idempotent retry of unpublish vector cleanup without republishing', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    let cleanupCalls = 0;
+    let shouldFail = true;
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse() {
+          return { _id: COURSE_A1 };
+        },
+        async onResourceUnpublished() {
+          cleanupCalls += 1;
+          if (shouldFail) {
+            throw new Error('Vector DB temporarily unavailable');
+          }
+        },
+      },
+    });
+
+    const gid = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gid, '%PDF-1.7 vector retry');
+    const created = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Retry Unpublish' },
+      file: {
+        gridFsId: gid,
+        fileHash: '8'.repeat(64),
+        filename: 'retry.pdf',
+        mimeType: 'application/pdf',
+        size: 21,
+      },
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+
+    // First unpublish fails during downstream cleanup, but resource is already unpublished (LIB-07).
+    await assert.rejects(
+      () =>
+        service.unpublishResourceForModeration({
+          resourceId: created.id,
+          universityId: UNIV_A,
+          actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+          reason: 'Outdated',
+        }),
+      /Vector DB temporarily unavailable/
+    );
+    assert.equal(cleanupCalls, 1);
+    const listAfterFirst = await service.listResources({
+      query: { page: 1, limit: 10 },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(listAfterFirst.items.length, 0);
+
+    // Retry finishes cleanup without republishing.
+    shouldFail = false;
+    const retried = await service.unpublishResourceForModeration({
+      resourceId: created.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(retried.status, 'unpublished');
+    assert.equal(cleanupCalls, 2);
+
+    // Subsequent call after cleanup completion is an idempotent no-op.
+    const idempotent = await service.unpublishResourceForModeration({
+      resourceId: created.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(idempotent.status, 'unpublished');
+    assert.equal(cleanupCalls, 2);
+  });
+
+  it('caps pagination totalPages and hasMore at MAX_RESOURCE_PAGE when >10,000 resources match', async () => {
+    const fakeDocs = [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        universityId: UNIV_A,
+        courseId: COURSE_A1,
+        uploaderId: MOD_A,
+        type: 'notes',
+        title: 'Page Edge Resource',
+        description: '',
+        status: 'approved',
+        fileName: 'edge.pdf',
+        mimeType: 'application/pdf',
+        fileSize: 100,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ];
+    const largeCountModel = {
+      find() {
+        const chain = {
+          sort: () => chain,
+          skip: () => chain,
+          limit: async () => fakeDocs,
+        };
+        return chain;
+      },
+      async countDocuments() {
+        return 10005;
+      },
+    };
+
+    const service = createLibraryService({
+      Resource: largeCountModel,
+      storageAdapter: createMemoryStorage(),
+    });
+
+    const atCap = await service.listResources({
+      query: { page: 10000, limit: 1 },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(atCap.pagination.total, 10005);
+    assert.equal(atCap.pagination.totalPages, 10000);
+    assert.equal(atCap.pagination.hasMore, false);
+
+    const beforeCap = await service.listResources({
+      query: { page: 9999, limit: 1 },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(beforeCap.pagination.totalPages, 10000);
+    assert.equal(beforeCap.pagination.hasMore, true);
   });
 });

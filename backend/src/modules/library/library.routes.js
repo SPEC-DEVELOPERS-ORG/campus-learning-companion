@@ -3,6 +3,7 @@ import multer from 'multer';
 import { createLibraryController } from './library.controller.js';
 import { assertActorContext, libraryService } from './library.service.js';
 import {
+  createUploadStreamValidator,
   inspectUploadedFileHeader,
   libraryValidation,
   validateDeclaredUploadFile,
@@ -44,6 +45,26 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes }) {
         return;
       }
 
+      const abortController = new AbortController();
+
+      const onRequestAbort = () => {
+        if (!abortController.signal.aborted) {
+          abortController.abort();
+        }
+        if (typeof file.stream?.destroy === 'function' && !file.stream.destroyed) {
+          file.stream.destroy();
+        }
+      };
+
+      const onRequestClose = () => {
+        if (!req.complete) {
+          onRequestAbort();
+        }
+      };
+
+      req.on('aborted', onRequestAbort);
+      req.on('close', onRequestClose);
+
       storage
         .uploadFromStream({
           stream: file.stream,
@@ -55,9 +76,15 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes }) {
           },
           maxBytes: maxFileSizeBytes,
           inspectHeader: (headerBuffer) => inspectUploadedFileHeader(validatedMime, headerBuffer),
+          createStreamValidator: () => createUploadStreamValidator(validatedMime),
+          signal: abortController.signal,
         })
         .then((storedInfo) => cb(null, storedInfo))
-        .catch((err) => cb(err));
+        .catch((err) => cb(err))
+        .finally(() => {
+          req.removeListener('aborted', onRequestAbort);
+          req.removeListener('close', onRequestClose);
+        });
     },
 
     _removeFile(_req, file, cb) {
@@ -101,10 +128,12 @@ function mapMulterError(err, maxFileSizeBytes) {
 }
 
 function createUploadMiddleware({ storage, maxFileSizeBytes }) {
+  // Busboy emits 'limit' when `fileSize === limit`, so configure `maxFileSizeBytes + 1`
+  // so files equal to `maxFileSizeBytes` remain allowed and `maxFileSizeBytes + 1` is rejected.
   const uploader = multer({
     storage: createStreamingGridFsStorage({ storage, maxFileSizeBytes }),
     limits: {
-      fileSize: maxFileSizeBytes,
+      fileSize: maxFileSizeBytes + 1,
       files: 1,
       fields: 20,
       fieldSize: 32 * 1024,
@@ -146,7 +175,7 @@ function createUploadMiddleware({ storage, maxFileSizeBytes }) {
 export function createLibraryRouter(deps = {}) {
   const service = deps.service || libraryService;
   const storage = deps.storageAdapter || storageAdapter;
-  const controller = deps.controller || createLibraryController({ service, storage });
+  const controller = deps.controller || createLibraryController({ service });
   const auth = deps.authMiddleware || authMiddleware;
   const universityScope = deps.universityScopeMiddleware || universityScopeMiddleware;
   const validateRequest = deps.validate || validate;
@@ -155,7 +184,7 @@ export function createLibraryRouter(deps = {}) {
   const uploadMiddleware = createUploadMiddleware({ storage, maxFileSizeBytes });
 
   const cleanupUploadedFileOnError = async (err, req, _res, next) => {
-    if (req.file?.gridFsId) {
+    if (!req.libraryResourceCreated && req.file?.gridFsId) {
       await storage.deleteFile(req.file.gridFsId).catch(() => {});
     }
     next(err);

@@ -1,9 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  createUploadStreamValidator,
   inspectUploadedFileHeader,
   isValidExternalVideoUrl,
   libraryValidation,
+  MAX_RESOURCE_PAGE,
   parseLibraryRequest,
   validateDeclaredUploadFile,
 } from './library.validation.js';
@@ -133,6 +135,51 @@ describe('Library validation', () => {
             type: 'video',
             title: 'Missing URL',
           },
+        }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+  });
+
+  it('validates UTF-8 text streams consistently across arbitrary chunk boundaries', () => {
+    // 1. Valid multi-byte UTF-8 ('é' = 0xC3 0xA9) split across chunks passes onEnd().
+    const validValidator = createUploadStreamValidator('text/plain');
+    validValidator.onChunk(Buffer.from('a'.repeat(63)));
+    validValidator.onChunk(Buffer.from([0xc3]));
+    validValidator.onChunk(Buffer.from([0xa9]));
+    assert.doesNotThrow(() => validValidator.onEnd());
+
+    // 2. Trailing truncated multi-byte UTF-8 fails at EOF.
+    const truncatedValidator = createUploadStreamValidator('text/plain');
+    truncatedValidator.onChunk(Buffer.from('Notes '));
+    truncatedValidator.onChunk(Buffer.from([0xc3]));
+    assert.throws(
+      () => truncatedValidator.onEnd(),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // 3. NUL byte after 64 bytes still fails.
+    const lateNullValidator = createUploadStreamValidator('text/plain');
+    lateNullValidator.onChunk(Buffer.from('A'.repeat(70)));
+    assert.throws(
+      () => lateNullValidator.onChunk(Buffer.from('B\x00C')),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // 4. <script> padded by >64 spaces and split across chunks still fails.
+    const splitScriptValidator = createUploadStreamValidator('text/markdown');
+    splitScriptValidator.onChunk(Buffer.from(' '.repeat(80)));
+    splitScriptValidator.onChunk(Buffer.from('<scr'));
+    assert.throws(
+      () => splitScriptValidator.onChunk(Buffer.from('ipt>alert(1)</script>')),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+  });
+
+  it('rejects listResources page numbers above MAX_RESOURCE_PAGE', () => {
+    assert.throws(
+      () =>
+        parseLibraryRequest(libraryValidation.listResources, {
+          query: { page: String(MAX_RESOURCE_PAGE + 1), limit: '1' },
         }),
       (err) => err.code === 'VALIDATION_ERROR'
     );

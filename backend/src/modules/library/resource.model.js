@@ -101,6 +101,11 @@ const resourceSchema = new mongoose.Schema(
         message: 'examYear must be an integer',
       },
     },
+    // Internal lifecycle flag: tracks pending downstream vector cleanup after unpublish (LIB-07).
+    vectorCleanupPending: {
+      type: Boolean,
+      default: false,
+    },
   },
   {
     timestamps: true,
@@ -164,6 +169,7 @@ resourceSchema.set('toJSON', {
     ret.id = String(ret._id);
     delete ret._id;
     delete ret.__v;
+    delete ret.vectorCleanupPending;
     return ret;
   },
 });
