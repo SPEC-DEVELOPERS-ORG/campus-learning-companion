@@ -1,0 +1,1716 @@
+---
+description: Campus Resource Hub full architecture v2.0 (Parts I-X): modules, business rules, database, API, security
+globs:
+alwaysApply: false
+---
+
+# Campus Resource Hub
+
+**MVP Software Architecture & System Design Document**
+
+---
+
+## Table of Contents
+
+- **PART I — INTRODUCTION**
+  - 1.1 Document Purpose
+  - 1.2 Background and Problem Statement
+  - 1.3 Product Overview and Vision
+  - 1.4 Target Users
+  - 1.5 Architecture Objectives
+  - 1.6 Scope of the MVP
+  - 1.7 Out-of-Scope Features
+  - 1.8 Assumptions
+  - 1.9 Constraints
+  - 1.10 Success Criteria
+  - 1.11 Stakeholders and Intended Audience
+  - 1.12 Non-Functional Requirements
+  - 1.13 Terminology
+- **PART II — ARCHITECTURAL PRINCIPLES**
+- **PART III — BUSINESS DOMAIN ARCHITECTURE**
+- **PART IV — SYSTEM ARCHITECTURE**
+- **PART V — HYBRID CLEAN ARCHITECTURE**
+- **PART VI — MODULE ARCHITECTURE**
+- **PART VII — MULTI-UNIVERSITY ARCHITECTURE**
+- **PART VIII — DATABASE ARCHITECTURE**
+- **PART IX — API ARCHITECTURE**
+- **PART X — SECURITY ARCHITECTURE**
+- **PART XI — INFRASTRUCTURE ARCHITECTURE**
+- **PART XII — DEVOPS AND DEPLOYMENT**
+- **PART XIII — DEVELOPMENT GUIDELINES**
+- **PART XIV — MVP DELIVERY ROADMAP**
+- **PART XV — FUTURE EVOLUTION**
+- Appendix A: Deferred Decision Register
+- Appendix B: Glossary
+- Appendix C: Architecture Consistency Checklist
+
+---
+
+# PART I — INTRODUCTION
+
+This part establishes why this document exists, who it is for, and how it fits alongside the product vision and the implementation plan. It sets the shared understanding of the architectural vision that Parts II through XV then build on in technical detail.
+
+## 1.1 Document Purpose
+
+This document is the authoritative system design reference for the Minimum Viable Product (MVP) of the Campus Resource Hub. It translates the approved product vision into a concrete, buildable design: the layers, modules, data model, APIs, security controls, and delivery plan an engineering team needs to ship a working pilot.
+
+Where the product proposal answers what the platform should do and why, this document answers how the first production release is actually built — at a level of detail sufficient for a developer to start writing code without re-litigating architectural decisions mid-sprint.
+
+## 1.2 Background and Problem Statement
+
+Students at Ethiopian universities, including Jimma University, currently depend on informal channels for academic materials: messaging groups (especially Telegram), personal devices, and word of mouth. This creates recurring problems:
+
+| Problem | Campus Resource Hub Capability |
+|---------|--------------------------------|
+| Study resources are scattered and hard to find | Resource Library with course-based organization and search |
+| Previous examination papers are hard to obtain | Exam support inside the Library (exam type + `examYear`) |
+| Difficult concepts come with little guidance | AI Assistant with optional Library context |
+| Needed materials are missing and there is no way to ask | Request Center with voting and fulfillment |
+| Theory is learned without practice | BuildLab with course-related project suggestions |
+
+## 1.3 Product Overview and Vision
+
+Campus Resource Hub is a university-focused digital platform. The long-term vision is that the platform should:
+
+- Make academic resources easier to discover and share
+- Provide access to previous examination materials
+- Help students understand academic subjects using AI
+- Allow students to request resources that are unavailable
+- Encourage students to build practical projects related to their courses
+- Support university-specific academic organization
+- Provide a mobile-first experience suitable for low-bandwidth environments
+
+The MVP targets Software Engineering students at Jimma University. The architecture supports expansion to other departments and other universities.
+
+## 1.4 Target Users
+
+| Role | Description | Main Interactions |
+|------|-------------|-------------------|
+| Student | Primary user with university email | Upload, download, request, vote, use AI, start projects |
+| Moderator | Content reviewer for one university | Approve/reject/unpublish, handle reports |
+| Admin | Academic structure manager | Manage departments, courses, curriculum, terms |
+
+## 1.5 Architecture Objectives
+
+- Deliver a secure foundation from the first release
+- Keep modules separate so six developers can work in parallel
+- Make university data isolation a centrally enforced backend property
+- Stay simple enough to build and operate with a small team on free or low-cost infrastructure
+- Preserve a credible path to future growth without rewriting the system
+
+## 1.6 Scope of the MVP (Confirmed)
+
+The MVP consists of exactly seven modules:
+
+| # | Module | Responsibility |
+|---|--------|----------------|
+| 1 | Authentication & Profile | Registration, verification, login, profile, public profile |
+| 2 | Academic Structure | Universities, Departments, Courses, Curriculum, Terms, Outlines |
+| 3 | Library | Upload, search, download of notes, slides, books, video links, exams |
+| 4 | Moderation | Approve, reject, unpublish resources + handle reports |
+| 5 | Request Center | Request missing materials, voting, fulfillment |
+| 6 | AI Assistant | Question answering with optional Library context + SSE streaming |
+| 7 | BuildLab | AI-generated project suggestions + individual project tracking |
+
+## 1.7 Out-of-Scope Features
+
+| Excluded from MVP | Note |
+|-------------------|------|
+| Team projects, scoring, leaderboards | BuildLab is individual-only |
+| OCR for scanned PDFs | Only text-based PDFs and slides are indexed |
+| Persisted AI conversation history | History stays in the browser session only |
+| Email notifications | In-app notifications only |
+| Cloud object storage / CDN | GridFS is used in the MVP |
+| Redis caching | Not implemented in the MVP |
+| Microservices | Modular monolith only |
+| Opportunity discovery & skill passport | Explicitly future features |
+
+## 1.8 Assumptions
+
+- Students and moderators hold university email addresses on the configured domain
+- Connectivity is limited and variable → pages and downloads must stay light
+- Free tiers may be used for email and vector database providers
+- A project mentor (Obsa.) is available to review pull requests
+- Only text-based PDFs and slides will be available for AI indexing
+
+## 1.9 Constraints (Confirmed)
+
+- JavaScript only (no TypeScript) on both frontend and backend
+- MongoDB Atlas with Mongoose (no relational database)
+- Modular monolith (no microservices in MVP)
+- Frontend on Vercel, Backend on Render, Database on MongoDB Atlas
+- Team of six developers + one mentor
+
+## 1.10 Success Criteria
+
+The MVP is successful when:
+
+- A student can complete registration with university email verification
+- A student can upload a resource that appears only after moderation
+- A moderator can approve/reject resources within their university only
+- A student can create a request, vote, and receive fulfillment
+- AI answers stream and respect eligibility and spending limits
+- BuildLab suggestions appear and a student can start one project per suggestion
+- No cross-university data is visible under isolation tests
+- The system is deployed and accessible
+
+## 1.11 Stakeholders and Intended Audience
+
+| Stakeholder | Interest |
+|-------------|----------|
+| Students | Find, share and request resources, get AI help, build projects |
+| Moderators | Keep content appropriate and trustworthy |
+| Admins | Maintain academic structure |
+| Project Mentor (Obsa.) | Reviews pull requests and approves release |
+| Engineering Team | Designs, builds, tests and operates the platform |
+
+## 1.12 Non-Functional Requirements
+
+| Category | Requirement | Numeric Target |
+|----------|-------------|----------------|
+| Usability | Mobile-first, responsive, light pages | Not defined |
+| Performance | AI answers stream so first words appear early | To Be Finalized |
+| Security | University isolation + secure auth | Isolation tests must pass |
+| Reliability | Automated backups + tested restores | To Be Finalized |
+| Maintainability | Feature-based modules, clear ownership | Code review |
+
+## 1.13 Terminology
+
+Key terms used consistently in this document and in code:
+
+- **Resource** — A study material item (notes, slides, book, video link, or exam)
+- **Request** — A student's formal ask for a missing resource
+- **UniversityId** — The tenant identifier carried on every university-owned record
+- **Moderator** — A role assigned to one university that reviews content quality
+- **Suggestion** — An AI-generated course-related project idea
+
+---
+
+# PART II — ARCHITECTURAL PRINCIPLES
+
+Every principle below is included because it earns its place in a six-week MVP with a six-person team, not because it is fashionable. Each subsection states the principle, why it was chosen, and where in the platform it shows up concretely.
+
+## 2.1 Design Philosophy
+
+The platform favors pragmatic rigor: it avoids both a quick unstructured application that would not survive moderation, security and AI complexity, and a heavyweight enterprise pattern catalogue that a small student team could not deliver. Every architectural choice is judged against one question: does this make the MVP safer to extend later without materially slowing down the first release?
+
+## 2.2 Confirmed Principles
+
+| # | Principle | Why it fits Campus Resource Hub | Where it appears |
+|---|-----------|---------------------------------|------------------|
+| 1 | Modular monolithic backend | One deployable unit is cheap to build, test and run. Module boundaries still let six people work in parallel and allow later extraction. | Parts IV, V, VI |
+| 2 | REST API for normal communication | Familiar, easy to document with OpenAPI and test. Suitable for a student team. | Part IX |
+| 3 | Server-Sent Events for AI streaming | AI answers are one-directional streams. SSE is simpler than WebSockets and works over ordinary HTTP. | Sections 4.6, 9.4 |
+| 4 | Feature-based module organization | Code that changes together lives together, in both backend and frontend. Supports parallel development. | Parts V, XIII |
+| 5 | Shared MongoDB with university-level isolation | One database is far simpler to run than one per university. Isolation is enforced centrally in the backend. | Part VII |
+| 6 | Separated controllers, services, models and validation | Keeps HTTP, business rules, persistence and input checking apart so each can be tested alone. | Part V |
+| 7 | Centralized authentication and authorization | One place to enforce identity, roles and university scope removes the risk of forgotten checks. | Parts V, X |
+| 8 | Security by design | A platform that stores student identities and user uploads needs security from the first commit. | Part X |
+| 9 | Mobile-first and low-bandwidth design | Many students use phones on limited data. Retrofitting this later is expensive. | Parts I, XIII |
+| 10 | Provider-independent adapters | AI, email and vector database providers sit behind internal adapters so they can be replaced without rewriting modules. | Parts IV, XI |
+| 11 | Incremental development and testing | Each module is completed and tested before the next begins. Isolation tests are mandatory. | Part XIV |
+| 12 | Avoid premature microservices | Microservices add deployment, networking and observability cost that an MVP cannot justify. | Parts IV, XV |
+
+## 2.3 Why These Principles Suit the Initial Product
+
+The MVP has one pilot department, seven modules and six developers. At that size the dominant risks are delivery speed, correctness of moderation and security rules, and cost. A modular monolith with a shared database removes most operational burden while keeping clear module boundaries. Centralized authentication, authorization and university isolation reduce the chance that a single forgotten check exposes another university's data. Streaming with SSE improves perceived speed on slow connections.
+
+## 2.4 How the Principles Support Growth
+
+- Module boundaries mean a heavily used module can later become a separate service along existing service-interface seams
+- A shared database with `universityId` scales to many universities by adding records, not by re-architecting a schema
+- Provider-independent service layers allow the AI, email, vector and storage providers to change by editing one adapter
+- Gradual scaling means the first paid upgrades are driven by measured usage
+
+## 2.5 Supporting Practices
+
+| Practice | Status | Detail |
+|----------|--------|--------|
+| Provider-independent AI service layer | Confirmed | The AI provider sits behind an internal service so it can be replaced |
+| Same adapter pattern for email, vector DB and file storage | Confirmed | Moving from GridFS to cloud object storage later touches only one module |
+| Configuration through environment variables | Confirmed | No secrets in source control; secrets set in Vercel and Render dashboards |
+| In-process service calls instead of an event bus | Confirmed | Modules call each other's service functions. An event bus is a Future step |
+
+## 2.6 Rejected Alternatives
+
+| Alternative | Reason it is not used in the MVP |
+|-------------|----------------------------------|
+| Microservices | Operational cost with no matching benefit at pilot scale |
+| Database per university | Heavy to provision and migrate for a small team. The shared design is strengthened instead |
+| Bidirectional streaming (WebSocket) for AI | SSE is sufficient for server-to-browser streaming of answers |
+| Persisted AI chat history on the server | Adds storage, privacy and moderation burden. History stays in the browser session |
+| Account lockout | Can be abused to lock out legitimate users. Rate limiting is used instead |
+| TypeScript | Team decision to use JavaScript only for speed of delivery in the MVP |
+
+## 2.7 Mapping Principles to the Seven Modules
+
+The following table shows how the confirmed principles apply directly to the seven modules that will be implemented:
+
+| Module | Key Principles Applied |
+|--------|------------------------|
+| 1. Authentication & Profile | Security by design, Centralized auth, University isolation |
+| 2. Academic Structure | Feature-based organization, Shared kernel (`universityId`) |
+| 3. Library | Modular monolith, Provider-independent storage (GridFS adapter), Security by design |
+| 4. Moderation | Centralized authorization, University-scoped actions, Auditability |
+| 5. Request Center | Feature-based organization, In-process service calls to Library |
+| 6. AI Assistant | SSE streaming, Provider-independent AI adapter, No server-side chat history |
+| 7. BuildLab | Feature-based organization, AI adapter reuse, Individual-only scope |
+
+---
+
+# PART III — BUSINESS DOMAIN ARCHITECTURE
+
+This part describes the academic resource-sharing domain independently of any software choice, then shows how those business concepts map onto the seven modules. Each important business rule has an ID (for example LIB-04) so that tests, code and reviews can refer to it.
+
+## 3.1 Domain Overview
+
+A university is organized into departments. Each department follows a curriculum of courses by academic year and semester. Students need study material tied to those courses, but the material currently lives in informal channels and its quality is unknown.
+
+Campus Resource Hub adds four things on top of that structure:
+
+- Shared and searchable resources (including past exams)
+- Moderation that makes shared content trustworthy
+- A way to express unmet demand (requests)
+- Learning support (AI help and practical projects) grounded in the same academic structure and content
+
+## 3.2 Core Business Domains
+
+| Business Domain | What it covers | Module |
+|-----------------|----------------|--------|
+| Identity and access | Who a person is, their university, role and public presence | Module 1: Authentication & Profile |
+| Academic organization | Universities, departments, courses, curriculum, terms, outlines | Module 2: Academic Structure |
+| Resource sharing | Uploading, finding, downloading and reporting study material, including past exams | Module 3: Library |
+| Quality and trust | Approving, rejecting, reviewing, unpublishing and removing content | Module 4: Moderation |
+| Unmet demand | Asking for missing resources and voting for existing asks | Module 5: Request Center |
+| Learning support | AI answers with optional Library context | Module 6: AI Assistant |
+| Practice | Course-related project suggestions and individual project tracking | Module 7: BuildLab |
+
+There are exactly seven modules. In-app notifications are a shared capability used by Moderation and the Request Center. They are not an eighth module.
+
+## 3.3 Business Capabilities
+
+| Product Capability | Delivered by |
+|--------------------|--------------|
+| Resource Library | Library + Academic Structure |
+| Exam Archive | Library (exam type with `examYear` field) |
+| AI Assistant | AI Assistant + Library (as retrieval source) |
+| Request Center | Request Center + Library + Moderation |
+| BuildLab | BuildLab + AI Assistant (suggestion generation) + Academic Structure |
+
+## 3.4 Bounded Contexts
+
+Each module is a bounded context: inside it a term has one meaning. The same word can mean different things across contexts, and these are kept apart on purpose.
+
+| Term | Meaning in Library | Meaning in Request Center | Meaning in BuildLab |
+|------|--------------------|---------------------------|---------------------|
+| Status | pending, approved or unpublished | open, fulfilled or closed | Project progress state |
+| Item | A resource (file or link) | A request for a resource | A suggestion or a student project |
+| Approval | Moderator publishes an upload | Not applicable; fulfilled only after resource is approved | Not applicable; suggestions publish on a schedule |
+
+## 3.5 Shared Kernel
+
+A deliberately small set of concepts is shared by all modules:
+
+- `universityId`
+- user identity (`userId` and role)
+- `courseId`
+- standard record metadata (creation and update timestamps)
+
+Keeping the kernel small stops it from becoming a dumping ground that erodes module independence.
+
+## 3.6 Domain Relationships
+
+- A University has many Departments and one permitted email domain
+- A Course is independent. A Curriculum record connects one Department, an academic year, a semester and one Course
+- A shared course is stored once and referenced by many curriculum records
+- A Term defines a semester period with a start date, end date and current-term flag
+- A User belongs to one University and holds one role
+- A Resource belongs to one Course and one University and has an uploader
+- A Request belongs to one University, targets a Course and a wanted resource type, has a requester and many votes, and can point to the Resource that fulfilled it
+- A ProjectSuggestion belongs to one Course and one Term. A Project belongs to one student and references one suggestion
+- A Report points at reportable content (a resource, a public profile or a suggestion)
+
+## 3.7 Module Requirements and Business Rules
+
+### Module 1: Authentication & Profile
+
+**Responsibilities:** student registration; university email verification; login and logout; access and refresh token management; password recovery; password changes; profile management; public profile visibility; account deletion requests.
+
+| ID | Rule |
+|----|------|
+| AUTH-01 | University email verification is mandatory. The allowed domain is stored on the university record and is never hardcoded. |
+| AUTH-02 | A user cannot access protected features until their email is verified. |
+| AUTH-03 | A public profile may show: display name, university, department, projects and GitHub links. |
+| AUTH-04 | A public profile never exposes: email address, academic year, semester or private contact details. |
+| AUTH-05 | Students can hide their public profile. |
+| AUTH-06 | Passwords are hashed with Argon2id. No plaintext password is ever stored. |
+
+### Module 2: Academic Structure
+
+**Responsibilities:** university, department, course, curriculum, academic term and course outline management.
+
+| ID | Rule |
+|----|------|
+| ACAD-01 | Universities, departments, courses, curriculum records and terms are separate entities. |
+| ACAD-02 | Courses are stored independently of departments. |
+| ACAD-03 | A curriculum record connects department, academic year, semester and course. |
+| ACAD-04 | A shared course is stored once and is not duplicated across curriculum records. |
+| ACAD-05 | Course outlines are plain text entered by Admins. |
+| ACAD-06 | Admins manage the academic structure. |
+
+### Module 3: Library
+
+**Responsibilities:** resource upload, browsing, searching and download; course association; categorization; exam archive; reporting.
+
+| ID | Rule |
+|----|------|
+| LIB-01 | Any student may upload resources. Student uploads require moderation approval before publication. |
+| LIB-02 | Moderator and Admin uploads are automatically approved. |
+| LIB-03 | Supported resource types are notes, slides, books, video links and exams. |
+| LIB-04 | Video resources are links, not uploaded video files. |
+| LIB-05 | Exam resources support an `examYear` field. |
+| LIB-06 | Duplicate files are blocked using file hashes that are unique within each university. |
+| LIB-07 | An unpublished resource disappears from normal search results and is excluded from AI retrieval. |
+
+### Module 4: Moderation
+
+Moderation is shared by the Library and the Request Center.
+
+**Responsibilities:** approve and reject resource submissions; review and resolve reports; unpublish inappropriate resources; remove inappropriate requests; moderate public profiles; hide or edit inappropriate BuildLab suggestions after publication.
+
+| ID | Rule |
+|----|------|
+| MOD-01 | Moderators are assigned to one university in the MVP. |
+| MOD-02 | The moderation queue is a database query over pending resources and reports. There is no separate moderation-queue collection. |
+| MOD-03 | Every moderation decision should be recorded for accountability. |
+
+### Module 5: Request Center
+
+**Responsibilities:** create and browse requests; search similar requests and resources before posting; vote for existing requests; sort by popularity; fulfill requests through Library uploads; notify users about outcomes.
+
+| ID | Rule |
+|----|------|
+| REQ-01 | Request statuses are open, fulfilled and closed. |
+| REQ-02 | Before a request is created, the student is shown similar requests and existing resources. |
+| REQ-03 | "I need this too" votes for an existing request. Votes live in a separate collection with a unique `(requestId, userId)` pair. |
+| REQ-04 | A request becomes fulfilled only after the linked resource is approved. |
+| REQ-05 | Open requests close automatically after 90 days without fulfillment (configurable). |
+| REQ-06 | Only in-app notifications are used for the Request Center. |
+
+### Module 6: AI Assistant
+
+**Responsibilities:** general question answering; optional academic resource context; Library-based retrieval; streamed answers; usage tracking; monthly spending control.
+
+| ID | Rule |
+|----|------|
+| AI-01 | The assistant is not restricted to Library content. It answers general questions and can optionally use relevant Library resources as context. |
+| AI-02 | Retrieval searches only eligible Library resources (approved, not unpublished, indexed, same university). |
+| AI-03 | Only text-based PDFs and slides are indexed in the MVP. There is no OCR for scanned PDFs. |
+| AI-04 | Chat history is stored only in the browser session. The backend never persists conversation history. |
+| AI-05 | Answers stream word by word using Server-Sent Events. |
+| AI-06 | A daily question limit and a monthly spending limit are applied. Exact values are To Be Finalized. |
+
+### Module 7: BuildLab
+
+**Responsibilities:** course-related project suggestions; student project creation; project tracking; public project visibility. BuildLab is individual-only in the MVP.
+
+| ID | Rule |
+|----|------|
+| BL-01 | Suggestions are generated from the course name and the plain-text course outline. |
+| BL-02 | If the outline is empty, the course is flagged for Admin attention and generation is skipped. |
+| BL-03 | Suggestions are labeled as AI-generated. Students can report them. Moderators can hide or edit them after publication. |
+| BL-04 | A student can create at most one project per suggestion. |
+| BL-05 | A project may carry one optional GitHub link. The project and link may appear on the student's public profile. |
+| BL-06 | Suggestions are archived, never deleted, because existing projects refer to them. |
+
+## 3.8 Roles and Permissions
+
+| Capability | Student | Moderator | Admin |
+|------------|---------|-----------|-------|
+| Register, verify email, manage own profile | Yes | Yes | Yes |
+| Browse, search and download approved resources | Yes | Yes | Yes |
+| Upload resources | Yes (needs approval) | Yes (auto) | Yes (auto) |
+| Report resources, profiles and suggestions | Yes | Yes | Yes |
+| Approve, reject, unpublish; resolve reports | No | Yes (own univ.) | See note |
+| Create requests and vote | Yes | Yes | Yes |
+| Use the AI Assistant (within limits) | Yes | Yes | Yes |
+| Start and track own projects | Yes | Yes | Yes |
+| Manage academic structure | No | No | Yes |
+
+> **Note:** Whether Admins can also perform moderation actions is still an open decision.
+
+## 3.9 Ubiquitous Language
+
+Terms are spelled and used identically in conversation, this document and code: resource, request, moderator, curriculum, term, suggestion, project, university. The glossary is in Appendix B.
+
+---
+
+# PART IV — SYSTEM ARCHITECTURE
+
+This part describes the overall system structure: major components, how they communicate, and the technology choices that support the seven modules.
+
+## 4.1 Overall System Structure
+
+Campus Resource Hub is a modular monolith. The frontend is a React single-page application. The backend is a single Node.js + Express process that contains all seven modules. Modules communicate through in-process service calls. External providers (AI, email, vector database) are accessed through thin adapter layers.
+
+## 4.2 High-Level Component View
+
+The system has four major layers:
+
+- **Client Layer** — React + Vite SPA (mobile-first)
+- **API Layer** — Express HTTP server with REST endpoints and one SSE endpoint
+- **Application Layer** — Seven feature modules + shared authentication and isolation middleware
+- **Infrastructure Layer** — MongoDB Atlas, GridFS, Vector Database, Email provider, AI provider
+
+## 4.3 Confirmed Technology Stack
+
+| Layer | Technology | Rationale |
+|-------|------------|-----------|
+| Frontend | React + Vite (JavaScript) | Fast development, good mobile support, large ecosystem |
+| Backend Runtime | Node.js + Express (JavaScript) | Same language as frontend; fast for a student team |
+| Database | MongoDB Atlas + Mongoose | Flexible schema, managed service, good free tier |
+| File Storage | MongoDB GridFS | No extra service needed for MVP |
+| Vector Search | External Vector Database | Better semantic search quality than native MongoDB |
+| Authentication | JWT (access) + HttpOnly Cookie (refresh) + Argon2id | Modern secure standard |
+| AI Streaming | Server-Sent Events (SSE) | Simple one-way streaming over HTTP |
+| Hosting | Frontend: Vercel \| Backend: Render | Free-tier friendly and automatic deploys |
+
+## 4.4 Communication Patterns
+
+| Communication | Pattern Used |
+|---------------|--------------|
+| Browser ↔ Backend | HTTPS REST for normal operations |
+| AI answer delivery | Server-Sent Events (`text/event-stream`) |
+| Module ↔ Module (backend) | In-process service function calls |
+| Backend ↔ External providers | Adapter interfaces (AI, Email, Vector) |
+
+## 4.5 Module Placement Inside the Monolith
+
+All seven modules live inside one backend process. Each module owns its own:
+
+- Routes / Controllers
+- Services (business logic)
+- Models (Mongoose schemas)
+- Validation (Zod schemas)
+
+Shared concerns (authentication middleware, university isolation helper, error handler, logging) live in a shared kernel folder that every module can import.
+
+## 4.6 Key Runtime Flows
+
+### 4.6.1 Student Upload Flow
+
+1. Student uploads a file through the Library UI
+2. Backend validates type, size and computes content hash
+3. Hash is checked for uniqueness inside the same university
+4. File is stored in GridFS; resource record is created with `status = pending`
+5. Moderator sees the item in the moderation queue
+6. On approve → status becomes `approved` and the resource becomes searchable
+7. On reject → resource and its hash are deleted
+
+### 4.6.2 AI Question Flow
+
+1. Student sends a question to `/api/v1/ai/ask`
+2. Backend checks daily and monthly limits
+3. Optional retrieval: search Vector DB for eligible resources of the same university
+4. Prompt is built and sent to the AI provider through the adapter
+5. Answer is streamed back to the browser using Server-Sent Events
+6. No conversation history is stored on the server
+
+### 4.6.3 Request Fulfillment Flow
+
+1. Student creates a request (after seeing similar items)
+2. Other students can vote "I need this too"
+3. When a matching resource is uploaded and approved, the request can be marked fulfilled
+4. In-app notification is sent to the requester and voters
+
+## 4.7 University Isolation at System Level
+
+Every university-owned record carries a `universityId`. The authenticated token carries the user's `universityId`. A central middleware forces every query and mutation to operate only on records that match the token's `universityId`. Client-supplied `universityId` values are ignored for normal operations.
+
+## 4.8 Deployment View
+
+| Component | Platform | Notes |
+|-----------|----------|-------|
+| Frontend | Vercel | Automatic deploy from main branch |
+| Backend | Render | Automatic deploy from main branch |
+| Database | MongoDB Atlas | Managed, automated backups |
+| Files | GridFS (same cluster) | Simple for MVP |
+| Vector DB | External provider (TBD) | Behind adapter |
+| Email | External provider (TBD) | Behind adapter |
+
+## 4.9 System Quality Attributes
+
+| Attribute | How the architecture supports it |
+|-----------|----------------------------------|
+| Security | Centralized auth, Argon2id, token rotation, university isolation middleware |
+| Maintainability | Feature-based modules, clear ownership, separated controllers/services/models |
+| Testability | Modules can be tested independently; isolation tests are mandatory |
+| Scalability (future) | Module boundaries allow later extraction; shared database with `universityId` scales by records |
+| Cost control | Free-tier friendly hosting + AI spending limits |
+
+## 4.10 Summary of Architectural Decisions
+
+| Decision | Status | Reason |
+|----------|--------|--------|
+| Modular Monolith | Confirmed | Best fit for team size and timeline |
+| JavaScript only (no TypeScript) | Confirmed | Team decision for delivery speed |
+| MongoDB + GridFS | Confirmed | Simple and sufficient for MVP |
+| SSE for AI streaming | Confirmed | Simpler than WebSockets for one-way streams |
+| University isolation via middleware | Confirmed | Central enforcement prevents accidental leaks |
+| Provider adapters | Confirmed | Allows switching AI/email/vector later |
+
+---
+
+# PART V — HYBRID CLEAN ARCHITECTURE
+
+This part describes the internal layering of the backend and the corresponding organization of the frontend. The design is a pragmatic hybrid of Clean Architecture ideas adapted for a six-person student team delivering a modular monolith.
+
+## 5.1 Why Hybrid Clean Architecture
+
+Full Clean Architecture (with multiple pure domain layers, heavy dependency inversion and pure domain entities) is too heavy for an MVP of this size and timeline. At the same time, putting all logic inside route handlers produces untestable and unmaintainable code.
+
+The hybrid approach keeps the valuable separations (controllers, services, models, validation) while remaining practical:
+
+- Controllers handle HTTP only
+- Services contain business rules
+- Models own persistence
+- Validation is explicit and centralized per endpoint
+- Shared concerns (auth, isolation, errors) are centralized
+
+## 5.2 Backend Layer Structure
+
+Inside each of the seven modules the code is organized as follows:
+
+| Layer | Responsibility |
+|-------|----------------|
+| Routes / Controllers | Receive HTTP requests, call the service, return the response. No business logic. |
+| Services | Contain business rules, orchestration, and calls to other module services or adapters. |
+| Models | Mongoose schemas and database access. No HTTP knowledge. |
+| Validation | Zod schemas that validate request body, query and params before the controller runs. |
+| Adapters (optional) | Thin wrappers around external providers (AI, email, vector DB, storage). |
+
+## 5.3 Dependency Rules
+
+Dependencies point inward:
+
+- Controllers may depend on Services and Validation
+- Services may depend on Models and other Services (and Adapters)
+- Models depend on nothing inside the application
+- Adapters depend only on the external provider SDK and configuration
+
+A controller never talks directly to a Model. A Model never imports a Service. This keeps testing and future extraction possible.
+
+## 5.4 Shared Kernel
+
+A small shared folder contains code that every module may use:
+
+- Authentication middleware (attaches `userId`, `role`, `universityId`)
+- University isolation helper (forces `universityId` on queries)
+- Role-based authorization guards
+- Central error handler and response envelope
+- Request ID and structured logging helpers
+- Common constants and error types
+
+The shared kernel is kept deliberately small so it does not become a dumping ground.
+
+## 5.5 Example Folder Structure (Backend)
+
+A practical layout for the modular monolith:
+
+```
+server/
+├── modules/
+│   ├── auth/
+│   │   ├── routes.js
+│   │   ├── controller.js
+│   │   ├── service.js
+│   │   ├── model.js
+│   │   └── validation.js
+│   ├── academic/
+│   ├── library/
+│   ├── moderation/
+│   ├── request/
+│   ├── ai/
+│   └── buildlab/
+├── shared/
+│   ├── middleware/
+│   ├── errors/
+│   └── utils/
+├── config/
+├── app.js
+└── server.js
+```
+
+## 5.6 Frontend Organization
+
+The frontend mirrors the same feature-based thinking:
+
+| Folder | Content |
+|--------|---------|
+| `features/auth` | Login, Register, Profile pages and related hooks |
+| `features/library` | Browse, Upload, Download, Search screens |
+| `features/moderation` | Moderation queue and actions |
+| `features/request` | Create request, vote, list requests |
+| `features/ai` | Chat UI that consumes the SSE stream |
+| `features/buildlab` | Suggestions and project tracking screens |
+| `features/academic` | Admin screens for structure management |
+| `shared/` | Layout, navigation, API client, auth context, UI components |
+
+## 5.7 How a Typical Request Travels
+
+Example: Student uploads a resource
+
+1. Browser sends `POST /api/v1/library/resources` with the file
+2. Auth middleware verifies the token and attaches `userId`, `role`, `universityId`
+3. Validation (Zod) checks the request fields
+4. Controller receives the validated data and calls `LibraryService.upload()`
+5. Service computes the file hash, checks uniqueness, stores the file in GridFS, creates the resource record with `status = pending`
+6. Controller returns the created resource (or an error)
+7. Frontend shows the pending status to the student
+
+## 5.8 Benefits of This Structure for the Team
+
+| Benefit | How it helps |
+|---------|--------------|
+| Parallel development | Each developer can own a module folder without constant merge conflicts |
+| Clear ownership | The Team Assignments document maps directly to these folders |
+| Testability | Services can be unit-tested without starting the HTTP server |
+| Future extraction | A module can later become a separate service because its boundary is already clear |
+| Security | Auth and isolation live in one place and cannot be forgotten by individual modules |
+
+## 5.9 What This Architecture Explicitly Avoids
+
+- Putting business rules inside route handlers
+- Letting controllers talk directly to the database
+- A large "utils" folder that grows without ownership
+- Circular dependencies between modules
+- Sharing Mongoose models across modules without going through a service
+
+## 5.10 Summary
+
+The Hybrid Clean Architecture used by Campus Resource Hub keeps the useful separations of Clean Architecture while remaining practical for a six-person student team. Controllers stay thin, services own the business rules, models own persistence, and a small shared kernel enforces security and university isolation for every module.
+
+---
+
+# PART VI — MODULE ARCHITECTURE
+
+This part describes each of the seven modules in detail: its responsibility, internal structure, key entities, main operations, and how it interacts with other modules.
+
+## 6.1 Module Summary
+
+| # | Module | Primary Responsibility |
+|---|--------|------------------------|
+| 1 | Authentication & Profile | Identity, access control, profile management |
+| 2 | Academic Structure | Universities, departments, courses, curriculum, terms, outlines |
+| 3 | Library | Resource upload, search, download, exam archive, duplicate control |
+| 4 | Moderation | Approve/reject/unpublish resources and handle reports |
+| 5 | Request Center | Request missing materials, voting, fulfillment tracking |
+| 6 | AI Assistant | Question answering with optional Library context + SSE streaming |
+| 7 | BuildLab | AI-generated project suggestions + individual project tracking |
+
+## 6.2 Module 1 — Authentication & Profile
+
+**Responsibility**
+Owns user identity, registration, verification, login/logout, token lifecycle, profile data and public profile visibility.
+
+**Key Entities**
+- User (email, passwordHash, role, universityId, isVerified, profile fields)
+- RefreshToken (hashed token, family, expiry)
+
+**Main Operations**
+- Register with university email domain check
+- Verify email
+- Login / Logout
+- Issue and rotate access + refresh tokens
+- Password reset and change
+- Update profile and public visibility
+
+**Dependencies**
+- Academic Structure (to attach department and university)
+- Email adapter (for verification and password reset)
+
+## 6.3 Module 2 — Academic Structure
+
+**Responsibility**
+Owns the academic organization of the university: departments, courses, how courses map to years and semesters, academic terms and course outlines.
+
+**Key Entities**
+- University
+- Department
+- Course
+- Curriculum (department + year + semester + course)
+- Term
+- CourseOutline (plain text)
+
+**Main Operations**
+- CRUD for departments, courses, curriculum records, terms
+- Attach and update course outlines
+- Seed data for Software Engineering – Jimma University
+
+**Dependencies**
+- None (foundational module)
+
+## 6.4 Module 3 — Library
+
+**Responsibility**
+Owns all study resources: upload, storage, search, download, exam archive and duplicate detection.
+
+**Key Entities**
+- Resource (type, title, courseId, universityId, fileHash, status, examYear, uploaderId)
+- GridFS files (binary content)
+
+**Main Operations**
+- Upload resource (streaming)
+- Compute and check content hash uniqueness per university
+- Search and filter by course, type, examYear
+- Download approved resources
+- Unpublish (hide from search and AI)
+
+**Dependencies**
+- Academic Structure (course association)
+- Authentication (uploader identity)
+- Moderation (status changes)
+
+## 6.5 Module 4 — Moderation
+
+**Responsibility**
+Owns content quality control: reviewing pending resources, handling reports, unpublishing inappropriate content.
+
+**Key Entities**
+- Uses Resource status field (no separate queue collection)
+- Report (target type, targetId, reason, status)
+
+**Main Operations**
+- List pending resources for the moderator's university
+- Approve / Reject / Unpublish
+- Resolve reports
+- Record decisions for accountability
+
+**Dependencies**
+- Library (resource status)
+- Authentication (moderator role + university scope)
+
+## 6.6 Module 5 — Request Center
+
+**Responsibility**
+Owns unmet demand: students can request missing materials, vote for existing requests, and see fulfillment.
+
+**Key Entities**
+- Request (title, courseId, universityId, status, voteCount, fulfilledResourceId)
+- RequestVote (requestId + userId unique pair)
+
+**Main Operations**
+- Create request (after showing similar items)
+- Vote "I need this too"
+- List and sort by popularity
+- Link an approved resource to fulfill a request
+- Auto-close after 90 days
+
+**Dependencies**
+- Library (fulfillment)
+- Academic Structure (course)
+- Authentication (requester)
+
+## 6.7 Module 6 — AI Assistant
+
+**Responsibility**
+Owns intelligent question answering. It can optionally ground answers in approved Library resources and streams responses.
+
+**Key Entities**
+- No persistent conversation entity (history stays in browser)
+- Usage counters (daily questions, monthly spend)
+
+**Main Operations**
+- Accept a question
+- Optional retrieval from Vector DB (same university, eligible resources)
+- Call AI provider through adapter
+- Stream answer via Server-Sent Events
+- Enforce daily and monthly limits
+
+**Dependencies**
+- Library (retrieval source)
+- Authentication (identity + limits)
+- AI provider adapter
+- Vector database adapter
+
+## 6.8 Module 7 — BuildLab
+
+**Responsibility**
+Owns practical project support: AI-generated course-related suggestions and individual student project tracking.
+
+**Key Entities**
+- ProjectSuggestion (courseId, termId, content, isPublished, isAIGenerated)
+- Project (studentId, suggestionId, progress, githubUrl)
+
+**Main Operations**
+- Generate suggestions from course name + outline
+- Publish suggestions at semester start
+- Student starts one project per suggestion
+- Track progress and optional GitHub link
+- Archive old suggestions (never delete)
+
+**Dependencies**
+- Academic Structure (course + outline)
+- AI provider adapter (suggestion generation)
+- Authentication (student identity)
+
+## 6.9 Cross-Module Dependencies
+
+| From Module | Depends On |
+|-------------|------------|
+| Authentication | Academic Structure (university, department) |
+| Library | Academic Structure, Authentication, Moderation |
+| Moderation | Library, Authentication |
+| Request Center | Library, Academic Structure, Authentication |
+| AI Assistant | Library, Authentication, AI + Vector adapters |
+| BuildLab | Academic Structure, Authentication, AI adapter |
+
+## 6.10 Module Ownership (Confirmed)
+
+| Module | Accountable Owner | Support |
+|--------|-------------------|---------|
+| Authentication & Profile | Fuad.S | Sudeys.K (UI) |
+| Academic Structure | Wezir.M | Kalid.B (UI) |
+| Library | Abdulhamid.J | Wezir.M, Musab. |
+| Moderation | Abdulhamid.J | Fuad.S |
+| Request Center | Wezir.M | Abdulhamid.J |
+| AI Assistant | Musab. | Fuad.S, Abdulhamid.J |
+| BuildLab | Kalid.B | Musab., Wezir.M |
+
+## 6.11 Summary
+
+The seven modules form a complete, coherent product for the MVP. Each module has a clear responsibility, a small set of entities, well-defined operations, and explicit dependencies. Ownership is assigned so that parallel development is possible while the shared kernel keeps security and university isolation consistent across all modules.
+
+---
+
+# PART VII — MULTI-UNIVERSITY ARCHITECTURE
+
+This part describes how the platform isolates data and operations between universities. The MVP launches with one university (Jimma University), but the architecture is designed so that additional universities can be added later without rewriting the core system.
+
+## 7.1 Design Goal
+
+Every university must be completely isolated from every other university. A student or moderator belonging to University A must never be able to see, download, modify or moderate content that belongs to University B.
+
+## 7.2 Isolation Strategy (Confirmed)
+
+The chosen strategy is a **shared database with university-level isolation**:
+
+- One MongoDB cluster serves all universities
+- Every university-owned record carries a `universityId` field
+- The authenticated user's `universityId` is taken from the token, never from the client request
+- A central middleware forces every query and mutation to include the correct `universityId`
+
+This approach is simpler to operate than a separate database per university and is sufficient for the expected scale of the pilot and early growth.
+
+## 7.3 How universityId is Applied
+
+| Layer | Behavior |
+|-------|----------|
+| Authentication | Token contains `userId`, `role` and `universityId`. These values are trusted. |
+| Middleware | Attaches `universityId` to the request context. Rejects any attempt by the client to supply a different `universityId` for normal operations. |
+| Services | All find, create, update and delete operations automatically scope by the context `universityId`. |
+| Models / Indexes | Compound unique indexes include `universityId` (for example: `universityId + fileHash`). |
+
+## 7.4 What is Isolated
+
+The following data is strictly university-scoped:
+
+- Users and their profiles
+- Departments, Courses, Curriculum records, Terms, Course Outlines
+- Resources (files and metadata)
+- Requests and votes
+- Project suggestions and student projects
+- Reports and moderation decisions
+- AI retrieval (only eligible resources of the same university)
+
+## 7.5 What is Shared
+
+A very small set of concepts is intentionally shared:
+
+- The platform itself (code, deployment, configuration schema)
+- The authentication mechanism (same token format and hashing)
+- The AI provider adapter and vector database connection (but filtered by `universityId` at query time)
+
+No university-owned content is ever shared across universities.
+
+## 7.6 Moderator Scope
+
+In the MVP a Moderator is assigned to exactly one university. The moderator can only see and act on pending resources and reports that belong to that university. This rule is enforced by the same university isolation middleware.
+
+## 7.7 Adding a New University (Future)
+
+When a new university is onboarded the following steps are sufficient:
+
+- Create a University record with its allowed email domain
+- Create Departments, Courses and Curriculum for that university
+- Appoint at least one Moderator (and optionally Admins)
+- Students register using the new university's email domain
+
+No code change and no new database is required. Isolation is already enforced by the existing middleware and indexes.
+
+## 7.8 Isolation Testing Requirements
+
+Because isolation is a security property, it must be tested, not only designed. The following tests are mandatory before release:
+
+| Test Case | Expected Result |
+|-----------|-----------------|
+| Student of University A tries to list resources of University B | Empty result or 403 – never returns B's data |
+| Student of A tries to download a resource belonging to B | Denied |
+| Moderator of A tries to approve a resource of B | Denied |
+| AI retrieval for a student of A | Only resources of A are considered |
+| Client sends a forged `universityId` in the body | Ignored; server uses the token's `universityId` |
+
+## 7.9 Why Not Database-per-University
+
+A separate database for each university was considered and rejected for the MVP because:
+
+- It multiplies operational cost (backups, monitoring, connection management)
+- Schema migrations become harder
+- The team is small and the pilot has only one university
+
+The shared database with strong `universityId` enforcement is the pragmatic and secure choice for this stage.
+
+## 7.10 Summary
+
+University isolation is a central, non-negotiable property of Campus Resource Hub. It is implemented by carrying `universityId` on every relevant record, placing the user's `universityId` in the authentication token, and enforcing the correct scope in a single middleware used by all modules. Isolation tests are required before the pilot is considered ready for release.
+
+---
+
+# PART VIII — DATABASE ARCHITECTURE
+
+This part describes the data model, collections, key fields, indexes and integrity rules that support the seven modules.
+
+## 8.1 Database Choice
+
+MongoDB Atlas with Mongoose is the confirmed database for the MVP. Reasons:
+
+- Flexible document model fits academic resources and varying metadata
+- Managed service reduces operational burden for a student team
+- Good free tier for the pilot
+- GridFS provides simple file storage without an extra service
+
+## 8.2 Core Collections
+
+| Collection | Purpose |
+|------------|---------|
+| `users` | Identity, roles, verification status, profile |
+| `refreshtokens` | Hashed refresh tokens and token families |
+| `universities` | Tenant root + allowed email domain |
+| `departments` | Academic departments belonging to a university |
+| `courses` | Independent course catalog |
+| `curriculums` | Maps department + year + semester → course |
+| `terms` | Academic periods (start, end, isCurrent) |
+| `resources` | Study materials metadata (notes, slides, books, video links, exams) |
+| `requests` | Student requests for missing materials |
+| `requestvotes` | Votes on requests (unique requestId + userId) |
+| `reports` | User reports against resources, profiles or suggestions |
+| `projectsuggestions` | AI-generated course project ideas |
+| `projects` | Student projects linked to suggestions |
+| `activitylogs` | Proposed – audit trail of important actions |
+
+## 8.3 Key Fields by Collection
+
+**users**
+- `universityId`, `role`, `email`, `passwordHash`, `isVerified`, `displayName`, `departmentId`, `githubUrl`, `isPublicProfile`, `createdAt`, `updatedAt`
+
+**resources**
+- `universityId`, `courseId`, `uploaderId`, `type` (notes|slides|book|video|exam), `title`, `description`, `fileHash`, `gridFsId`, `status` (pending|approved|unpublished), `examYear` (optional), `createdAt`
+
+**requests**
+- `universityId`, `courseId`, `requesterId`, `title`, `description`, `wantedType`, `status` (open|fulfilled|closed), `voteCount`, `fulfilledResourceId`, `createdAt`, `expiresAt`
+
+**requestvotes**
+- `requestId`, `userId`, `createdAt` → unique compound index on `(requestId, userId)`
+
+**projectsuggestions**
+- `universityId`, `courseId`, `termId`, `content`, `isPublished`, `isAIGenerated`, `createdAt`
+
+**projects**
+- `studentId`, `suggestionId`, `progress`, `githubUrl`, `createdAt`, `updatedAt` → unique on `(studentId, suggestionId)`
+
+## 8.4 Critical Indexes
+
+These indexes enforce business rules and protect isolation:
+
+| Index | Purpose |
+|-------|---------|
+| `resources: { universityId: 1, fileHash: 1 }` unique | Prevent duplicate files inside one university (LIB-06) |
+| `requestvotes: { requestId: 1, userId: 1 }` unique | Prevent double voting (REQ-03) |
+| `projects: { studentId: 1, suggestionId: 1 }` unique | One project per student per suggestion (BL-04) |
+| `resources: { universityId: 1, status: 1, courseId: 1 }` | Fast search of approved resources |
+| `users: { email: 1 }` unique | Prevent duplicate accounts |
+| `curriculums: { universityId: 1, departmentId: 1, year: 1, semester: 1, courseId: 1 }` | Support academic structure queries |
+
+## 8.5 File Storage (GridFS)
+
+Resource files are stored in MongoDB GridFS. Metadata lives in the `resources` collection; the binary content lives in the GridFS buckets. On reject or hard delete the corresponding GridFS file is also removed.
+
+## 8.6 Data Integrity Rules
+
+- `universityId` is required on every university-owned document
+- Client-supplied `universityId` is never trusted for writes
+- Referential integrity (for example `courseId` must exist) is checked in the service layer
+- Soft states (pending, unpublished, closed) are preferred over hard deletes where history matters
+- Suggestions are archived, never deleted, because projects refer to them
+
+## 8.7 Seed Data
+
+For the pilot the following seed data is required:
+
+- One University record (Jimma University) with its email domain
+- Software Engineering department
+- Core courses for the pilot years/semesters
+- Curriculum records linking those courses
+- At least one Term marked as current
+- Optional sample course outlines
+
+## 8.8 Proposed activityLogs Collection
+
+A simple `activityLogs` collection is proposed for audit purposes (moderation decisions, important admin actions). Decision on whether to implement it in the MVP is still open.
+
+## 8.9 Summary
+
+The database design is intentionally simple: one shared MongoDB cluster, clear `universityId` ownership on every relevant document, a small set of critical unique indexes that enforce business rules, and GridFS for files. This design supports the seven modules, the isolation requirements of Part VII, and the delivery timeline of a student team.
+
+---
+
+# PART IX — API ARCHITECTURE
+
+This part describes how the backend exposes its capabilities to the frontend and to future clients. The API is versioned, consistent, and documented.
+
+## 9.1 API Style and Versioning
+
+- **Style:** REST for normal operations
+- **Base path:** `/api/v1/`
+- **AI answers:** Server-Sent Events (`text/event-stream`)
+- All request and response bodies are JSON (except file upload and SSE)
+- Version is part of the URL so future breaking changes can be introduced cleanly
+
+## 9.2 Common Conventions
+
+| Convention | Rule |
+|------------|------|
+| Authentication | Bearer access token in `Authorization` header for protected routes |
+| Refresh token | HttpOnly Secure cookie |
+| Validation | Zod schemas on every endpoint; invalid input returns 400 with clear messages |
+| Success response | Consistent envelope: `{ success: true, data: ... }` |
+| Error response | Consistent envelope: `{ success: false, error: { code, message } }` |
+| Pagination | `page` and `limit` query parameters; response includes `total` and `hasMore` |
+| Timestamps | ISO 8601 strings |
+
+## 9.3 Core Endpoint Groups
+
+**Authentication**
+- `POST /api/v1/auth/register`
+- `POST /api/v1/auth/verify-email`
+- `POST /api/v1/auth/login`
+- `POST /api/v1/auth/logout`
+- `POST /api/v1/auth/refresh`
+- `POST /api/v1/auth/forgot-password`
+- `POST /api/v1/auth/reset-password`
+- `GET /api/v1/auth/me`
+- `PATCH /api/v1/auth/profile`
+
+**Academic Structure**
+- `GET /api/v1/universities/:id`
+- `GET /api/v1/departments`
+- `GET /api/v1/courses`
+- `GET /api/v1/curriculums`
+- Admin CRUD endpoints for departments, courses, curriculum, terms, outlines
+
+**Library**
+- `POST /api/v1/library/resources` (upload)
+- `GET /api/v1/library/resources` (search + filter)
+- `GET /api/v1/library/resources/:id`
+- `GET /api/v1/library/resources/:id/download`
+- `POST /api/v1/library/resources/:id/report`
+
+**Moderation**
+- `GET /api/v1/moderation/pending`
+- `POST /api/v1/moderation/resources/:id/approve`
+- `POST /api/v1/moderation/resources/:id/reject`
+- `POST /api/v1/moderation/resources/:id/unpublish`
+- `GET /api/v1/moderation/reports`
+- `POST /api/v1/moderation/reports/:id/resolve`
+
+**Request Center**
+- `POST /api/v1/requests`
+- `GET /api/v1/requests`
+- `POST /api/v1/requests/:id/vote`
+- `POST /api/v1/requests/:id/fulfill`
+
+**AI Assistant**
+- `POST /api/v1/ai/ask` → returns `text/event-stream`
+
+**BuildLab**
+- `GET /api/v1/buildlab/suggestions`
+- `POST /api/v1/buildlab/projects`
+- `GET /api/v1/buildlab/projects/me`
+- `PATCH /api/v1/buildlab/projects/:id`
+
+## 9.4 AI Streaming Contract
+
+The AI endpoint uses Server-Sent Events. Typical event sequence:
+
+- `event: start`
+- `event: token` (multiple times, each carrying a piece of the answer)
+- `event: done`
+- `event: error` (if something fails)
+
+The frontend reads the stream and appends tokens as they arrive. No conversation history is sent back to the server on subsequent requests.
+
+## 9.5 Authentication Flow (API Level)
+
+1. Client sends email + password to `/auth/login`
+2. Server returns a short-lived access token in the JSON body
+3. Server sets a refresh token as an HttpOnly Secure cookie
+4. Subsequent requests carry the access token in the `Authorization` header
+5. When the access token expires, the client calls `/auth/refresh`; the server rotates the refresh token
+6. Reuse of an old refresh token revokes the entire token family
+
+## 9.6 Error Codes (Selected)
+
+| HTTP | Typical Meaning |
+|------|-----------------|
+| 400 | Validation failed or business rule violated (duplicate hash, already voted, etc.) |
+| 401 | Missing or invalid token |
+| 403 | Authenticated but not allowed (wrong role or wrong university) |
+| 404 | Resource not found or not visible to this university |
+| 429 | Rate limit or AI daily/monthly limit exceeded |
+| 500 | Unexpected server error |
+
+## 9.7 Documentation
+
+The team will maintain an OpenAPI 3.0 description of the API. This serves both as living documentation and as a contract for frontend and future clients.
+
+## 9.8 Summary
+
+The API is deliberately simple and consistent: versioned REST endpoints, one SSE endpoint for AI, uniform response envelopes, centralized validation, and strong authentication. These conventions reduce coordination cost between frontend and backend developers and make the system easier to test and document.
+
+---
+
+# PART X — SECURITY ARCHITECTURE
+
+This part describes the security controls that protect user identities, university data isolation, file uploads and administrative actions.
+
+## 10.1 Security Goals
+
+- Protect student accounts and credentials
+- Guarantee university data isolation
+- Prevent unauthorized access to resources and moderation actions
+- Limit abuse of the AI Assistant
+- Keep secrets out of source control and client code
+
+## 10.2 Authentication
+
+| Control | Decision |
+|---------|----------|
+| Password hashing | Argon2id (memory-hard, recommended for new systems) |
+| Access token | Short-lived JWT carried in the `Authorization` header |
+| Refresh token | HttpOnly + Secure + SameSite cookie; stored hashed in the database |
+| Token rotation | Every refresh issues a new refresh token and invalidates the previous one |
+| Token reuse detection | Reuse of an already-rotated refresh token revokes the entire token family |
+| Email verification | Mandatory before protected features are available |
+
+## 10.3 Authorization
+
+Authorization is role-based and university-scoped:
+
+- Roles: Student, Moderator, Admin
+- `universityId` is taken from the authenticated token, never from the request body for normal operations
+- Central middleware attaches `userId`, `role` and `universityId` to every request
+- Role guards protect moderation and academic-structure endpoints
+- Moderators can act only on content of their own university
+
+## 10.4 University Isolation (Security View)
+
+Isolation is treated as a security property, not only a data-model convenience:
+
+- Every university-owned collection carries `universityId`
+- A single isolation helper is used by all services
+- Client-supplied `universityId` is ignored
+- Isolation tests are mandatory before release (see Part VII)
+
+## 10.5 File Upload Security
+
+- Allowed file types are restricted (documents and images only)
+- Maximum file size is enforced
+- Content hash is computed and checked for uniqueness inside the university
+- Files are stored in GridFS; direct public access to raw GridFS is not exposed
+- Only approved resources can be downloaded by normal students
+
+## 10.6 AI Abuse Protection
+
+- Daily question limit per user
+- Monthly spending / token limit per user (or per university)
+- Rate limiting on the `/ai/ask` endpoint
+- Only eligible (approved, not unpublished) resources of the same university are used for retrieval
+
+## 10.7 Transport and Browser Security
+
+- HTTPS only in production
+- Secure and HttpOnly flags on the refresh cookie
+- Strict CORS configuration (only the known frontend origin)
+- CSRF protection for cookie-based refresh
+- Security headers (basic set: `X-Content-Type-Options`, etc.)
+
+## 10.8 Secrets Management
+
+- No secrets in source control
+- `.env` files are local only; `.env.example` contains names without values
+- Production secrets are set in Vercel and Render dashboards
+- JWT secrets, database URI, AI keys and email keys are all environment variables
+
+## 10.9 Admin Account Protection
+
+Admin accounts will require Multi-Factor Authentication (MFA). The exact MFA method is still open (TOTP is the leading candidate). Until MFA is implemented, Admin accounts must use strong unique passwords and be limited in number.
+
+## 10.10 Security Testing Requirements
+
+| Test Area | What must be verified |
+|-----------|-----------------------|
+| Authentication | Login, token expiry, refresh rotation, reuse detection |
+| Authorization | Students cannot call moderation or admin endpoints |
+| University isolation | Cross-university read, write, download and AI retrieval are blocked |
+| File upload | Disallowed types and oversized files are rejected |
+| Rate limiting | Excessive login or AI requests are throttled |
+
+## 10.11 Summary
+
+Security is built into the architecture from the beginning: strong password hashing, short-lived access tokens, rotating refresh tokens with reuse detection, centralized authorization, university isolation enforced by middleware, careful file handling, and AI usage limits. These controls are mandatory for the pilot release.
+
+---
+
+# PART XI — INFRASTRUCTURE ARCHITECTURE
+
+This part describes the runtime infrastructure that hosts the Campus Resource Hub MVP: compute, data, external services and the adapter approach that keeps the application portable.
+
+## 11.1 Infrastructure Goals
+
+- Keep cost low enough for a student pilot (prefer free tiers)
+- Make deployment simple and repeatable
+- Avoid vendor lock-in for AI, email and vector search
+- Support the modular monolith without unnecessary complexity
+
+## 11.2 Confirmed Hosting Choices
+
+| Component | Platform | Notes |
+|-----------|----------|-------|
+| Frontend | Vercel | Automatic deploys from main, good free tier |
+| Backend | Render | Automatic deploys from main, Node.js support |
+| Database | MongoDB Atlas | Managed, automated backups, free tier available |
+| File Storage | MongoDB GridFS | Same cluster; no extra service needed |
+
+## 11.3 External Services (Behind Adapters)
+
+| Capability | Status | Notes |
+|------------|--------|-------|
+| AI Model Provider | Open (adapter ready) | Provider can be changed without rewriting modules |
+| Vector Database | Open (adapter ready) | Used only for AI retrieval |
+| Email Provider | Open (adapter ready) | Verification and password-reset emails |
+
+Exact providers will be chosen during implementation based on free-tier limits and reliability. The application never calls the providers directly; it always goes through an internal adapter interface.
+
+## 11.4 Adapter Pattern
+
+Each external dependency is behind a small interface:
+
+- **AI Adapter** — send prompt, receive stream or text
+- **Email Adapter** — send verification or reset messages
+- **Vector Adapter** — index documents and perform similarity search
+- **Storage Adapter** — currently GridFS; can later point to object storage
+
+This keeps the seven modules independent of any specific vendor.
+
+## 11.5 Environment Configuration
+
+All secrets and environment-specific values are supplied through environment variables:
+
+- Database connection string
+- JWT secrets and token lifetimes
+- AI, email and vector provider keys
+- Frontend and backend public URLs
+- Feature flags and limit values (daily AI questions, etc.)
+
+A `.env.example` file lists every variable name without real values. Production values are set in the Vercel and Render dashboards.
+
+## 11.6 Networking and Access
+
+- Frontend is publicly reachable over HTTPS
+- Backend is publicly reachable over HTTPS
+- Database is not publicly reachable; only the backend can connect
+- CORS is restricted to the known frontend origin
+- No direct browser access to MongoDB or GridFS
+
+## 11.7 Backup and Recovery
+
+- MongoDB Atlas automated backups are enabled
+- At least one restore drill is performed before the pilot release
+- GridFS files are part of the same Atlas cluster and are covered by the same backups
+
+## 11.8 Monitoring (Minimal for MVP)
+
+- Platform uptime monitoring (Vercel / Render dashboards)
+- Basic error logging with request IDs
+- Manual checks of AI spending against the monthly limit
+
+Deeper observability (metrics, distributed tracing) is intentionally deferred.
+
+## 11.9 Cost Control
+
+The infrastructure choices prioritize free or low-cost tiers. AI usage is protected by daily and monthly limits so that unexpected cost does not appear. Moving to paid tiers will be driven by measured usage after the pilot, not by premature optimization.
+
+## 11.10 Summary
+
+The infrastructure is deliberately simple: Vercel for the frontend, Render for the backend, MongoDB Atlas for data and files, and thin adapters for AI, email and vector search. This combination supports the modular monolith, keeps operational burden low for a student team, and leaves a clear path to change providers later.
+
+---
+
+# PART XII — DEVOPS AND DEPLOYMENT
+
+This part describes how the team builds, tests, deploys and operates the Campus Resource Hub MVP.
+
+## 12.1 Goals
+
+- Keep the main branch always deployable
+- Make releases low-risk and repeatable
+- Catch basic errors before they reach production
+- Require human review for important changes
+
+## 12.2 Branch and Merge Strategy
+
+- `main` is the protected production branch
+- All work happens on feature branches (`feat/`, `fix/`, etc.)
+- Pull Requests are required to merge into `main`
+- At least one teammate reviews every meaningful PR
+- High-impact changes (auth, isolation, schema, security) also require mentor review
+- Squash-and-merge is preferred to keep `main` history readable
+
+## 12.3 Continuous Integration (Minimum)
+
+On every Pull Request the following checks should run:
+
+- Install dependencies
+- Lint (ESLint)
+- Unit / integration tests that exist
+- Build the frontend and the backend
+
+Merges into `main` are blocked if required checks fail.
+
+## 12.4 Continuous Deployment
+
+| Component | Deployment Behavior |
+|-----------|---------------------|
+| Frontend (Vercel) | Automatically deploys from `main` after a successful merge |
+| Backend (Render) | Automatically deploys from `main` after a successful merge |
+
+There is no separate staging environment in the MVP. The team relies on thorough PR review, automated checks, and a short smoke-test checklist after each production deploy.
+
+## 12.5 Environment Management
+
+- Local development uses `.env` files (never committed)
+- Production secrets live only in Vercel and Render dashboards
+- `.env.example` documents every required variable name
+- The same codebase runs in all environments; only configuration changes
+
+## 12.6 Database Changes
+
+- Schema changes are made carefully and reviewed
+- Indexes that enforce business rules (`fileHash` uniqueness, vote uniqueness, etc.) are treated as critical
+- Destructive migrations are avoided during the pilot
+- Seed scripts are used to initialize the Jimma University pilot data
+
+## 12.7 Release Checklist (Before Declaring a Version Ready)
+
+- All P0 tasks for the release are completed
+- Isolation tests pass
+- Critical authentication and authorization paths are tested
+- Smoke test of the main student journey succeeds on production
+- Mentor has reviewed high-impact changes
+- Known limitations are documented
+
+## 12.8 Rollback Approach
+
+Because deployments are automatic from `main`:
+
+- A bad deploy is fixed by a forward fix (preferred) or by reverting the offending commit and re-deploying
+- Database backups from MongoDB Atlas provide a last-resort recovery path
+- The team practices at least one restore drill before the pilot goes live
+
+## 12.9 Operational Responsibilities
+
+| Area | Owner |
+|------|-------|
+| Repository & branch protection | Fuad.S (Engineering Lead) |
+| CI configuration | Fuad.S + Kalid.B |
+| Production deploys monitoring | Kalid.B + Fuad.S |
+| Database backups & restore drill | Wezir.M + Fuad.S |
+| High-impact PR review | Obsa. (Mentor) + relevant owner |
+
+## 12.10 Summary
+
+DevOps for the MVP stays intentionally light: protected main branch, mandatory Pull Requests, basic CI checks, automatic deploys from main to Vercel and Render, and a clear release checklist. The focus is on keeping the system deployable and recoverable without adding heavy tooling that a six-person student team cannot maintain.
+
+---
+
+# PART XIII — DEVELOPMENT GUIDELINES
+
+This part defines the practical rules the team follows while writing code, reviewing changes and collaborating. The goal is consistency and speed without unnecessary bureaucracy.
+
+## 13.1 Language and Style
+
+- JavaScript only (no TypeScript) for both frontend and backend
+- Consistent formatting enforced by Prettier
+- ESLint rules applied on every Pull Request
+- Clear, descriptive names for files, functions and variables
+- Prefer small, focused functions over large multi-purpose ones
+
+## 13.2 Module and Folder Discipline
+
+- Each of the seven modules owns its own folder
+- Controllers stay thin; business rules live in services
+- Models do not contain HTTP or business-orchestration logic
+- Shared code lives only in the shared kernel
+- Do not create a growing "utils" dumping ground
+
+## 13.3 Git and Collaboration Rules
+
+- Never commit directly to `main`
+- Use the agreed branch naming (`feat/`, `fix/`, `refactor/`, `docs/`, `test/`, `chore/`)
+- Write conventional commit messages: `type(scope): description`
+- Open a Pull Request early when the work is reviewable
+- Respond to review comments promptly
+- Do not merge with failing required checks or unresolved critical comments
+
+## 13.4 Code Review Expectations
+
+Reviewers look for:
+
+- Correctness against the business rules (AUTH-\*, LIB-\*, etc.)
+- University isolation is respected
+- No secrets or credentials in the change
+- Tests or clear reasoning when tests are missing
+- Readable structure and naming
+
+High-impact changes (authentication, isolation middleware, schema, security configuration) require mentor review in addition to peer review.
+
+## 13.5 Testing Expectations
+
+- Critical business rules should have automated tests
+- University isolation must be covered by automated tests
+- New endpoints should be validated with at least basic happy-path and rejection cases
+- Manual smoke testing of the main student journey is required before release
+
+## 13.6 Frontend Guidelines
+
+- Mobile-first layout and components
+- Reuse shared UI components instead of duplicating styles
+- Handle loading, empty and error states explicitly
+- Keep API calls inside dedicated client helpers or hooks
+- Do not store secrets or long-lived tokens in `localStorage`
+
+## 13.7 Backend Guidelines
+
+- Validate every input with Zod before business logic runs
+- Return consistent success and error envelopes
+- Never trust client-supplied `universityId` for scoping
+- Log important actions with a request ID
+- Keep external provider calls behind adapters
+
+## 13.8 Documentation Expectations
+
+- Update OpenAPI when endpoints change
+- Record important architectural decisions in this document or a short decision note
+- Keep the Task Management and Team Assignments documents current
+- Document known limitations before a release
+
+## 13.9 Definition of Done (Code)
+
+A task is done only when:
+
+- Implementation matches the agreed design and business rules
+- Relevant tests pass
+- Code is reviewed and merged
+- No secrets are introduced
+- Related documentation or OpenAPI is updated if needed
+- Another teammate can understand and use the result
+
+## 13.10 Summary
+
+These guidelines keep the six-person team aligned. They emphasize clear module boundaries, consistent style, mandatory review for important changes, and a practical Definition of Done. Following them reduces rework and makes the codebase easier to hand over or extend later.
+
+---
+
+# PART XIV — MVP DELIVERY ROADMAP
+
+This part translates the architecture into a concrete delivery plan for a six-person team. The plan is organized into four phases that build a working, isolatable, and deployable pilot.
+
+## 14.1 Delivery Philosophy
+
+- Ship a thin vertical slice early rather than many disconnected features
+- Foundation and security first
+- Each phase has clear exit criteria
+- Parallel work is encouraged once shared contracts are stable
+- Mentor review is required for high-impact changes
+
+## 14.2 Phase Overview
+
+| Phase | Focus | Exit Condition |
+|-------|-------|----------------|
+| Phase 1 | Foundation + Auth + Academic | Registration, login, isolation and academic structure work |
+| Phase 2 | Library + Moderation + Request | Upload → moderate → download → request → fulfill works end-to-end |
+| Phase 3 | AI Assistant + BuildLab | AI streams answers; students can start course projects |
+| Phase 4 | Integration, Hardening, Release | Isolation tests pass, system is deployed, mentor sign-off |
+
+## 14.3 Phase 1 — Foundation (Week 1)
+
+**Goal:** Working authentication, university isolation and academic structure.
+
+- Repository and project structure
+- Authentication module (backend + basic UI)
+- University isolation middleware
+- Academic Structure models and Admin APIs
+- Seed data for Jimma University – Software Engineering
+
+**Exit criteria:** A student can register with a university email, verify, log in, and the system correctly scopes data by university.
+
+## 14.4 Phase 2 — Core Content (Weeks 2–3)
+
+**Goal:** Students can share, moderate and request resources.
+
+- Library upload, hash uniqueness, search and download
+- Moderation queue and actions
+- Request Center (create, vote, fulfill)
+- Frontend screens for Library, Moderation and Requests
+
+**Exit criteria:** Full flow works — upload → moderate → download → request → fulfill.
+
+## 14.5 Phase 3 — Intelligence & Practice (Weeks 4–5)
+
+**Goal:** AI help and practical projects are available.
+
+- AI Assistant backend + SSE streaming
+- Optional Library context retrieval
+- AI chat UI
+- BuildLab suggestion generation and student projects
+- BuildLab UI
+
+**Exit criteria:** Students can ask questions and receive streamed answers; they can start and track course-related projects.
+
+## 14.6 Phase 4 — Integration & Release (Week 6)
+
+**Goal:** Stable, tested and deployed pilot.
+
+- End-to-end integration of all seven modules
+- University isolation test suite
+- Security review of authentication and authorization
+- Deployment to Vercel + Render
+- Smoke tests on production
+- Mentor final review and sign-off
+
+**Exit criteria:** Isolation tests pass, main student journey works on production, mentor has signed off.
+
+## 14.7 Ownership During Delivery
+
+| Area | Accountable Owner |
+|------|-------------------|
+| Overall coordination | Fuad.S |
+| Authentication & Security | Fuad.S |
+| Academic Structure | Wezir.M |
+| Library + Moderation | Abdulhamid.J |
+| Request Center | Wezir.M |
+| AI Assistant | Musab. |
+| BuildLab | Kalid.B |
+| Frontend architecture | Sudeys.K |
+| Mentor review | Obsa. |
+
+## 14.8 Risk and Mitigation
+
+| Risk | Mitigation |
+|------|------------|
+| Isolation bugs | Mandatory automated isolation tests before release |
+| AI cost overrun | Daily and monthly limits enforced from day one |
+| Scope creep | Strict adherence to the seven confirmed modules |
+| Integration late in the project | Continuous integration of modules as soon as contracts are stable |
+| Single point of knowledge | Code review + shared documentation + clear ownership |
+
+## 14.9 Success Criteria for the Pilot Release
+
+The pilot is considered successful when all of the following are true:
+
+- Students can register, verify and log in with university email
+- Resources can be uploaded, moderated and downloaded
+- Requests can be created, voted on and fulfilled
+- AI Assistant streams answers within limits
+- Students can start and track BuildLab projects
+- No cross-university data leakage under test
+- System is deployed and accessible
+- Mentor has given final sign-off
+
+## 14.10 Summary
+
+The delivery roadmap turns the architecture into a sequenced plan that a six-person team can execute. Foundation and isolation come first, core content second, intelligence and practice third, and hardening plus release last. Clear ownership and exit criteria keep the work focused on a shippable pilot.
+
+---
+
+# PART XV — FUTURE EVOLUTION
+
+This part describes how the architecture can grow after the MVP without requiring a rewrite. The principles and module boundaries chosen in earlier parts are intended to support orderly evolution.
+
+## 15.1 Evolution Principles
+
+- Prefer configuration and adapters over code changes when possible
+- Extract modules into separate services only when measurement shows a clear need
+- Keep university isolation as a non-negotiable invariant
+- Grow the pilot from one department to more departments, then to more universities
+- Add features only after the core seven modules are stable
+
+## 15.2 Near-Term Extensions (After MVP)
+
+| Extension | Notes |
+|-----------|-------|
+| Additional departments at Jimma | No architectural change required; add data only |
+| Additional universities | Create University record + seed academic structure; isolation already enforced |
+| Email notifications | Add behind the existing email adapter |
+| Richer activity / audit log | Promote the proposed `activityLogs` collection |
+| Stronger Admin MFA | TOTP or similar on top of existing auth |
+
+## 15.3 Medium-Term Possibilities
+
+- Replace GridFS with cloud object storage via the storage adapter
+- Add OCR for scanned PDFs so more resources become AI-eligible
+- Persist limited AI conversation history if product needs change
+- Team projects and collaboration features in BuildLab
+- Basic scoring or visibility features for projects
+- Richer analytics for Admins and Moderators
+
+## 15.4 Longer-Term Possibilities
+
+- Extract a heavily loaded module (for example AI or Library) into its own service
+- Introduce an event bus for cross-module reactions if in-process calls become limiting
+- Opportunity discovery and skill-passport style features
+- Mobile native applications that consume the same API
+- Multi-region deployment if the user base becomes geographically wide
+
+## 15.5 What Should Not Change Lightly
+
+Some decisions are expensive to reverse. They should be changed only with strong evidence:
+
+- University isolation model (shared database + `universityId`)
+- Modular monolith as the default shape
+- Centralized authentication and authorization
+- The seven-module product boundary of the MVP
+- Provider-independent adapters for AI, email and vector search
+
+## 15.6 Decision Triggers
+
+The team should consider architectural changes when:
+
+- A single module dominates resource usage or release risk
+- Operational cost of the current infrastructure becomes measurable and painful
+- A new university or department cannot be onboarded with data and configuration alone
+- Security or isolation requirements change materially
+
+## 15.7 Summary
+
+The architecture of Campus Resource Hub is intentionally modest for the MVP and intentionally open for later growth. New departments and universities can be added by data. External providers can be swapped through adapters. Modules can be extracted later along the boundaries already drawn. The most important invariants — university isolation, clear module ownership, and security by design — are expected to remain stable even as the platform evolves.

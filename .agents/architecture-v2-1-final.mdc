@@ -1,0 +1,178 @@
+---
+description: Campus Resource Hub v2.1 locked decisions (supersede earlier drafts): naming, limits, Admin scope, Request Center behavior
+globs:
+alwaysApply: false
+---
+
+# Campus Resource Hub
+
+**MVP Software Architecture & System Design Document**
+
+**Version 2.1 — Final (All Decisions Locked)**
+December 2026
+
+---
+
+## Document Control
+
+### Version History
+
+| Version | Date | Description |
+|---------|------|-------------|
+| 1.0 | November 2026 | Initial architecture document |
+| 2.0 | December 2026 | Rewrite for higher specificity after mentor feedback |
+| 2.1 | December 2026 | Final decisions locked (course uniqueness, Admin scope, activityLogs, naming, limits) |
+
+### Review & Approval
+
+| Name | Role | Signature | Date |
+|------|------|-----------|------|
+| Fuad.S | Engineering Lead | | |
+| Obsa. | Project Mentor | | |
+| Abdulhamid.J | Library & Moderation Owner | | |
+| Wezir.M | Request Center & Academic Owner | | |
+| Sudeys.K | Frontend Lead | | |
+| Musab. | AI Assistant Owner | | |
+| Kalid.B | BuildLab Owner | | |
+
+---
+
+## Locked Decisions (v2.1)
+
+These decisions supersede any earlier draft. All implementation and contracts must follow them.
+
+### DEC-01 — Course Code Uniqueness
+
+**Final Decision:** Per-university. Compound unique index on (`universityId` + `code`).
+
+### DEC-02 / 03 / 16 — Admin Scope
+
+**Final Decision:** Admin accounts require `universityId` (one university in MVP). Admin can perform all Moderator actions in addition to academic structure management.
+
+### DEC-04 to 12 — Naming & Response Envelopes
+
+| Item | Final Choice |
+|------|--------------|
+| Collection name | `curriculums` |
+| Votes collection | `requestvotes` |
+| Field names | `wantedType`, `fulfilledResourceId` |
+| Vote endpoint | `POST /api/v1/requests/:id/vote` |
+| Unvote endpoint | `DELETE /api/v1/requests/:id/vote` (allowed) |
+| Pagination shape | `{ data, meta: { page, limit, total, totalPages } }` |
+| Error envelope | `{ success: false, error: { code, message } }` |
+| Duplicate / conflict status | HTTP 409 Conflict |
+
+### DEC-07 to 13 — Request Center Behavior
+
+| Item | Final Choice |
+|------|--------------|
+| Similarity endpoint | `GET /api/v1/requests/similar?q=...&courseId=...` |
+| Editable fields after create | `title` and `description` only (while status = `open`) |
+| Unvoting | Allowed |
+| Notification recipients on fulfill | Requester + all voters |
+
+### DEC-14 — activityLogs
+
+**Final Decision:** Included in MVP as the 17th collection. Used for moderation decisions, important admin actions and security events.
+
+### DEC-15 — Numeric Limits
+
+| Limit | Value |
+|-------|-------|
+| AI daily questions per user | 20 |
+| Max upload file size | 25 MB |
+| Access token lifetime | 15 minutes |
+| Refresh token lifetime | 7 days |
+| Request auto-close | 90 days |
+
+---
+
+## 1. System Overview
+
+Campus Resource Hub is a university-focused platform that enables students to find and share academic resources (including past exams), request missing materials, receive AI-assisted explanations grounded in approved Library content, and work on practical course-related projects.
+
+---
+
+## 2. Confirmed Seven Modules
+
+| # | Module | Responsibility |
+|---|--------|----------------|
+| 1 | Authentication & Profile | Registration, university email verification, login, profile, public profile |
+| 2 | Academic Structure | Universities, Departments, Courses, Curriculum, Terms, Course Outlines |
+| 3 | Library | Upload, search, download of notes, slides, books, video links, and exams |
+| 4 | Moderation | Approve, reject, unpublish resources + handle reports |
+| 5 | Request Center | Request missing materials, voting, fulfillment tracking |
+| 6 | AI Assistant | Question answering with optional Library context + SSE streaming |
+| 7 | BuildLab | AI-generated course-related project suggestions + individual project tracking |
+
+---
+
+## 3. Architecture Style
+
+Modular Monolith using Hybrid Clean Architecture (Controllers → Services → Models + Validation).
+
+University isolation is enforced by `universityId` on every relevant record and by central middleware that never trusts a client-supplied `universityId`.
+
+---
+
+## 4. Technology Stack
+
+| Layer | Technology |
+|-------|------------|
+| Frontend | React + Vite (JavaScript) |
+| Backend | Node.js + Express (JavaScript) |
+| Database | MongoDB Atlas + Mongoose |
+| File Storage | MongoDB GridFS |
+| Authentication | JWT (access) + HttpOnly Cookie (refresh) + Argon2id |
+| AI Streaming | Server-Sent Events (SSE) |
+| Hosting | Frontend: Vercel \| Backend: Render |
+
+---
+
+## 5. Selected Business Rules
+
+- **AUTH-01:** University email verification is mandatory before protected access
+- **LIB-06:** Duplicate files blocked by content-hash uniqueness per university
+- **REQ-03:** Vote uniqueness enforced by compound unique index (`requestId` + `userId`)
+- **AI-04:** Conversation history is never stored on the server
+- **BL-04:** A student may create at most one project per suggestion
+- Admin may perform moderation actions (locked in v2.1)
+
+---
+
+## 6. Database Collections (17)
+
+`users`, `refreshtokens`, `universities`, `departments`, `courses`, `curriculums`, `terms`, `resources`, `requests`, `requestvotes`, `reports`, `projectsuggestions`, `projects`, `activityLogs` + GridFS file buckets.
+
+---
+
+## 7. Team Ownership
+
+| Member | Primary Ownership |
+|--------|-------------------|
+| Fuad.S | Engineering Lead + Authentication + Security |
+| Abdulhamid.J | Library + Moderation |
+| Wezir.M | Request Center + Academic Structure + Database |
+| Sudeys.K | Frontend Lead |
+| Musab. | AI Assistant |
+| Kalid.B | BuildLab + Testing support |
+| Obsa. | Project Mentor / Reviewer |
+
+---
+
+## 8. Success Criteria for Pilot
+
+- Student can register and verify university email
+- Upload → Moderate → Download flow works
+- Request → Vote → Fulfill flow works
+- AI streams answers and respects the daily limit of 20 questions
+- BuildLab suggestions and individual projects work
+- University isolation tests pass
+- System is deployed on Vercel + Render
+- Mentor has given final sign-off
+
+---
+
+*— End of Final Architecture Document v2.1 —*
+
+This document records the locked decisions. The detailed 15-part Architecture remains the reference for full design depth.

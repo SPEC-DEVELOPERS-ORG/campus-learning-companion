@@ -1,0 +1,252 @@
+---
+description: NEXORA REST API conventions, response envelopes and endpoint list under /api/v1
+globs:
+alwaysApply: false
+---
+
+# NEXORA Student Resource Hub — API Documentation
+
+REST API · Versioned under `/api/v1/` · AI streaming with Server-Sent Events
+
+*Source: NEXORA Software Architecture Document, Part IX (API Architecture), pages 40–47.*
+
+---
+
+## 1. Base URL
+
+**Base path:** `/api/v1/`
+
+The deployment-specific host is not specified in the architecture document.
+
+---
+
+## 2. API Conventions
+
+| Concern | Convention |
+|---------|------------|
+| Base path | `/api/v1/` |
+| Naming | Plural resource nouns and standard HTTP verbs |
+| Partial update | `PATCH` |
+| Full replacement | `PUT` |
+| Filtering | Query parameters |
+| Sorting | `sortBy` and `order` query parameters |
+| Pagination | Page-based for the MVP; cursor-based pagination is a future option |
+| Validation | Zod for body, query and path |
+| Documentation | OpenAPI 3.x and Swagger UI |
+| Response language | English response messages |
+| Caching | No HTTP caching in the MVP |
+| Health endpoint | No dedicated `/health` API endpoint in the MVP |
+
+---
+
+## 3. Response Format
+
+### Success response
+
+```json
+{
+  "success": true,
+  "message": "Resources retrieved successfully",
+  "data": [],
+  "meta": {
+    "page": 1,
+    "limit": 10,
+    "total": 45,
+    "totalPages": 5
+  }
+}
+```
+
+### Error response
+
+```json
+{
+  "success": false,
+  "message": "Resource not found",
+  "error": {
+    "code": "RESOURCE_NOT_FOUND"
+  }
+}
+```
+
+For paginated responses, `meta` includes `page`, `limit`, `total` and `totalPages`. Omit pagination metadata where it does not apply. Stack traces, provider errors and secrets must not be exposed.
+
+---
+
+## 4. HTTP Status Codes
+
+| Status | Meaning / use |
+|--------|---------------|
+| 200 | Successful read, update or delete operation |
+| 201 | Resource created |
+| 400 | Validation failure or invalid filter |
+| 401 | Unauthenticated or invalid authentication |
+| 403 | Authenticated but not permitted |
+| 404 | Resource does not exist or is not visible within caller's scope, according to disclosure policy |
+| 409 | Conflict, duplicate or invalid state transition |
+| 429 | Rate limit or usage quota exceeded |
+| 500 | Unexpected server error |
+
+---
+
+## 5. Authentication
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| POST | `/auth/register` | Create an unverified account and initiate email verification. |
+| POST | `/auth/login` | Authenticate and issue access token plus refresh cookie. |
+| POST | `/auth/refresh` | Rotate refresh token and issue a new access token. |
+| POST | `/auth/logout` | Revoke current refresh-token session and clear cookie. |
+| POST | `/auth/verify-email` | Consume verification token and activate account. |
+| POST | `/auth/forgot-password` | Request a password-reset link. |
+| POST | `/auth/reset-password` | Consume single-use reset token and set new password. |
+
+### Authentication and session notes
+
+Access tokens are short-lived and held in frontend memory. Refresh tokens are delivered in secure HttpOnly cookies and stored hashed in MongoDB. Refresh rotates the token, invalidates the previous token and issues a new pair. Reuse of a previously invalidated token revokes the token family. Production cookies require `Secure` and an appropriate `SameSite` policy. Cookie path/domain and expiry are *To Be Finalized During Implementation*.
+
+---
+
+## 6. User Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/users/me` | Read authenticated user's own profile. |
+| PATCH | `/users/me` | Partially update own profile and visibility. |
+| GET | `/users/:id` | Read a permitted public profile; return only public fields. |
+
+---
+
+## 7. Academic Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET / POST | `/universities` | List/create universities; creation is Admin-only. |
+| GET / PATCH | `/universities/:id` | Read/update university configuration. |
+| GET / POST | `/departments` | List/create departments. |
+| GET / PATCH | `/departments/:id` | Read/update department. |
+| GET / POST | `/courses` | List/create courses. |
+| GET / PATCH | `/courses/:id` | Read/update course and outline. |
+| GET / POST | `/curriculum` | List/create curriculum placements. |
+| GET / PATCH / DELETE | `/curriculum/:id` | Read/update/remove a curriculum placement. |
+| GET / POST | `/terms` | List/create academic terms. |
+| GET / PATCH | `/terms/:id` | Read/update term and current-term settings. |
+
+---
+
+## 8. Library Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/resources` | Search and list visible approved resources; supports filters and pagination. |
+| POST | `/resources` | Stream a resource upload and create metadata. |
+| GET | `/resources/:id` | Read permitted resource metadata. |
+| PATCH | `/resources/:id` | Update permitted metadata. |
+| DELETE | `/resources/:id` | Delete where policy permits; important records use soft deletion where required. |
+| GET | `/resources/:id/download` | Authorize and stream file bytes from GridFS. |
+
+---
+
+## 9. Moderation Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/moderation/resources` | List pending resources in moderator's university scope. |
+| POST | `/moderation/resources/:id/approve` | Approve and publish a resource. |
+| POST | `/moderation/resources/:id/reject` | Reject and delete upload/hash; notify uploader. |
+| GET | `/moderation/reports` | List reports for review. |
+| POST | `/moderation/reports/:id/resolve` | Resolve a report with recorded outcome. |
+| POST | `/moderation/resources/:id/unpublish` | Unpublish and remove AI chunks. |
+| POST | `/moderation/requests/:id/remove` | Soft-remove inappropriate request. |
+| POST | `/moderation/profiles/:id/remove` | Take down a public profile without deleting the account. |
+| PATCH | `/moderation/suggestions/:id` | Hide or edit a published suggestion. |
+
+---
+
+## 10. Request Center Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET / POST | `/requests` | List or create requests; creation flow first presents similar requests/resources. |
+| GET / PATCH | `/requests/:id` | Read or update permitted request fields. |
+| POST | `/requests/:id/votes` | Add the authenticated user's vote; enforce unique pair. |
+| POST | `/requests/:id/fulfill` | Internal/authorized workflow hook where needed; fulfillment is completed by approved linked Library resource. |
+
+---
+
+## 11. AI Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| POST | `/ai/ask` | Authenticated SSE question endpoint. |
+| GET | `/ai/usage` | Read current user's daily usage and applicable limit state. |
+
+---
+
+## 12. BuildLab Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/buildlab/suggestions` | List published suggestions for the user's university and term/course filters. |
+| GET / POST | `/buildlab/projects` | List own projects or create a project for a suggestion. |
+| GET / PATCH | `/buildlab/projects/:id` | Read/update own project; enforce one project per student/suggestion. |
+
+---
+
+## 13. Notification Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/notifications` | List current user's notifications. |
+| POST | `/notifications/:id/read` | Mark one notification as read. |
+| POST | `/notifications/read-all` | Mark all current user's notifications as read. |
+
+---
+
+## 14. Search Endpoint
+
+A shared `GET /search` endpoint may provide a unified search experience only if the team approves its scope and response shape. The Library's resource search remains available through `GET /resources`. The exact cross-domain behavior of `GET /search` is *Recommended*, not a confirmed requirement.
+
+---
+
+## 15. Pagination, Filtering and Sorting
+
+Use `page` and `limit` for MVP pagination. Return `page`, `limit`, `total` and `totalPages`. Filtering uses query parameters; sorting uses `sortBy` and `order=asc|desc`. Invalid filters return 400. Cursor pagination is *Future*.
+
+---
+
+## 16. Rate Limits and Request Sizes
+
+Apply endpoint-specific rate limits: strict limits for authentication, upload-frequency limits, AI daily question and monthly spend controls, and general API limits. Different request-size limits apply to JSON, file uploads and AI requests.
+
+Numeric values and maximum sizes are *To Be Finalized During Implementation*. Return 429 with a clear error code and retry guidance where appropriate.
+
+---
+
+## 17. Idempotency and Concurrency
+
+Use idempotency keys for important operations such as resource uploads and request creation. Enforce database uniqueness as the final defense against duplicate concurrent operations. Scheduled BuildLab generation is idempotent. A retry must not create duplicate suggestions, votes or projects.
+
+---
+
+## 18. Server-Sent Events (SSE) for AI
+
+The browser uses `fetch()` POST rather than native `EventSource` because the request includes a JSON body and an `Authorization` Bearer token. The response uses `text/event-stream`.
+
+**Events:** `start`, `token`, `done` and `error`.
+
+A future `sources` event may be added only after the source-label behavior is approved. If an error occurs after streaming begins, send an `error` event and close the stream.
+
+---
+
+## 19. OpenAPI, Deprecation and Testing
+
+OpenAPI definitions are maintained alongside backend code and updated whenever endpoints or schemas change. Swagger UI is used for API exploration. When a future API version replaces an older one, retain the old version temporarily and announce retirement before removal.
+
+Use Jest and Supertest for automated API tests, with a separate MongoDB test database. Postman is for manual testing and debugging; Swagger UI is for documentation and exploration. Tests cover unit behavior, integration behavior and security (authentication, roles, university isolation, validation and rate limits).
+
+---
+
+## 20. Request / Response Field Details
+
+The NEXORA architecture document defines endpoint methods, paths and purposes, but does not define individual request-body or endpoint-specific response fields for these routes. Those payload details are therefore not added here. The common success/error envelopes above are the response formats specified by the architecture document.
