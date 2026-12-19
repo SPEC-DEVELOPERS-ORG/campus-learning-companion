@@ -5,6 +5,7 @@ import cookieParser from 'cookie-parser';
 import { corsOptions } from './config/cors.js';
 import { requestIdMiddleware } from './shared/middleware/requestId.middleware.js';
 import { errorHandler } from './shared/errors/errorHandler.js';
+import aiRouter from './modules/ai/ai.routes.js';
 
 const app = express();
 
@@ -26,7 +27,10 @@ app.get('/health', (req, res) => {
   });
 });
 
-// Module routes (/api/v1/auth, /academic, /library, /moderation, /requests, /ai, /buildlab)
+// AI Assistant routes (POST /api/v1/ai/ask)
+app.use('/api/v1/ai', aiRouter);
+
+// Remaining module routes (/api/v1/auth, /academic, /library, /moderation, /requests, /buildlab)
 // will be mounted here once implemented.
 
 app.use(errorHandler);

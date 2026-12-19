@@ -1,5 +1,6 @@
 import { Route, Routes } from 'react-router-dom';
 import { MainLayout } from '../layouts/MainLayout.jsx';
+import { AiAssistantPage } from '../features/ai/pages/AiAssistantPage.jsx';
 
 export function AppRoutes() {
   return (
@@ -14,6 +15,7 @@ export function AppRoutes() {
             </div>
           }
         />
+        <Route path="ai" element={<AiAssistantPage />} />
       </Route>
     </Routes>
   );
