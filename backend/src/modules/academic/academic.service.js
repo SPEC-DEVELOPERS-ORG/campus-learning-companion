@@ -273,6 +273,22 @@ function assertSameUniversityId(id, universityId) {
   return normalizedId;
 }
 
+function hasCurrentTermUniqueIndex(indexes) {
+  if (!Array.isArray(indexes)) {
+    return false;
+  }
+  return indexes.some(
+    (index) =>
+      index &&
+      index.unique === true &&
+      index.key &&
+      index.key.universityId === 1 &&
+      index.key.isCurrent === 1 &&
+      index.partialFilterExpression &&
+      index.partialFilterExpression.isCurrent === true
+  );
+}
+
 /**
  * Create the Academic Structure service with injectable Mongoose models.
  */
@@ -284,6 +300,37 @@ export function createAcademicService(deps = {}) {
     Curriculum: deps.Curriculum || Curriculum,
     Term: deps.Term || Term,
   };
+  let verifiedCurrentTermIndex = false;
+
+  async function assertCurrentTermIndexReady() {
+    if (verifiedCurrentTermIndex) {
+      return;
+    }
+    const hasCollectionIndexes =
+      models.Term?.collection && typeof models.Term.collection.indexes === 'function';
+    if (!hasCollectionIndexes) {
+      // In-memory unit test doubles without a MongoDB collection skip index inspection.
+      return;
+    }
+    let indexes;
+    try {
+      indexes = await models.Term.collection.indexes();
+    } catch {
+      throw new AppError(
+        'Current-term uniqueness index could not be verified. Ensure database indexes are built before switching current terms.',
+        503,
+        'CURRENT_TERM_INDEX_NOT_READY'
+      );
+    }
+    if (!hasCurrentTermUniqueIndex(indexes)) {
+      throw new AppError(
+        'Current-term uniqueness index is not active. Ensure Term indexes are built before switching current terms.',
+        503,
+        'CURRENT_TERM_INDEX_NOT_READY'
+      );
+    }
+    verifiedCurrentTermIndex = true;
+  }
 
   return {
     // --- Universities ---
@@ -582,6 +629,7 @@ export function createAcademicService(deps = {}) {
 
       try {
         if (payload.isCurrent) {
+          await assertCurrentTermIndexReady();
           // Demotion and creation must commit or abort together. This requires
           // a transaction-capable MongoDB deployment (replica set/sharded cluster).
           return await runInTransaction(models.Term, async (session) => {
@@ -690,6 +738,7 @@ export function createAcademicService(deps = {}) {
 
       try {
         if (update.isCurrent === true) {
+          await assertCurrentTermIndexReady();
           // Current-term demotion and the target update must commit or abort together.
           return await runInTransaction(models.Term, (session) => applyUpdate(session));
         }

@@ -2702,4 +2702,85 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     assert.equal(metadataUpdate.update.$set.label, 'Spring 2026 Renamed');
     assert.equal(metadataUpdate.update.$inc.__v, 1);
   });
+
+  it('gates current-term writes on the partial unique index being active without blocking non-current writes', async () => {
+    let indexCheckCalls = 0;
+    let activeIndexes = [{ key: { _id: 1 } }];
+    const termModel = createMemoryModel([['universityId', 'label']]);
+    await termModel.create({
+      _id: TERM_A,
+      universityId: UNIV_A,
+      label: 'Existing Term',
+      startDate: new Date('2026-01-01'),
+      endDate: new Date('2026-05-01'),
+      isCurrent: false,
+    });
+    termModel.collection = {
+      async indexes() {
+        indexCheckCalls += 1;
+        return activeIndexes;
+      },
+    };
+    const service = createAcademicService({ Term: termModel });
+
+    // Non-current writes succeed even when the current-term partial index is not active.
+    const nonCurrent = await service.createTerm(
+      {
+        label: 'Future Term',
+        startDate: new Date('2026-09-01'),
+        endDate: new Date('2027-01-01'),
+        isCurrent: false,
+      },
+      UNIV_A
+    );
+    assert.equal(nonCurrent.isCurrent, false);
+    assert.equal(indexCheckCalls, 0);
+
+    // Current-term create/update reject with 503 before starting a session when the index is missing.
+    await assert.rejects(
+      () =>
+        service.createTerm(
+          {
+            label: 'Current Term',
+            startDate: new Date('2027-02-01'),
+            endDate: new Date('2027-06-01'),
+            isCurrent: true,
+          },
+          UNIV_A
+        ),
+      (err) => err.statusCode === 503 && err.code === 'CURRENT_TERM_INDEX_NOT_READY'
+    );
+    await assert.rejects(
+      () => service.updateTerm(TERM_A, { isCurrent: true }, UNIV_A),
+      (err) => err.statusCode === 503 && err.code === 'CURRENT_TERM_INDEX_NOT_READY'
+    );
+    assert.equal(termModel.sessions.length, 0);
+    assert.equal(indexCheckCalls, 2);
+
+    // Once the partial unique index is active, current-term writes proceed and cache verification.
+    activeIndexes = [
+      { key: { _id: 1 } },
+      {
+        key: { universityId: 1, isCurrent: 1 },
+        unique: true,
+        partialFilterExpression: { isCurrent: true },
+      },
+    ];
+    const promoted = await service.updateTerm(TERM_A, { isCurrent: true }, UNIV_A);
+    assert.equal(promoted.isCurrent, true);
+    assert.equal(termModel.sessions.length, 1);
+    assert.equal(indexCheckCalls, 3);
+
+    const createdCurrent = await service.createTerm(
+      {
+        label: 'Next Current',
+        startDate: new Date('2027-07-01'),
+        endDate: new Date('2027-11-01'),
+        isCurrent: true,
+      },
+      UNIV_A
+    );
+    assert.equal(createdCurrent.isCurrent, true);
+    assert.equal(indexCheckCalls, 3);
+  });
 });

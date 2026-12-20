@@ -185,7 +185,7 @@ Implement the moderation queue (query-based), approve/reject/unpublish actions, 
 - Approve / Reject / Unpublish resources
 - Report resolution
 - Soft-delete for inappropriate requests
-- Record every decision (activityLogs – Proposed)
+- Record every decision (activityLogs – required MVP collection per DEC-14)
 - Moderator scoped to one university
 
 **Acceptance / verification criteria**
@@ -265,7 +265,7 @@ Implement request creation, similarity check, voting, popularity sorting, fulfil
 Define all Mongoose schemas and critical compound unique indexes.
 
 **Scope**
-- 16 approved collections (+ proposed activityLogs)
+- 17 approved collections (including activityLogs per DEC-14)
 - University-scoped unique indexes
 - Referential checks in services
 
@@ -464,7 +464,7 @@ Help write isolation tests, end-to-end smoke tests, and assist with Vercel + Ren
 **Phase:** Before / early Phase 1
 
 **Objective**  
-Confirm the final scope, open questions (AI limits, providers, activityLogs, Admin moderation scope), and acceptance criteria.
+Confirm the final scope, open questions (external providers, AI monthly spend cap), and acceptance criteria (activityLogs, AI daily limits, and Admin moderation scope locked in v2.1).
 
 **Verification**
 - Open questions recorded
