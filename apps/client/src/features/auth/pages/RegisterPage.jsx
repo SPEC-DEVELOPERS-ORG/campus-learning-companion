@@ -23,8 +23,18 @@ export function RegisterPage() {
 
   function handleChange(event) {
     const { name, value } = event.target;
-    setValues((prev) => ({ ...prev, [name]: value }));
-    setErrors((prev) => ({ ...prev, [name]: '' }));
+    const nextValues = { ...values, [name]: value };
+    setValues(nextValues);
+    setErrors((prev) => {
+      const next = { ...prev, [name]: '' };
+      // Changing the password can fix (or break) an already-shown mismatch.
+      // Revalidate the confirmation only when it was flagged, so new errors
+      // are not shown while the user is still typing.
+      if (name === 'password' && prev.confirmPassword) {
+        next.confirmPassword = validatePasswordMatch(value, nextValues.confirmPassword);
+      }
+      return next;
+    });
     setSubmitState('idle');
   }
 
