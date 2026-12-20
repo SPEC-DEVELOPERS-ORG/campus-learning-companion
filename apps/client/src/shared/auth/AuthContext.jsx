@@ -1,6 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { configureAuthRefresh, getCurrentUser, logout as logoutService, refreshSession } from '../../features/auth/services/authService.js';
+import { isDevMockAuthEnabled } from '../../dev/mockAuthFlag.js';
 import { clearAccessToken, getAccessToken } from './tokenStore.js';
 
 const AuthContext = createContext(null);
@@ -52,10 +53,17 @@ export function AuthProvider({ children, initialAuth = initialState }) {
 
   useEffect(() => {
     configureAuthRefresh(refreshSession);
+    // Development-only mock sessions (see dev/mockSession.jsx) are seeded before
+    // the first render and must survive this reset. `isDevMockAuthEnabled` is
+    // statically false in every production build, so this branch is tree-shaken
+    // there and production behavior is unchanged.
+    if (isDevMockAuthEnabled && initialAuth?.status === AUTH_STATUS.AUTHENTICATED) {
+      return;
+    }
     // Avoid calling an unconfigured contract on startup. Bootstrap becomes active
     // once auth service methods are implemented with confirmed endpoints.
     setState({ status: AUTH_STATUS.ANONYMOUS, user: null, error: null });
-  }, []);
+  }, [initialAuth]);
 
   const logout = useCallback(async () => {
     try {

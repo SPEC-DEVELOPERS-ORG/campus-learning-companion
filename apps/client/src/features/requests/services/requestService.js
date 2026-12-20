@@ -1,0 +1,344 @@
+/**
+ * Request Center service layer (frontend mock phase).
+ *
+ * This is the ONLY place UI components talk to for request data. Every method
+ * mirrors the locked API contract so it can be replaced with real `apiRequest`
+ * calls later without touching the pages:
+ *
+ *   GET    /requests
+ *   GET    /requests/similar?q=...&courseId=...
+ *   POST   /requests
+ *   GET    /requests/:id
+ *   PATCH  /requests/:id
+ *   POST   /requests/:id/vote
+ *   DELETE /requests/:id/vote
+ *   POST   /requests/:id/fulfill   (not implemented in UI / service yet)
+ *
+ * Locked shapes:
+ *   List:  { data, meta: { page, limit, total, totalPages } }
+ *   Error: AppError mirrors { success: false, error: { code, message } }
+ *
+ * The mock keeps state in memory for the whole session and enforces ownership
+ * and status rules in the service (not only in the UI).
+ */
+
+import { AppError } from '../../../shared/utils/errors.js';
+import { createSeedRequests, MOCK_COURSES } from '../data/mockRequests.js';
+import { REQUEST_LIMITS, REQUEST_STATUS, WANTED_TYPES } from '../requestConstants.js';
+
+const DEFAULT_LATENCY_MS = 250;
+
+/**
+ * Resolve the authenticated identity for ownership checks.
+ * Assumes the backend user object exposes `id` (or `_id`) and `fullName`.
+ */
+export function resolveCurrentUser(user) {
+  if (!user) return null;
+  const id = user.id || user._id;
+  if (!id) return null;
+  return {
+    id: String(id),
+    fullName: user.fullName || user.displayName || 'Student',
+    role: user.role || 'student',
+  };
+}
+
+function notFoundError() {
+  return new AppError('Request not found.', { code: 'NOT_FOUND', status: 404 });
+}
+
+function unauthorizedError() {
+  return new AppError('You must be signed in to do that.', {
+    code: 'UNAUTHORIZED',
+    status: 401,
+  });
+}
+
+function forbiddenError() {
+  return new AppError('You can only edit your own requests.', {
+    code: 'FORBIDDEN',
+    status: 403,
+  });
+}
+
+function validationError(message) {
+  return new AppError(message, { code: 'VALIDATION_ERROR', status: 400 });
+}
+
+export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = {}) {
+  let requests = (seed || createSeedRequests()).map((request) => ({
+    ...request,
+    requester: { ...request.requester },
+    voterIds: [...request.voterIds],
+  }));
+  let createdCount = 0;
+
+  const wait = () =>
+    latencyMs > 0
+      ? new Promise((resolve) => {
+          setTimeout(resolve, latencyMs);
+        })
+      : Promise.resolve();
+
+  const requireUser = (currentUser) => {
+    const user = resolveCurrentUser(currentUser);
+    if (!user) throw unauthorizedError();
+    return user;
+  };
+
+  const findRequest = (id) => {
+    const request = requests.find((item) => item.id === id);
+    if (!request) throw notFoundError();
+    return request;
+  };
+
+  const toView = (request, viewerId) => {
+    const { voterIds, requester, ...rest } = request;
+    // Copy every nested object so consumers cannot mutate the service's
+    // internal mock state through a returned view.
+    return {
+      ...rest,
+      requester: { ...requester },
+      voteCount: voterIds.length,
+      hasVoted: Boolean(viewerId && voterIds.includes(viewerId)),
+    };
+  };
+
+  const touch = (request) => {
+    request.updatedAt = new Date().toISOString();
+  };
+
+  function validateRequestFields({ title, description }) {
+    const cleanTitle = String(title || '').trim();
+    const cleanDescription = String(description || '').trim();
+
+    if (cleanTitle.length < REQUEST_LIMITS.TITLE_MIN) {
+      throw validationError(
+        `Title must be at least ${REQUEST_LIMITS.TITLE_MIN} characters.`,
+      );
+    }
+    if (cleanTitle.length > REQUEST_LIMITS.TITLE_MAX) {
+      throw validationError(
+        `Title must be ${REQUEST_LIMITS.TITLE_MAX} characters or less.`,
+      );
+    }
+    if (cleanDescription.length < REQUEST_LIMITS.DESCRIPTION_MIN) {
+      throw validationError(
+        `Description must be at least ${REQUEST_LIMITS.DESCRIPTION_MIN} characters.`,
+      );
+    }
+    if (cleanDescription.length > REQUEST_LIMITS.DESCRIPTION_MAX) {
+      throw validationError(
+        `Description must be ${REQUEST_LIMITS.DESCRIPTION_MAX} characters or less.`,
+      );
+    }
+
+    return { title: cleanTitle, description: cleanDescription };
+  }
+
+  /**
+   * GET /requests
+   * Assumed query params: page, limit, search, courseId, status.
+   */
+  async function listRequests({
+    page = 1,
+    limit = REQUEST_LIMITS.PAGE_SIZE,
+    search = '',
+    courseId = '',
+    status = '',
+    viewerId = null,
+  } = {}) {
+    await wait();
+
+    const safeLimit = Math.min(50, Math.max(1, Number(limit) || REQUEST_LIMITS.PAGE_SIZE));
+    const term = String(search || '').trim().toLowerCase();
+
+    const filtered = requests
+      .filter((request) => !courseId || request.courseId === courseId)
+      .filter((request) => !status || request.status === status)
+      .filter((request) => !term || request.title.toLowerCase().includes(term))
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+    const total = filtered.length;
+    const totalPages = Math.ceil(total / safeLimit);
+    const requestedPage = Math.max(1, Number(page) || 1);
+    const currentPage = Math.min(requestedPage, Math.max(1, totalPages));
+    const start = (currentPage - 1) * safeLimit;
+
+    return {
+      data: filtered.slice(start, start + safeLimit).map((request) => toView(request, viewerId)),
+      meta: { page: currentPage, limit: safeLimit, total, totalPages },
+    };
+  }
+
+  /** GET /requests/:id */
+  async function getRequest(id, { viewerId = null } = {}) {
+    await wait();
+    return toView(findRequest(id), viewerId);
+  }
+
+  /** GET /requests/similar?q=...&courseId=... */
+  async function getSimilarRequests({ q = '', courseId = '', limit = 5, viewerId = null } = {}) {
+    await wait();
+
+    const term = String(q || '').trim().toLowerCase();
+    if (!term && !courseId) return { data: [] };
+
+    const tokens = term.split(/\s+/).filter((token) => token.length > 2);
+
+    const scored = requests
+      .map((request) => {
+        const title = request.title.toLowerCase();
+        let score = 0;
+        if (courseId && request.courseId === courseId) score += 2;
+        if (term && title.includes(term)) score += 3;
+        tokens.forEach((token) => {
+          if (title.includes(token)) score += 1;
+        });
+        return { request, score };
+      })
+      .filter(({ score }) => score > 0)
+      .sort((a, b) => b.score - a.score || b.request.voterIds.length - a.request.voterIds.length)
+      .slice(0, limit)
+      .map(({ request }) => toView(request, viewerId));
+
+    return { data: scored };
+  }
+
+  /** POST /requests */
+  async function createRequest(input, currentUser) {
+    const user = requireUser(currentUser);
+    const { courseId, wantedType } = input || {};
+
+    if (!courseId) throw validationError('Course is required.');
+    if (!MOCK_COURSES.some((course) => course.id === courseId)) {
+      throw validationError('Select a valid course.');
+    }
+    if (!wantedType) throw validationError('Resource type is required.');
+    if (!WANTED_TYPES.some((type) => type.value === wantedType)) {
+      throw validationError('Select a valid resource type.');
+    }
+
+    const { title, description } = validateRequestFields(input || {});
+
+    await wait();
+
+    const now = new Date().toISOString();
+    const request = {
+      id: `req_new_${++createdCount}`,
+      title,
+      description,
+      courseId,
+      wantedType,
+      status: REQUEST_STATUS.OPEN,
+      requester: { id: user.id, fullName: user.fullName },
+      voterIds: [],
+      fulfilledResourceId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    requests = [request, ...requests];
+    return toView(request, user.id);
+  }
+
+  /**
+   * PATCH /requests/:id
+   * Only `title` and `description` are editable, only by the owner, and only
+   * while the request is open.
+   */
+  async function updateRequest(id, updates, currentUser) {
+    const user = requireUser(currentUser);
+    const request = findRequest(id);
+
+    if (request.requester.id !== user.id) throw forbiddenError();
+    if (request.status !== REQUEST_STATUS.OPEN) {
+      throw new AppError('This request is no longer open and cannot be edited.', {
+        code: 'REQUEST_NOT_OPEN',
+        status: 409,
+      });
+    }
+
+    const { title, description } = validateRequestFields({
+      title: updates?.title ?? request.title,
+      description: updates?.description ?? request.description,
+    });
+
+    await wait();
+
+    request.title = title;
+    request.description = description;
+    touch(request);
+
+    return toView(request, user.id);
+  }
+
+  /** POST /requests/:id/vote */
+  async function vote(id, currentUser) {
+    const user = requireUser(currentUser);
+    const request = findRequest(id);
+
+    if (request.voterIds.includes(user.id)) {
+      throw new AppError('You have already voted for this request.', {
+        code: 'ALREADY_VOTED',
+        status: 409,
+      });
+    }
+
+    await wait();
+    request.voterIds.push(user.id);
+    touch(request);
+    return toView(request, user.id);
+  }
+
+  /** DELETE /requests/:id/vote */
+  async function unvote(id, currentUser) {
+    const user = requireUser(currentUser);
+    const request = findRequest(id);
+
+    if (!request.voterIds.includes(user.id)) {
+      throw new AppError('You have not voted for this request.', {
+        code: 'NOT_VOTED',
+        status: 409,
+      });
+    }
+
+    await wait();
+    request.voterIds = request.voterIds.filter((voterId) => voterId !== user.id);
+    touch(request);
+    return toView(request, user.id);
+  }
+
+  /**
+   * POST /requests/:id/fulfill
+   * Intentionally not implemented: who may fulfill a request, and the payload,
+   * are not confirmed. No UI exposes this action in this phase.
+   */
+  async function fulfillRequest() {
+    throw new AppError('Fulfillment is not available yet.', {
+      code: 'NOT_IMPLEMENTED',
+      status: 501,
+    });
+  }
+
+  /** Course catalog (mock; stands in for an academic-structure endpoint). */
+  async function listCourses() {
+    await wait();
+    return { data: MOCK_COURSES.map((course) => ({ ...course })) };
+  }
+
+  return {
+    listRequests,
+    getRequest,
+    getSimilarRequests,
+    createRequest,
+    updateRequest,
+    vote,
+    unvote,
+    fulfillRequest,
+    listCourses,
+  };
+}
+
+/** Session-wide singleton used by the app (mock state persists across pages). */
+export const requestService = createRequestService();
