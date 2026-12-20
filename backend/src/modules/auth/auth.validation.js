@@ -55,6 +55,13 @@ export const authValidation = {
     }),
   }),
 
+  resendVerification: z.object({
+    body: z.object({
+      email: emailSchema,
+      universityId: objectIdSchema,
+    }),
+  }),
+
   login: z.object({
     body: z.object({
       email: emailSchema,

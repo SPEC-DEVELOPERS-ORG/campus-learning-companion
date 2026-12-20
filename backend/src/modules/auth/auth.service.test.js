@@ -27,6 +27,7 @@ import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
 import * as authService from './auth.service.js';
 import { env } from '../../config/env.js';
+import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
 
 let testUniversityId;
 
@@ -35,8 +36,12 @@ let testUniversityId;
   let failureCount = 0;
 
   try {
+    // Validate test database before connecting (SAFETY GUARD)
+    const databaseUri = env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test';
+    validateTestDatabase(databaseUri);
+    
     // Connect to MongoDB
-    await mongoose.connect(env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test');
+    await mongoose.connect(databaseUri);
     console.log('✓ Connected to MongoDB');
 
     // Setup: Create test university ID
@@ -54,14 +59,17 @@ let testUniversityId;
     await test9_Refresh_RevokesFamily_OnTokenReuse();
     await test10_Logout_RevokesToken();
     await test11_ForgotPassword_GeneratesResetToken();
-    await test11b_ForgotPassword_ReturnsErrorForNonExistentUser();
+    await test11b_ForgotPassword_ReturnsGenericSuccessForNonExistentUser();
+    await test11c_ResendVerification_GeneratesNewToken_ForUnverifiedUser();
+    await test11d_ResendVerification_ReturnsGenericSuccess_ForVerifiedUser();
+    await test11e_ResendVerification_ReturnsGenericSuccess_ForNonExistentUser();
     await test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens();
     await test13_VerifyAccessToken_DecodesValidToken();
     await test14_TokenRotation_MaintainsSameFamily();
 
     // Summary
     if (failureCount === 0) {
-      console.log('\n✅ All 14 tests passed');
+      console.log('\n✅ All 17 tests passed');
       process.exitCode = 0;
     } else {
       console.log(`\n❌ ${failureCount} test(s) failed`);
@@ -473,24 +481,130 @@ let testUniversityId;
     });
   }
 
-  async function test11b_ForgotPassword_ReturnsErrorForNonExistentUser() {
-    await runTest('Test 11b: ForgotPassword returns 404 for non-existent user', async () => {
+  async function test11b_ForgotPassword_ReturnsGenericSuccessForNonExistentUser() {
+    await runTest('Test 11b: ForgotPassword returns generic success for non-existent user', async () => {
       await User.deleteMany({ email: 'nonexistent@university.edu' });
 
       // Request password reset for non-existent user
+      const result = await authService.forgotPassword({
+        email: 'nonexistent@university.edu',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Should return success with null user and token (generic response)
+      if (result.user !== null) {
+        throw new Error('Expected null user for non-existent account');
+      }
+      if (result.resetToken !== null) {
+        throw new Error('Expected null resetToken for non-existent account');
+      }
+
+      // Cleanup (nothing to clean)
+    });
+  }
+
+  async function test11c_ResendVerification_GeneratesNewToken_ForUnverifiedUser() {
+    await runTest('Test 11c: ResendVerification generates new token for unverified user', async () => {
+      await User.deleteMany({ email: 'unverified@university.edu' });
+
+      // Register user (not verified)
+      const { user, verificationToken: oldToken } = await authService.register({
+        email: 'unverified@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Unverified User',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Resend verification email
+      const result = await authService.resendVerification({
+        email: 'unverified@university.edu',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Should return new token
+      if (!result.user || !result.user.id) throw new Error('User should be returned');
+      if (!result.verificationToken || result.verificationToken.length !== 64) {
+        throw new Error('New verification token should be returned');
+      }
+
+      // New token should be different from old token
+      if (result.verificationToken === oldToken) {
+        throw new Error('New token should be different from old token');
+      }
+
+      // Old token should no longer work
+      let errorThrown = false;
       try {
-        await authService.forgotPassword({
-          email: 'nonexistent@university.edu',
-          universityId: testUniversityId.toString(),
-        });
-        throw new Error('Should throw error for non-existent user');
-      } catch (error) {
-        if (error.statusCode !== 404) {
-          throw new Error(`Expected 404 error, got ${error.statusCode}`);
+        await authService.verifyEmail(oldToken);
+      } catch (err) {
+        if (err.code === 'INVALID_VERIFICATION_TOKEN') {
+          errorThrown = true;
         }
-        if (!error.message.includes('No account found')) {
-          throw new Error(`Expected "No account found" message, got: ${error.message}`);
-        }
+      }
+      if (!errorThrown) {
+        throw new Error('Old token should be invalidated');
+      }
+
+      // New token should work
+      await authService.verifyEmail(result.verificationToken);
+      const verifiedUser = await User.findById(user.id);
+      if (!verifiedUser.emailVerified) {
+        throw new Error('Email should be verified with new token');
+      }
+
+      // Cleanup
+      await User.deleteMany({ email: 'unverified@university.edu' });
+    });
+  }
+
+  async function test11d_ResendVerification_ReturnsGenericSuccess_ForVerifiedUser() {
+    await runTest('Test 11d: ResendVerification returns generic success for verified user', async () => {
+      await User.deleteMany({ email: 'verified@university.edu' });
+
+      // Register and verify user
+      const { user, verificationToken } = await authService.register({
+        email: 'verified@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Verified User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+
+      // Try to resend verification email
+      const result = await authService.resendVerification({
+        email: 'verified@university.edu',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Should return generic success with null user and token (prevents enumeration)
+      if (result.user !== null) {
+        throw new Error('Expected null user for verified account');
+      }
+      if (result.verificationToken !== null) {
+        throw new Error('Expected null verificationToken for verified account');
+      }
+
+      // Cleanup
+      await User.deleteMany({ email: 'verified@university.edu' });
+    });
+  }
+
+  async function test11e_ResendVerification_ReturnsGenericSuccess_ForNonExistentUser() {
+    await runTest('Test 11e: ResendVerification returns generic success for non-existent user', async () => {
+      await User.deleteMany({ email: 'nonexistent-resend@university.edu' });
+
+      // Try to resend verification for non-existent user
+      const result = await authService.resendVerification({
+        email: 'nonexistent-resend@university.edu',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Should return generic success with null user and token (prevents enumeration)
+      if (result.user !== null) {
+        throw new Error('Expected null user for non-existent account');
+      }
+      if (result.verificationToken !== null) {
+        throw new Error('Expected null verificationToken for non-existent account');
       }
 
       // Cleanup (nothing to clean)

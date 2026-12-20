@@ -292,6 +292,55 @@ export async function logout(token) {
 }
 
 /**
+ * Resend email verification token.
+ *
+ * @param {Object} data
+ * @param {string} data.email - User email
+ * @param {string} data.universityId - University ObjectId
+ * @returns {Promise<{ user: Object, verificationToken: string }>}
+ *
+ * SECURITY:
+ * - Token stored as SHA-256 hash
+ * - Return raw token to caller (for email sending)
+ * - Token expires in 24 hours
+ * - Returns generic success for all emails (prevents user enumeration)
+ * - Only generates token for unverified users
+ * - Invalidates previous verification token
+ */
+export async function resendVerification({ email, universityId }) {
+  const user = await User.findOne({ email, universityId }).select(
+    '+emailVerificationToken +emailVerificationExpires'
+  );
+  
+  // Always return success to prevent user enumeration
+  // If user doesn't exist OR already verified, we still return success but don't send email
+  if (!user || user.emailVerified) {
+    return {
+      user: null,
+      verificationToken: null,
+    };
+  }
+
+  // Generate new email verification token
+  const verificationToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = User.hashToken(verificationToken);
+
+  // Invalidate old token and set new token with fresh expiry
+  user.emailVerificationToken = tokenHash;
+  user.emailVerificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+  await user.save();
+
+  return {
+    user: {
+      id: user._id,
+      email: user.email,
+      fullName: user.fullName,
+    },
+    verificationToken,
+  };
+}
+
+/**
  * Generate password reset token.
  *
  * @param {Object} data
@@ -302,15 +351,20 @@ export async function logout(token) {
  * SECURITY:
  * - Token stored as SHA-256 hash
  * - Return raw token to caller (for email sending)
- * - Token expires in 1 hour
- * - Returns 404 for non-existent users (registered users only)
+ * - Token expires in 15 minutes
+ * - Returns generic success for all emails (prevents user enumeration)
  */
 export async function forgotPassword({ email, universityId }) {
   const user = await User.findOne({ email, universityId }).select('+passwordResetToken +passwordResetExpires');
   
-  // Return 404 for non-existent users (registered users only)
+  // Always return success to prevent user enumeration
+  // If user doesn't exist, we still return success but don't store token
   if (!user) {
-    throw new AppError('No account found with that email address', 404);
+    // Return generic success without token (email service will handle silently)
+    return {
+      user: null,
+      resetToken: null,
+    };
   }
 
   // Generate password reset token
@@ -318,7 +372,7 @@ export async function forgotPassword({ email, universityId }) {
   const tokenHash = User.hashToken(resetToken);
 
   user.passwordResetToken = tokenHash;
-  user.passwordResetExpires = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+  user.passwordResetExpires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
   await user.save();
 
   return {

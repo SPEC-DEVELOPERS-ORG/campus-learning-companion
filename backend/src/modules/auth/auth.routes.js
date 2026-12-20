@@ -8,6 +8,7 @@ import {
   registerRateLimiter,
   refreshRateLimiter,
   verifyEmailRateLimiter,
+  resendVerificationRateLimiter,
   forgotPasswordRateLimiter,
   resetPasswordRateLimiter,
 } from '../../shared/middleware/rateLimit.middleware.js';
@@ -32,6 +33,14 @@ router.post(
   verifyEmailRateLimiter,
   validate(authValidation.verifyEmail),
   authController.verifyEmail
+);
+
+// POST /auth/resend-verification - Resend verification email
+router.post(
+  '/resend-verification',
+  resendVerificationRateLimiter,
+  validate(authValidation.resendVerification),
+  authController.resendVerificationEmail
 );
 
 // POST /auth/login - Authenticate and get tokens

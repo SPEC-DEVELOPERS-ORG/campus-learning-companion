@@ -12,8 +12,10 @@
  */
 
 import * as authService from './auth.service.js';
+import * as emailService from '../../shared/services/email.service.js';
 import { sendSuccess } from '../../shared/utils/response.js';
 import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
+import { AppError } from '../../shared/errors/AppError.js';
 
 /**
  * Async handler wrapper to catch errors and pass to Express error handler.
@@ -38,8 +40,18 @@ export const register = asyncHandler(async (req, res) => {
     universityId,
   });
 
-  // Note: verificationToken should be sent via email (email adapter not implemented yet)
-  // For now, we don't expose it in the response (security: token should only go via email)
+  // Send verification email (async, don't block response)
+  const emailResult = await emailService.sendVerificationEmail({
+    email: result.user.email,
+    fullName: result.user.fullName,
+    verificationToken: result.verificationToken,
+  });
+
+  // If email fails, we still return success but log the error
+  // User can retry verification email later
+  if (!emailResult.success) {
+    console.error(`[Auth] Failed to send verification email to ${email}`);
+  }
 
   return sendSuccess(
     res,
@@ -110,17 +122,58 @@ export const logout = asyncHandler(async (req, res) => {
 });
 
 /**
+ * POST /auth/resend-verification
+ * Resend email verification token.
+ */
+export const resendVerificationEmail = asyncHandler(async (req, res) => {
+  const { email, universityId } = req.body;
+
+  const result = await authService.resendVerification({ email, universityId });
+
+  // Send verification email only if user exists and is unverified
+  if (result.user && result.verificationToken) {
+    const emailResult = await emailService.resendVerificationEmail({
+      email: result.user.email,
+      fullName: result.user.fullName,
+      verificationToken: result.verificationToken,
+    });
+
+    // Log email failure but still return generic success
+    if (!emailResult.success) {
+      console.error(`[Auth] Failed to resend verification email to ${email}`);
+    }
+  }
+
+  // Always return generic success (prevents user enumeration)
+  return sendSuccess(res, {
+    message: 'If an unverified account with that email exists, a verification email has been sent.',
+  });
+});
+
+/**
  * POST /auth/forgot-password
  * Request password reset token.
  */
 export const forgotPassword = asyncHandler(async (req, res) => {
   const { email, universityId } = req.body;
 
-  await authService.forgotPassword({ email, universityId });
+  const result = await authService.forgotPassword({ email, universityId });
 
-  // Note: resetToken should be sent via email (email adapter not implemented yet)
-  // Always return success even if user not found (security: don't leak user existence)
+  // Send reset email only if user exists
+  if (result.user && result.resetToken) {
+    const emailResult = await emailService.sendPasswordResetEmail({
+      email: result.user.email,
+      fullName: result.user.fullName,
+      resetToken: result.resetToken,
+    });
 
+    // Log email failure but still return generic success
+    if (!emailResult.success) {
+      console.error(`[Auth] Failed to send password reset email to ${email}`);
+    }
+  }
+
+  // Always return generic success (prevents user enumeration)
   return sendSuccess(res, {
     message: 'If an account with that email exists, password reset instructions have been sent.',
   });
@@ -134,6 +187,17 @@ export const resetPassword = asyncHandler(async (req, res) => {
   const { token, newPassword } = req.body;
 
   const user = await authService.resetPassword({ token, newPassword });
+
+  // Send password changed notification (async, don't block response)
+  const emailResult = await emailService.sendPasswordChangedNotification({
+    email: user.email,
+    fullName: user.fullName,
+  });
+
+  // Log email failure but still return success
+  if (!emailResult.success) {
+    console.error(`[Auth] Failed to send password changed notification to ${user.email}`);
+  }
 
   return sendSuccess(res, {
     user,
@@ -185,6 +249,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
 export const authController = {
   register,
   verifyEmail,
+  resendVerificationEmail,
   login,
   refresh,
   logout,

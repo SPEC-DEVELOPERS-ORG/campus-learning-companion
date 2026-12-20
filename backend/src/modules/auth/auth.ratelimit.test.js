@@ -30,6 +30,7 @@ import app from '../../app.js';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
 import { env } from '../../config/env.js';
+import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
 
 let testUniversityId;
 
@@ -38,8 +39,12 @@ let testUniversityId;
   let failureCount = 0;
 
   try {
+    // Validate test database before connecting (SAFETY GUARD)
+    const databaseUri = env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test';
+    validateTestDatabase(databaseUri);
+    
     // Connect to MongoDB
-    await mongoose.connect(env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test');
+    await mongoose.connect(databaseUri);
     console.log('✓ Connected to MongoDB');
 
     // Setup: Create test university ID
@@ -52,6 +57,7 @@ let testUniversityId;
     await test4_Refresh_RateLimitAfter10Requests();
     await test5_VerifyEmail_RateLimitAfter5Requests();
     await test6_ForgotPassword_RateLimitAfter5Requests();
+    await test6a_ResendVerification_RateLimitAfter5Requests();
     await test7_ResetPassword_RateLimitAfter5Requests();
     await test8_RateLimitResponse_FollowsErrorFormat();
     await test9_ProtectedRoutes_NotRateLimited();
@@ -59,7 +65,7 @@ let testUniversityId;
 
     // Summary
     if (failureCount === 0) {
-      console.log(`\n✅ All 10 rate limiting tests passed`);
+      console.log(`\n✅ All 11 rate limiting tests passed`);
       process.exitCode = 0;
     } else {
       console.log(`\n❌ ${failureCount} test(s) failed`);
@@ -291,6 +297,33 @@ let testUniversityId;
       assert(res.body.success === false, 'Response should indicate failure');
       assert(res.body.error.code === 'RATE_LIMIT_EXCEEDED', 'Should return rate limit error code');
       assert(res.body.error.message.includes('password reset'), 'Error message should mention password reset');
+    });
+  }
+
+  async function test6a_ResendVerification_RateLimitAfter5Requests() {
+    await runTest('Test 6a: POST /auth/resend-verification rate limits after 5 requests (1 hour)', async () => {
+      // Make 5 resend verification requests
+      for (let i = 0; i < 5; i++) {
+        await request(app)
+          .post('/api/v1/auth/resend-verification')
+          .send({
+            email: 'resend-ratelimit@university.edu',
+            universityId: testUniversityId.toString(),
+          });
+      }
+
+      // 6th request should be rate limited
+      const res = await request(app)
+        .post('/api/v1/auth/resend-verification')
+        .send({
+          email: 'resend-ratelimit@university.edu',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(429);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'RATE_LIMIT_EXCEEDED', 'Should return rate limit error code');
+      assert(res.body.error.message.includes('verification email'), 'Error message should mention verification email');
     });
   }
 

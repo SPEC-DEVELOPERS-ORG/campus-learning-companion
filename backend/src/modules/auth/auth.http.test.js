@@ -34,6 +34,7 @@ import app from '../../app.js';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
 import { env } from '../../config/env.js';
+import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
 
 let testUniversityId;
 let testUser;
@@ -47,8 +48,12 @@ let resetToken;
   let failureCount = 0;
 
   try {
+    // Validate test database before connecting (SAFETY GUARD)
+    const databaseUri = env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test';
+    validateTestDatabase(databaseUri);
+    
     // Connect to MongoDB
-    await mongoose.connect(env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test');
+    await mongoose.connect(databaseUri);
     console.log('✓ Connected to MongoDB');
 
     // Setup: Create test university ID
@@ -61,6 +66,11 @@ let resetToken;
     await test4_Register_RejectsDuplicateEmail();
     await test5_VerifyEmail_MarksEmailVerified();
     await test6_VerifyEmail_RejectsInvalidToken();
+    await test6a_ResendVerification_ReturnsGenericSuccess();
+    await test6b_ResendVerification_ReturnsGenericSuccessForVerifiedUser();
+    await test6c_ResendVerification_ReturnsGenericSuccessForNonExistentUser();
+    await test6d_ResendVerification_RejectsInvalidEmail();
+    await test6e_ResendVerification_RequiresAllFields();
     await test7_Login_ReturnsTokensForValidCredentials();
     await test8_Login_RejectsUnverifiedEmail();
     await test9_Login_RejectsInvalidPassword();
@@ -69,7 +79,7 @@ let resetToken;
     await test12_Refresh_RejectsInvalidToken();
     await test13_Logout_RevokesToken();
     await test14_ForgotPassword_ReturnsSuccessMessage();
-    await test14b_ForgotPassword_Returns404ForNonExistentUser();
+    await test14b_ForgotPassword_ReturnsGenericSuccessForNonExistentUser();
     await test15_ResetPassword_UpdatesPassword();
     await test16_ResetPassword_RejectsInvalidToken();
     await test17_GetMe_ReturnsAuthenticatedUser();
@@ -88,7 +98,7 @@ let resetToken;
 
     // Summary
     if (failureCount === 0) {
-      console.log(`\n✅ All 29 tests passed`);
+      console.log(`\n✅ All 34 tests passed`);
       process.exitCode = 0;
     } else {
       console.log(`\n❌ ${failureCount} test(s) failed`);
@@ -258,6 +268,106 @@ let resetToken;
 
       assert(res.body.success === false, 'Response should indicate failure');
       assert(res.body.error.code === 'INVALID_VERIFICATION_TOKEN', 'Should return invalid token error');
+    });
+  }
+
+  async function test6a_ResendVerification_ReturnsGenericSuccess() {
+    await runTest('Test 6a: POST /auth/resend-verification returns generic success', async () => {
+      // Create unverified user
+      await User.deleteMany({ email: 'resend-test@university.edu' });
+      const registerRes = await request(app)
+        .post('/api/v1/auth/register')
+        .send({
+          email: 'resend-test@university.edu',
+          password: 'SecurePass123!',
+          fullName: 'Resend Test User',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(201);
+
+      // Resend verification email
+      const res = await request(app)
+        .post('/api/v1/auth/resend-verification')
+        .send({
+          email: 'resend-test@university.edu',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(200);
+
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(
+        res.body.data.message.includes('verification email has been sent'),
+        'Should return generic success message'
+      );
+    });
+  }
+
+  async function test6b_ResendVerification_ReturnsGenericSuccessForVerifiedUser() {
+    await runTest('Test 6b: POST /auth/resend-verification returns generic success for verified user', async () => {
+      // Use test1 user which is already verified
+      const res = await request(app)
+        .post('/api/v1/auth/resend-verification')
+        .send({
+          email: 'test1@university.edu',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(200);
+
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(
+        res.body.data.message.includes('verification email has been sent'),
+        'Should return same generic message (prevents enumeration)'
+      );
+    });
+  }
+
+  async function test6c_ResendVerification_ReturnsGenericSuccessForNonExistentUser() {
+    await runTest('Test 6c: POST /auth/resend-verification returns generic success for non-existent user', async () => {
+      await User.deleteMany({ email: 'nonexistent-resend@university.edu' });
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-verification')
+        .send({
+          email: 'nonexistent-resend@university.edu',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(200);
+
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(
+        res.body.data.message.includes('verification email has been sent'),
+        'Should return same generic message (prevents enumeration)'
+      );
+    });
+  }
+
+  async function test6d_ResendVerification_RejectsInvalidEmail() {
+    await runTest('Test 6d: POST /auth/resend-verification rejects invalid email', async () => {
+      const res = await request(app)
+        .post('/api/v1/auth/resend-verification')
+        .send({
+          email: 'not-an-email',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(400);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'VALIDATION_ERROR', 'Should return validation error');
+    });
+  }
+
+  async function test6e_ResendVerification_RequiresAllFields() {
+    await runTest('Test 6e: POST /auth/resend-verification requires all fields', async () => {
+      const res = await request(app)
+        .post('/api/v1/auth/resend-verification')
+        .send({
+          email: 'test@university.edu',
+          // Missing universityId
+        })
+        .expect(400);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'VALIDATION_ERROR', 'Should return validation error');
     });
   }
 
@@ -438,18 +548,19 @@ let resetToken;
     });
   }
 
-  async function test14b_ForgotPassword_Returns404ForNonExistentUser() {
-    await runTest('Test 14b: POST /auth/forgot-password returns 404 for non-existent user', async () => {
+  async function test14b_ForgotPassword_ReturnsGenericSuccessForNonExistentUser() {
+    await runTest('Test 14b: POST /auth/forgot-password returns generic success for non-existent user', async () => {
       const res = await request(app)
         .post('/api/v1/auth/forgot-password')
         .send({
           email: 'nonexistent@university.edu',
           universityId: testUniversityId.toString(),
         })
-        .expect(404);
+        .expect(200);
 
-      assert(res.body.success === false, 'Response should indicate failure');
-      assert(res.body.error.message.includes('No account found'), 'Should indicate account not found');
+      // Should return generic success message (prevents user enumeration)
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(res.body.data.message.includes('If an account'), 'Should include generic message');
     });
   }
 

@@ -151,6 +151,28 @@ export const verifyEmailRateLimiter = rateLimit({
 });
 
 /**
+ * Rate limiter for resending verification email.
+ * Prevents email spam and abuse.
+ * 5 requests per hour per IP/email.
+ */
+export const resendVerificationRateLimiter = rateLimit({
+  ...getRateLimitConfig('RESEND_VERIFICATION', 5, 60),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: false,
+  keyGenerator: isTestMode ? testKeyGenerator : undefined,
+  handler: (req, res) => {
+    res.status(429).json({
+      success: false,
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        message: 'Too many verification email requests. Please try again later.',
+      },
+    });
+  },
+});
+
+/**
  * Rate limiter for forgot password.
  * Prevents email enumeration and spam.
  */
