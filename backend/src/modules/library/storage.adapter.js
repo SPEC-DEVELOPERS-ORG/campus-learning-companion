@@ -115,6 +115,7 @@ export function createStorageAdapter({
       inactivityTimeoutMs = DEFAULT_UPLOAD_INACTIVITY_TIMEOUT_MS,
       inspectHeader,
       createStreamValidator,
+      onStreamOpen,
       signal,
     }) {
       if (!stream || typeof stream.on !== 'function') {
@@ -265,15 +266,21 @@ export function createStorageAdapter({
         };
 
         const startGridFsPipe = (initialBuffer) => {
+          const uploadClaimId = metadata.uploadClaimId || crypto.randomUUID();
           try {
             uploadStream = bucket.openUploadStream(safeFilename, {
               metadata: {
                 ...metadata,
+                uploadClaimId,
+                uploadState: 'staged',
                 originalName: safeFilename,
                 mimeType,
                 uploadedAt: new Date().toISOString(),
               },
             });
+            if (typeof onStreamOpen === 'function' && uploadStream?.id) {
+              onStreamOpen(uploadStream.id);
+            }
           } catch (err) {
             void fail(err);
             return;
@@ -521,13 +528,24 @@ export function createStorageAdapter({
     },
 
     /**
-     * List staged/older GridFS metadata docs without loading binary chunks
-     * so reconciliation jobs can safely identify unowned files past a grace window.
+     * List staged/older GridFS metadata docs ordered by `_id` using cursor pagination
+     * (`afterId`) so reconciliation progresses past owned files without starvation.
      */
-    async listUploadCandidatesOlderThan({ olderThan, limit = 100 } = {}) {
+    async listUploadCandidatesOlderThan({ olderThan, afterId, limit = 100 } = {}) {
       const bucket = getBucket();
-      const filter = olderThan ? { uploadDate: { $lt: olderThan } } : {};
-      return bucket.find(filter).limit(limit).toArray();
+      const filter = {};
+      if (olderThan) {
+        filter.uploadDate = { $lt: olderThan };
+      }
+      if (afterId) {
+        filter._id = { $gt: toObjectId(afterId, 'INVALID_CURSOR_ID') };
+      }
+      const boundedLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 100;
+      const cursor = bucket.find(filter);
+      if (typeof cursor.sort === 'function') {
+        cursor.sort({ _id: 1 });
+      }
+      return cursor.limit(boundedLimit).toArray();
     },
   };
 }

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 import { createLibraryService } from './library.service.js';
 import { ROLES } from '../../shared/constants/roles.js';
+import { logger } from '../../shared/utils/logger.js';
 
 const UNIV_A = '675f00000000000000000001';
 const UNIV_B = '675f00000000000000000002';
@@ -53,11 +54,34 @@ function createMemoryResourceModel() {
               return false;
             }
           }
+          if ('$lt' in value) {
+            const actual = doc[key] instanceof Date ? doc[key].getTime() : Number(doc[key]);
+            const bound = value.$lt instanceof Date ? value.$lt.getTime() : Number(value.$lt);
+            if (!(actual < bound)) {
+              return false;
+            }
+          }
           if ('$gte' in value) {
             const actual = doc[key] instanceof Date ? doc[key].getTime() : Number(doc[key]);
             const bound = value.$gte instanceof Date ? value.$gte.getTime() : Number(value.$gte);
             if (!(actual >= bound)) {
               return false;
+            }
+          }
+          if ('$gt' in value) {
+            if (
+              doc[key] instanceof mongoose.Types.ObjectId ||
+              value.$gt instanceof mongoose.Types.ObjectId
+            ) {
+              if (String(doc[key]) <= String(value.$gt)) {
+                return false;
+              }
+            } else {
+              const actual = doc[key] instanceof Date ? doc[key].getTime() : Number(doc[key]);
+              const bound = value.$gt instanceof Date ? value.$gt.getTime() : Number(value.$gt);
+              if (!(actual > bound)) {
+                return false;
+              }
             }
           }
           return true;
@@ -203,9 +227,18 @@ function createMemoryStorage() {
         metadata: extra.metadata || {},
       });
     },
-    async listUploadCandidatesOlderThan({ olderThan, limit = 100 } = {}) {
+    async listUploadCandidatesOlderThan({ olderThan, afterId, limit = 100 } = {}) {
       return [...files.entries()]
-        .filter(([, entry]) => entry.uploadDate.getTime() <= olderThan.getTime())
+        .filter(([id, entry]) => {
+          if (olderThan && entry.uploadDate.getTime() >= olderThan.getTime()) {
+            return false;
+          }
+          if (afterId && String(id) <= String(afterId)) {
+            return false;
+          }
+          return true;
+        })
+        .sort(([a], [b]) => String(a).localeCompare(String(b)))
         .slice(0, limit)
         .map(([id, entry]) => ({
           _id: id,
@@ -1153,27 +1186,75 @@ describe('Library service business rules and isolation', () => {
     );
     assert.equal(storageAdapter.files.has(String(gUncertain)), true);
 
-    // Case C: Insert fails and ownership check confirms no Resource -> clean up staged GridFS binary.
+    // Case C: Ambiguous insert failure with null immediate check MUST still preserve the binary
+    // until deferred reconciliation confirms no delayed commit occurred past the ambiguity window.
     Resource.findOne = origFindOne;
-    const gConfirmedMissing = new mongoose.Types.ObjectId();
-    storageAdapter.seedFile(gConfirmedMissing, '%PDF-1.7\ncleanup');
+    const gUncertainMissing = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gUncertainMissing, '%PDF-1.7\nuncertain-null', 'application/pdf', {
+      uploadDate: new Date(Date.now() - 10 * 60 * 1000),
+    });
+    const uncertainFile = {
+      gridFsId: gUncertainMissing,
+      fileHash: 'm'.repeat(64),
+      filename: 'missing.pdf',
+      mimeType: 'application/pdf',
+      size: 16,
+    };
 
     await assert.rejects(
       () =>
         service.createResource({
-          payload: { courseId: COURSE_A1, type: 'notes', title: 'Missing Note' },
+          payload: { courseId: COURSE_A1, type: 'notes', title: 'Uncertain Missing Note' },
+          file: uncertainFile,
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      /Write concern timeout/
+    );
+    assert.equal(uncertainFile.ownershipUncertain, true);
+    assert.equal(storageAdapter.files.has(String(gUncertainMissing)), true);
+
+    // Within ambiguity grace window, reconciliation preserves both Case B and Case C.
+    const earlyRecon = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      ambiguousGraceWindowMs: 60_000,
+    });
+    assert.equal(earlyRecon.orphansCleared, 0);
+    assert.equal(storageAdapter.files.has(String(gUncertain)), true);
+    assert.equal(storageAdapter.files.has(String(gUncertainMissing)), true);
+
+    // Past ambiguity window with no committed Resource, reconciliation deletes confirmed orphans.
+    const lateRecon = await service.reconcileLibraryStorage({
+      graceWindowMs: 0,
+      ambiguousGraceWindowMs: 0,
+    });
+    assert.equal(lateRecon.orphansCleared, 2);
+    assert.equal(storageAdapter.files.has(String(gUncertain)), false);
+    assert.equal(storageAdapter.files.has(String(gUncertainMissing)), false);
+
+    // Case D: Deterministic Mongoose ValidationError (never written to MongoDB) deletes immediately.
+    const validationErr = new Error('Schema failed');
+    validationErr.name = 'ValidationError';
+    Resource.create = async () => {
+      throw validationErr;
+    };
+    const gValidationFail = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gValidationFail, '%PDF-1.7\ninvalid');
+    await assert.rejects(
+      () =>
+        service.createResource({
+          payload: { courseId: COURSE_A1, type: 'notes', title: 'Validation Failure' },
           file: {
-            gridFsId: gConfirmedMissing,
-            fileHash: 'm'.repeat(64),
-            filename: 'missing.pdf',
+            gridFsId: gValidationFail,
+            fileHash: 'x'.repeat(64),
+            filename: 'bad.pdf',
             mimeType: 'application/pdf',
             size: 16,
           },
           actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
         }),
-      /Write concern timeout/
+      (err) => err.name === 'ValidationError'
     );
-    assert.equal(storageAdapter.files.has(String(gConfirmedMissing)), false);
+    assert.equal(storageAdapter.files.has(String(gValidationFail)), false);
   });
 
   it('keeps vectorCleanupPending true until a real AI unpublish hook is registered and runs reconciliation', async () => {
@@ -1228,5 +1309,867 @@ describe('Library service business rules and isolation', () => {
     assert.equal(reconcileResult.succeeded, 1);
     assert.deepEqual(cleanedIds, [created.id]);
     assert.equal(Resource.docs[0].vectorCleanupPending, false);
+  });
+
+  it('protects active in-flight uploads from storage reconciliation even with zero grace window', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    let notifyVerifyStarted;
+    const verifyStarted = new Promise((resolve) => {
+      notifyVerifyStarted = resolve;
+    });
+    let allowVerifyFinish;
+    const verifyGate = new Promise((resolve) => {
+      allowVerifyFinish = resolve;
+    });
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          notifyVerifyStarted();
+          await verifyGate;
+          return { _id: courseId, universityId };
+        },
+      },
+    });
+
+    const agedUploadDate = new Date(Date.now() - 60 * 60 * 1000);
+    const activeFileId = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(activeFileId, '%PDF-1.7\nin-flight', 'application/pdf', {
+      uploadDate: agedUploadDate,
+    });
+
+    const createPromise = service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Slow In-Flight Upload' },
+      file: {
+        gridFsId: activeFileId,
+        fileHash: 'a'.repeat(63) + '1',
+        filename: 'inflight.pdf',
+        mimeType: 'application/pdf',
+        size: 20,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    await verifyStarted;
+    assert.equal(service.isUploadActive(activeFileId), true);
+
+    // Competing reconciler runs with graceWindowMs: 0 while createResource is still awaiting verifyCourse.
+    const duringUpload = await service.reconcileLibraryStorage({ graceWindowMs: 0, limit: 10 });
+    assert.equal(duringUpload.orphansCleared, 0);
+    assert.equal(storageAdapter.files.has(String(activeFileId)), true);
+
+    allowVerifyFinish();
+    const created = await createPromise;
+    assert.equal(created.status, 'pending');
+    assert.equal(service.isUploadActive(activeFileId), false);
+
+    // Subsequent reconciliation sees the persisted owner and still keeps the binary.
+    const afterCreate = await service.reconcileLibraryStorage({ graceWindowMs: 0, limit: 10 });
+    assert.equal(afterCreate.orphansCleared, 0);
+    assert.equal(storageAdapter.files.has(String(activeFileId)), true);
+  });
+
+  it('preserves binary when delayed Resource insert commits after an ambiguous timeout and immediate null check', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const origCreate = Resource.create.bind(Resource);
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+      },
+    });
+
+    let delayedCommitTimer;
+    Resource.create = async (input) => {
+      delayedCommitTimer = setTimeout(() => {
+        void origCreate(input);
+      }, 20);
+      throw new Error('MongoNetworkTimeoutError: socket timed out');
+    };
+
+    const gDelayed = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gDelayed, '%PDF-1.7\ndelayed-commit', 'application/pdf', {
+      uploadDate: new Date(Date.now() - 20 * 60 * 1000),
+    });
+    const stagedFile = {
+      gridFsId: gDelayed,
+      fileHash: 'b'.repeat(63) + '2',
+      filename: 'delayed.pdf',
+      mimeType: 'application/pdf',
+      size: 25,
+    };
+
+    await assert.rejects(
+      () =>
+        service.createResource({
+          payload: { courseId: COURSE_A1, type: 'notes', title: 'Delayed Commit' },
+          file: stagedFile,
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      /MongoNetworkTimeoutError/
+    );
+
+    assert.equal(stagedFile.ownershipUncertain, true);
+    assert.equal(storageAdapter.files.has(String(gDelayed)), true);
+
+    // discardStagedUpload refuses to delete uncertain binary.
+    const discardRes = await service.discardStagedUpload(stagedFile);
+    assert.equal(discardRes.deleted, false);
+    assert.equal(storageAdapter.files.has(String(gDelayed)), true);
+
+    // Delayed MongoDB write finishes committing 20ms later.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    clearTimeout(delayedCommitTimer);
+    assert.equal(Resource.docs.length, 1);
+
+    // Competing reconciliation re-verifies ownership, finds delayed owner, and keeps binary forever.
+    const recon = await service.reconcileLibraryStorage({
+      graceWindowMs: 0,
+      ambiguousGraceWindowMs: 0,
+    });
+    assert.equal(recon.orphansCleared, 0);
+    assert.equal(storageAdapter.files.has(String(gDelayed)), true);
+  });
+
+  it('snapshots vector cleanup hook configuration before awaiting so mid-flight registration does not clear pending flag', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+      },
+    });
+
+    const gid = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gid, '%PDF-1.7\nhook-race');
+    const approved = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Hook Race Resource' },
+      file: {
+        gridFsId: gid,
+        fileHash: 'c'.repeat(63) + '3',
+        filename: 'race-hook.pdf',
+        mimeType: 'application/pdf',
+        size: 20,
+      },
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+
+    const aiCleaned = [];
+    const origLoggerInfo = logger.info;
+    // Register real AI hook DURING execution of the unconfigured default placeholder hook
+    // (after the pre-call hook snapshot, before returning from unpublishResourceForModeration).
+    logger.info = (message, meta) => {
+      origLoggerInfo.call(logger, message, meta);
+      if (String(message).includes('vector-cleanup hook not configured yet')) {
+        service.registerHooks({
+          async onResourceUnpublished({ resource }) {
+            aiCleaned.push(String(resource._id));
+          },
+        });
+      }
+    };
+
+    let result;
+    try {
+      result = await service.unpublishResourceForModeration({
+        resourceId: approved.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      });
+    } finally {
+      logger.info = origLoggerInfo;
+    }
+
+    assert.equal(result.status, 'unpublished');
+    assert.equal(result.vectorCleanupStatus, 'pending_hook');
+    assert.equal(Resource.docs[0].vectorCleanupPending, true);
+    assert.equal(aiCleaned.length, 0);
+
+    // Next reconciliation invokes the newly registered real AI hook and completes cleanup.
+    const recon = await service.reconcilePendingVectorCleanups();
+    assert.equal(recon.succeeded, 1);
+    assert.deepEqual(aiCleaned, [approved.id]);
+    assert.equal(Resource.docs[0].vectorCleanupPending, false);
+  });
+
+  it('paginates orphan reconciliation via _id cursor so leading owned files never starve later orphans', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+      },
+    });
+
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+    // Use monotonic ObjectIds where leading 7 candidates are owned, 8th is orphan,
+    // 9th..10th are owned, and 11th is a second orphan.
+    const orderedIds = Array.from({ length: 11 }, (_, idx) => {
+      const suffix = idx.toString(16).padStart(4, '0');
+      return new mongoose.Types.ObjectId(`675f0000000000000001${suffix}`);
+    });
+
+    for (let i = 0; i < orderedIds.length; i += 1) {
+      const gridFsId = orderedIds[i];
+      storageAdapter.seedFile(gridFsId, `%PDF-1.7\nitem-${i}`, 'application/pdf', {
+        uploadDate: tenMinutesAgo,
+      });
+
+      const isOrphan = i === 7 || i === 10;
+      if (!isOrphan) {
+        await service.createResource({
+          payload: { courseId: COURSE_A1, type: 'notes', title: `Owned ${i}` },
+          file: {
+            gridFsId,
+            fileHash: `${i.toString(16)}`.repeat(64).slice(0, 64),
+            filename: `owned-${i}.pdf`,
+            mimeType: 'application/pdf',
+            size: 20,
+          },
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        });
+      }
+    }
+
+    // With batch limit=3 and maxOrphans=1, cursor must advance past the 7 owned candidates
+    // across 3 batches and clear the 1st orphan, returning nextCursor for continuation.
+    const firstPass = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 3,
+      maxOrphans: 1,
+    });
+    assert.equal(firstPass.orphansCleared, 1);
+    assert.equal(storageAdapter.files.has(String(orderedIds[7])), false);
+    assert.equal(storageAdapter.files.has(String(orderedIds[10])), true);
+    assert.ok(firstPass.nextCursor);
+
+    const secondPass = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 3,
+      maxOrphans: 1,
+      afterId: firstPass.nextCursor,
+    });
+    assert.equal(secondPass.orphansCleared, 1);
+    assert.equal(storageAdapter.files.has(String(orderedIds[10])), false);
+
+    // Third pass confirms cursor advances cleanly to exhaustion (`nextCursor: null`).
+    const thirdPass = secondPass.nextCursor
+      ? await service.reconcileLibraryStorage({
+          graceWindowMs: 60_000,
+          limit: 3,
+          maxOrphans: 1,
+          afterId: secondPass.nextCursor,
+        })
+      : secondPass;
+    assert.equal(thirdPass.orphansCleared, 0);
+    assert.equal(thirdPass.nextCursor, null);
+
+    for (let i = 0; i < orderedIds.length; i += 1) {
+      if (i !== 7 && i !== 10) {
+        assert.equal(storageAdapter.files.has(String(orderedIds[i])), true);
+      }
+    }
+  });
+
+  it('persists durable post-approval delivery outbox state, retries failures idempotently, and prevents duplicate hook execution', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    let shouldFailHook = true;
+    let hookInvocations = 0;
+    let releaseConcurrentHook;
+    let concurrentGate = null;
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      approvalDeliveryLockTtlMs: 5000,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+        async onResourceApproved() {
+          hookInvocations += 1;
+          if (concurrentGate) {
+            await concurrentGate;
+          }
+          if (shouldFailHook) {
+            throw new Error('AI indexing queue unavailable');
+          }
+        },
+      },
+    });
+
+    const gid = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gid, '%PDF-1.7\napproval-outbox');
+    const pending = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Outbox Delivery Note' },
+      file: {
+        gridFsId: gid,
+        fileHash: 'o'.repeat(63) + '9',
+        filename: 'outbox.pdf',
+        mimeType: 'application/pdf',
+        size: 25,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    // Approval commits even when onResourceApproved fails, leaving durable pending retry state.
+    const approved = await service.approveResourceForModeration({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(approved.status, 'approved');
+    assert.equal(hookInvocations, 1);
+    assert.equal(Resource.docs[0].approvalDeliveryPending, true);
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'pending');
+    assert.equal(Resource.docs[0].approvalDeliveryAttempts, 1);
+    assert.match(Resource.docs[0].approvalDeliveryLastError, /AI indexing queue unavailable/);
+
+    // Subsequent approve call rejects without repeating approval transition or delivery.
+    await assert.rejects(
+      () =>
+        service.approveResourceForModeration({
+          resourceId: pending.id,
+          universityId: UNIV_A,
+          actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+        }),
+      (err) => err.code === 'INVALID_RESOURCE_STATUS'
+    );
+    assert.equal(hookInvocations, 1);
+
+    // Concurrent retry + batch reconciliation while hook succeeds only executes the hook once.
+    shouldFailHook = false;
+    concurrentGate = new Promise((resolve) => {
+      releaseConcurrentHook = resolve;
+    });
+    const retryPromise = service.retryApprovalDelivery({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    const batchPromise = service.reconcilePendingApprovalDeliveries({ limit: 10 });
+    await Promise.resolve();
+    releaseConcurrentHook();
+    const [retryRes, batchRes] = await Promise.all([retryPromise, batchPromise]);
+
+    assert.equal(hookInvocations, 2);
+    assert.equal(retryRes.approvalDeliveryStatus, 'completed');
+    assert.equal(batchRes.succeeded, 0);
+    assert.equal(Resource.docs[0].approvalDeliveryPending, false);
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'completed');
+    assert.ok(Resource.docs[0].approvalDeliveredAt instanceof Date);
+
+    // Repeating retry or batch reconciliation after completion is an idempotent no-op.
+    const secondRetry = await service.retryApprovalDelivery({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(secondRetry.approvalDeliveryStatus, 'completed');
+    const secondBatch = await service.reconcilePendingApprovalDeliveries({ limit: 10 });
+    assert.equal(secondBatch.processed, 0);
+    assert.equal(hookInvocations, 2);
+  });
+
+  it('preserves durable approval when outbox claim or completion persistence fails transiently', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const origFindOneAndUpdate = Resource.findOneAndUpdate.bind(Resource);
+    let failMode = null;
+    let hookCalls = 0;
+
+    Resource.findOneAndUpdate = async (filter, update, options) => {
+      if (failMode === 'claim' && update?.$set?.approvalDeliveryState === 'delivering') {
+        throw new Error('Transient claim DB timeout');
+      }
+      if (failMode === 'complete' && update?.$set?.approvalDeliveryState === 'completed') {
+        throw new Error('Transient completion persist error');
+      }
+      return origFindOneAndUpdate(filter, update, options);
+    };
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+        async onResourceApproved() {
+          hookCalls += 1;
+        },
+      },
+    });
+
+    // Case 1: claim findOneAndUpdate fails during auto-approved upload -> createResource still succeeds.
+    failMode = 'claim';
+    const gMod = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gMod, '%PDF-1.7\nclaim-fail-upload');
+    const modCreated = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Claim Failure Upload' },
+      file: {
+        gridFsId: gMod,
+        fileHash: 'k'.repeat(63) + '1',
+        filename: 'claim-fail.pdf',
+        mimeType: 'application/pdf',
+        size: 25,
+      },
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(modCreated.status, 'approved');
+    assert.equal(hookCalls, 0);
+    assert.equal(Resource.docs[0].approvalDeliveryPending, true);
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'pending');
+
+    // Recovery after DB stabilizes succeeds without repeating approval.
+    failMode = null;
+    const recoveredBatch = await service.reconcilePendingApprovalDeliveries({ limit: 10 });
+    assert.equal(recoveredBatch.succeeded, 1);
+    assert.equal(hookCalls, 1);
+    assert.equal(Resource.docs[0].approvalDeliveryPending, false);
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'completed');
+
+    // Case 2: claim fail during approveResourceForModeration, then hook succeeds while completion DB fails.
+    const gStud = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gStud, '%PDF-1.7\ncomplete-fail-approve');
+    const studPending = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Complete Failure Approve' },
+      file: {
+        gridFsId: gStud,
+        fileHash: 'l'.repeat(63) + '2',
+        filename: 'complete-fail.pdf',
+        mimeType: 'application/pdf',
+        size: 28,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    failMode = 'claim';
+    const approved = await service.approveResourceForModeration({
+      resourceId: studPending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(approved.status, 'approved');
+    assert.equal(hookCalls, 1);
+    assert.equal(Resource.docs[1].approvalDeliveryPending, true);
+    assert.equal(Resource.docs[1].approvalDeliveryState, 'pending');
+
+    // Approval transition cannot repeat, and retry hits completion persistence error separately.
+    await assert.rejects(
+      () =>
+        service.approveResourceForModeration({
+          resourceId: studPending.id,
+          universityId: UNIV_A,
+          actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+        }),
+      (err) => err.code === 'INVALID_RESOURCE_STATUS'
+    );
+
+    failMode = 'complete';
+    const persistFailedRetry = await service.retryApprovalDelivery({
+      resourceId: studPending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(hookCalls, 2);
+    assert.equal(persistFailedRetry.approvalDeliveryStatus, 'completion_persist_failed');
+    assert.equal(Resource.docs[1].approvalDeliveryPending, true);
+    assert.equal(Resource.docs[1].approvalDeliveryState, 'pending');
+    // Hook succeeded, so approvalDeliveryLastError was NOT polluted with a hook error.
+    assert.equal(Resource.docs[1].approvalDeliveryLastError, undefined);
+
+    // Concurrent final retries converge idempotently once DB persistence succeeds.
+    failMode = null;
+    const [r1, r2] = await Promise.all([
+      service.retryApprovalDelivery({
+        resourceId: studPending.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+      service.reconcilePendingApprovalDeliveries({ limit: 10 }),
+    ]);
+    assert.equal(hookCalls, 3);
+    assert.equal(r1.approvalDeliveryStatus, 'completed');
+    assert.equal(r2.succeeded, 0);
+    assert.equal(Resource.docs[1].approvalDeliveryState, 'completed');
+  });
+
+  it('recovers stale delivering approval locks without head-of-line blocking or stealing active locks', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const deliveredIds = [];
+    let releaseSlowHook;
+    const slowHookGate = new Promise((resolve) => {
+      releaseSlowHook = resolve;
+    });
+    let pauseOnId = null;
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      approvalDeliveryLockTtlMs: 5000,
+      hooks: {
+        async onResourceApproved({ resource }) {
+          deliveredIds.push(String(resource._id));
+          if (String(resource._id) === pauseOnId) {
+            await slowHookGate;
+          }
+        },
+      },
+    });
+
+    const now = Date.now();
+    const activeLock1 = new mongoose.Types.ObjectId();
+    const activeLock2 = new mongoose.Types.ObjectId();
+    const staleLockId = new mongoose.Types.ObjectId();
+    const readyPendingId = new mongoose.Types.ObjectId();
+
+    Resource.docs.push(
+      {
+        _id: activeLock1,
+        universityId: UNIV_A,
+        courseId: COURSE_A1,
+        uploaderId: STUDENT_A,
+        type: 'notes',
+        title: 'Fresh Lock 1',
+        status: 'approved',
+        approvalDeliveryPending: true,
+        approvalDeliveryState: 'delivering',
+        approvalDeliveringAt: new Date(now - 500),
+        updatedAt: new Date(now - 10_000),
+      },
+      {
+        _id: activeLock2,
+        universityId: UNIV_A,
+        courseId: COURSE_A1,
+        uploaderId: STUDENT_A,
+        type: 'notes',
+        title: 'Fresh Lock 2',
+        status: 'approved',
+        approvalDeliveryPending: true,
+        approvalDeliveryState: 'delivering',
+        approvalDeliveringAt: new Date(now - 500),
+        updatedAt: new Date(now - 9_000),
+      },
+      {
+        _id: staleLockId,
+        universityId: UNIV_A,
+        courseId: COURSE_A1,
+        uploaderId: STUDENT_A,
+        type: 'notes',
+        title: 'Crashed Worker Lock',
+        status: 'approved',
+        approvalDeliveryPending: true,
+        approvalDeliveryState: 'delivering',
+        approvalDeliveringAt: new Date(now - 20_000),
+        approvalDeliveryAttempts: 1,
+        updatedAt: new Date(now - 8_000),
+      },
+      {
+        _id: readyPendingId,
+        universityId: UNIV_A,
+        courseId: COURSE_A1,
+        uploaderId: STUDENT_A,
+        type: 'notes',
+        title: 'Pending Behind Active Locks',
+        status: 'approved',
+        approvalDeliveryPending: true,
+        approvalDeliveryState: 'pending',
+        updatedAt: new Date(now - 7_000),
+      }
+    );
+
+    // Run concurrent reconciliation passes on limit: 2 while staleLockId is paused mid-delivery.
+    pauseOnId = String(staleLockId);
+    const workerA = service.reconcilePendingApprovalDeliveries({ limit: 2 });
+    const workerB = service.reconcilePendingApprovalDeliveries({ limit: 2 });
+    await Promise.resolve();
+    releaseSlowHook();
+
+    const [resA, resB] = await Promise.all([workerA, workerB]);
+    assert.equal(resA.succeeded + resB.succeeded, 2);
+
+    // Expired lock and pending item behind unexpired locks both ran once; unexpired locks were untouched.
+    assert.deepEqual(deliveredIds.sort(), [String(staleLockId), String(readyPendingId)].sort());
+    assert.equal(
+      Resource.docs.find((d) => String(d._id) === String(activeLock1)).approvalDeliveryState,
+      'delivering'
+    );
+    assert.equal(
+      Resource.docs.find((d) => String(d._id) === String(activeLock2)).approvalDeliveryState,
+      'delivering'
+    );
+    assert.equal(
+      Resource.docs.find((d) => String(d._id) === String(staleLockId)).approvalDeliveryState,
+      'completed'
+    );
+    assert.equal(
+      Resource.docs.find((d) => String(d._id) === String(readyPendingId)).approvalDeliveryState,
+      'completed'
+    );
+  });
+
+  it('clamps oversized reconciliation limits to 500 and pins nextCursor before transient candidate failures', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+
+    // 1. Test limit: 600 vs adapter 500-item page cap across 502 aged items (501 owned, last orphan).
+    const largeIds = Array.from(
+      { length: 502 },
+      (_, idx) =>
+        new mongoose.Types.ObjectId(`675f0000000000000002${idx.toString(16).padStart(4, '0')}`)
+    );
+    for (let i = 0; i < largeIds.length; i += 1) {
+      const id = largeIds[i];
+      storageAdapter.seedFile(id, '%PDF-1.7\ncap-item', 'application/pdf', {
+        uploadDate: tenMinutesAgo,
+      });
+      if (i < 501) {
+        Resource.docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          universityId: UNIV_A,
+          courseId: COURSE_A1,
+          uploaderId: STUDENT_A,
+          type: 'notes',
+          title: `Owned Large ${i}`,
+          status: 'approved',
+          gridFsId: id,
+          fileHash: i.toString(16).padStart(64, '0'),
+        });
+      }
+    }
+
+    const baseList = storageAdapter.listUploadCandidatesOlderThan.bind(storageAdapter);
+    const service = createLibraryService({
+      Resource,
+      storageAdapter: {
+        ...storageAdapter,
+        async listUploadCandidatesOlderThan({ olderThan, afterId, limit = 100 } = {}) {
+          return baseList({ olderThan, afterId, limit: Math.min(limit, 500) });
+        },
+      },
+    });
+
+    const cappedPass = await service.reconcileLibraryStorage({ graceWindowMs: 60_000, limit: 600 });
+    assert.equal(cappedPass.orphansCleared, 1);
+    assert.equal(cappedPass.scannedCandidates, 502);
+    assert.equal(cappedPass.nextCursor, null);
+    assert.equal(storageAdapter.files.has(String(largeIds[501])), false);
+
+    // 2. Test failed candidate -> later success in same run -> resume cleanly without skipping failed candidate.
+    const Resource2 = createMemoryResourceModel();
+    const storage2 = createMemoryStorage();
+    const seenFindOneGridFs = [];
+    const seqIds = Array.from(
+      { length: 5 },
+      (_, idx) =>
+        new mongoose.Types.ObjectId(`675f0000000000000003${idx.toString(16).padStart(4, '0')}`)
+    );
+
+    for (let i = 0; i < seqIds.length; i += 1) {
+      storage2.seedFile(seqIds[i], `%PDF-1.7\nseq-${i}`, 'application/pdf', {
+        uploadDate: tenMinutesAgo,
+      });
+      if (i === 0 || i === 1 || i === 4) {
+        Resource2.docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          universityId: UNIV_A,
+          courseId: COURSE_A1,
+          uploaderId: STUDENT_A,
+          type: 'notes',
+          title: `Owned Seq ${i}`,
+          status: 'approved',
+          gridFsId: seqIds[i],
+          fileHash: (i + 1).toString(16).padStart(64, 'a'),
+        });
+      }
+    }
+
+    const origFindOne = Resource2.findOne.bind(Resource2);
+    Resource2.findOne = async (filter) => {
+      if (filter?.gridFsId) {
+        seenFindOneGridFs.push(String(filter.gridFsId));
+      }
+      return origFindOne(filter);
+    };
+
+    const origDel2 = storage2.deleteFile.bind(storage2);
+    let failOnId2 = true;
+    storage2.deleteFile = async (id) => {
+      if (failOnId2 && String(id) === String(seqIds[2])) {
+        throw new Error('Transient delete failure on candidate 2');
+      }
+      return origDel2(id);
+    };
+
+    const service2 = createLibraryService({ Resource: Resource2, storageAdapter: storage2 });
+    const pass1 = await service2.reconcileLibraryStorage({ graceWindowMs: 60_000, limit: 10 });
+    assert.equal(pass1.failedCandidates, 1);
+    assert.equal(pass1.orphansCleared, 1); // Cleared seqIds[3] after seqIds[2] failed.
+    assert.equal(storage2.files.has(String(seqIds[2])), true);
+    assert.equal(storage2.files.has(String(seqIds[3])), false);
+    // Resumable cursor stays pinned at seqIds[1] (right before failed seqIds[2]), preserving progress past 0 and 1.
+    assert.equal(String(pass1.nextCursor), String(seqIds[1]));
+
+    seenFindOneGridFs.length = 0;
+    failOnId2 = false;
+    const pass2 = await service2.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 10,
+      afterId: pass1.nextCursor,
+    });
+    assert.equal(pass2.failedCandidates, 0);
+    assert.equal(pass2.orphansCleared, 1);
+    assert.equal(pass2.nextCursor, null);
+    assert.equal(storage2.files.has(String(seqIds[2])), false);
+    // Candidates 0 and 1 were NOT re-examined; candidate 2 WAS retried cleanly.
+    assert.equal(seenFindOneGridFs.includes(String(seqIds[0])), false);
+    assert.equal(seenFindOneGridFs.includes(String(seqIds[1])), false);
+    assert.equal(seenFindOneGridFs.includes(String(seqIds[2])), true);
+  });
+
+  it('prevents superseded stale delivery locks from overwriting newer worker state and handles non-standard rejection values', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    let releaseFirstWorker;
+    const firstWorkerGate = new Promise((resolve) => {
+      releaseFirstWorker = resolve;
+    });
+    let callNum = 0;
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      approvalDeliveryLockTtlMs: 25,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+        async onResourceApproved() {
+          callNum += 1;
+          if (callNum === 1) {
+            await firstWorkerGate;
+            return;
+          }
+          if (callNum === 2) {
+            // Worker B fails with a null-prototype object that throws on String(err) coercion.
+            const nonStandardErr = Object.create(null);
+            throw nonStandardErr;
+          }
+        },
+      },
+    });
+
+    const gid = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gid, '%PDF-1.7\nfenced-lock');
+    const pending = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Lock Fencing Resource' },
+      file: {
+        gridFsId: gid,
+        fileHash: 'f'.repeat(63) + '7',
+        filename: 'fence.pdf',
+        mimeType: 'application/pdf',
+        size: 18,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    // Approve transitions synchronously to approved, while Worker A pauses inside onResourceApproved past TTL.
+    const approvePromise = service.approveResourceForModeration({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Worker B steals the expired lock, fails with non-standard rejection, and resets state to pending cleanly.
+    const workerB = await service.retryApprovalDelivery({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(workerB.approvalDeliveryStatus, 'pending_retry');
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'pending');
+    assert.equal(Resource.docs[0].approvalDeliveryPending, true);
+    assert.equal(Resource.docs[0].approvalDeliveryLastError, 'Unknown error');
+
+    // Now Worker A wakes up and tries Step 2 completion persistence: fence rejects it without overwriting Worker B!
+    releaseFirstWorker();
+    const approved = await approvePromise;
+    assert.equal(approved.status, 'approved');
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'pending');
+    assert.equal(Resource.docs[0].approvalDeliveryPending, true);
+
+    // Worker C succeeds on next reconciliation retry.
+    const workerC = await service.reconcilePendingApprovalDeliveries({ limit: 10 });
+    assert.equal(workerC.succeeded, 1);
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'completed');
+  });
+
+  it('preserves nextCursor when maxOrphans breaks mid-way through a partial GridFS page', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const service = createLibraryService({ Resource, storageAdapter });
+    const aged = new Date(Date.now() - 10 * 60 * 1000);
+
+    const ids = Array.from(
+      { length: 3 },
+      (_, idx) =>
+        new mongoose.Types.ObjectId(`675f0000000000000004${idx.toString(16).padStart(4, '0')}`)
+    );
+    storageAdapter.seedFile(ids[0], '%PDF-1.7\nowned-0', 'application/pdf', { uploadDate: aged });
+    Resource.docs.push({
+      _id: new mongoose.Types.ObjectId(),
+      universityId: UNIV_A,
+      courseId: COURSE_A1,
+      uploaderId: STUDENT_A,
+      type: 'notes',
+      title: 'Owned Head',
+      status: 'approved',
+      gridFsId: ids[0],
+      fileHash: '9'.repeat(64),
+    });
+    storageAdapter.seedFile(ids[1], '%PDF-1.7\norphan-1', 'application/pdf', { uploadDate: aged });
+    storageAdapter.seedFile(ids[2], '%PDF-1.7\norphan-2', 'application/pdf', { uploadDate: aged });
+
+    // Page length 3 < batchLimit 10, but maxOrphans: 1 stops at ids[1], leaving ids[2] unexamined.
+    const first = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 10,
+      maxOrphans: 1,
+    });
+    assert.equal(first.orphansCleared, 1);
+    assert.equal(storageAdapter.files.has(String(ids[1])), false);
+    assert.equal(storageAdapter.files.has(String(ids[2])), true);
+    assert.equal(String(first.nextCursor), String(ids[1]));
+
+    const second = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 10,
+      maxOrphans: 1,
+      afterId: first.nextCursor,
+    });
+    assert.equal(second.orphansCleared, 1);
+    assert.equal(storageAdapter.files.has(String(ids[2])), false);
+    assert.equal(second.nextCursor, null);
   });
 });

@@ -49,7 +49,15 @@ export function createLibraryController({ service = libraryService } = {}) {
     try {
       parsed = parseLibraryRequest(libraryValidation.createResource, req);
     } catch (err) {
-      await service.discardStagedUpload(req.file);
+      req._beginStagedRollback?.();
+      try {
+        await service.discardStagedUpload(req.file);
+      } finally {
+        req._endStagedRollback?.();
+        if (typeof req._releaseStagedUploadClaim === 'function') {
+          req._releaseStagedUploadClaim();
+        }
+      }
       throw err;
     }
 
@@ -60,6 +68,9 @@ export function createLibraryController({ service = libraryService } = {}) {
     });
 
     req.libraryResourceCreated = true;
+    if (typeof req._releaseStagedUploadClaim === 'function') {
+      req._releaseStagedUploadClaim();
+    }
 
     return sendSuccess(res, { resource }, HTTP_STATUS.CREATED);
   });
@@ -105,9 +116,19 @@ export function createLibraryController({ service = libraryService } = {}) {
       res.setHeader('Content-Length', String(fileSize));
     }
 
+    let streamClosed = false;
+    let errorHandled = false;
+    const closeStreamOnce = () => {
+      if (streamClosed) {
+        return;
+      }
+      streamClosed = true;
+      closeDownloadStream(stream);
+    };
+
     const onClientClose = () => {
       if (!res.writableEnded) {
-        closeDownloadStream(stream);
+        closeStreamOnce();
       }
     };
 
@@ -115,6 +136,11 @@ export function createLibraryController({ service = libraryService } = {}) {
 
     stream.on('error', () => {
       res.removeListener('close', onClientClose);
+      closeStreamOnce();
+      if (errorHandled) {
+        return;
+      }
+      errorHandled = true;
       if (!res.headersSent) {
         res.removeHeader('Content-Type');
         res.removeHeader('Content-Disposition');
@@ -128,7 +154,9 @@ export function createLibraryController({ service = libraryService } = {}) {
         );
         return;
       }
-      res.destroy();
+      if (!res.destroyed) {
+        res.destroy();
+      }
     });
 
     stream.on('end', () => {
@@ -136,6 +164,7 @@ export function createLibraryController({ service = libraryService } = {}) {
     });
 
     stream.on('close', () => {
+      streamClosed = true;
       res.removeListener('close', onClientClose);
     });
 

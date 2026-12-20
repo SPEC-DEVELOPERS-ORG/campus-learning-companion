@@ -184,4 +184,41 @@ describe('Resource Mongoose model', () => {
     };
     await assert.rejects(() => ensureResourceIndexesReady(nonUniqueModel));
   });
+
+  it('tracks internal post-approval delivery outbox fields and hides them from JSON serialization', async () => {
+    const indexes = Resource.schema.indexes();
+    const outboxIndex = indexes.find(
+      ([fields]) =>
+        fields.status === 1 && fields.approvalDeliveryPending === 1 && fields.updatedAt === 1
+    );
+    assert.ok(
+      outboxIndex,
+      'Expected outbox index on { status: 1, approvalDeliveryPending: 1, updatedAt: 1 }'
+    );
+
+    const doc = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      type: 'notes',
+      title: 'Approved With Outbox State',
+      fileHash: VALID_HASH,
+      gridFsId: GRIDFS_ID,
+      status: RESOURCE_STATUSES.APPROVED,
+      approvalDeliveryPending: true,
+      approvalDeliveryState: 'pending',
+      approvalDeliveryAttempts: 1,
+      approvalDeliveryLastError: 'Transient AI timeout',
+      approvalDeliveringAt: new Date(),
+    });
+
+    await doc.validate();
+    const json = doc.toJSON();
+    assert.equal('approvalDeliveryPending' in json, false);
+    assert.equal('approvalDeliveryState' in json, false);
+    assert.equal('approvalDeliveredAt' in json, false);
+    assert.equal('approvalDeliveryAttempts' in json, false);
+    assert.equal('approvalDeliveryLastError' in json, false);
+    assert.equal('approvalDeliveringAt' in json, false);
+  });
 });

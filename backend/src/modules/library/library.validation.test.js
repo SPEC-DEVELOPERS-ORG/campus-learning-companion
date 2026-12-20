@@ -329,4 +329,453 @@ describe('Library validation', () => {
       (err) => err.code === 'INVALID_FILE_CONTENT'
     );
   });
+
+  it('processes OOXML chunks >32 KiB incrementally and blocks padding/cross-format bypasses', () => {
+    function buildZipBuffer(entries) {
+      const parts = [];
+      for (const [name, content] of entries) {
+        const nameBuf = Buffer.from(name, 'utf8');
+        const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+        const header = Buffer.alloc(30);
+        header.writeUInt32LE(0x04034b50, 0);
+        header.writeUInt16LE(20, 4);
+        header.writeUInt16LE(0, 6);
+        header.writeUInt16LE(0, 8);
+        header.writeUInt32LE(dataBuf.length, 18);
+        header.writeUInt32LE(dataBuf.length, 22);
+        header.writeUInt16LE(nameBuf.length, 26);
+        header.writeUInt16LE(0, 28);
+        parts.push(header, nameBuf, dataBuf);
+      }
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      parts.push(eocd);
+      return Buffer.concat(parts);
+    }
+
+    function runStream(mimeType, buffer, chunkSize) {
+      const validator = createUploadStreamValidator(mimeType);
+      for (let i = 0; i < buffer.length; i += chunkSize) {
+        validator.onChunk(buffer.subarray(i, i + chunkSize));
+      }
+      validator.onEnd();
+    }
+
+    const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    const pptxMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    const xlsxMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+    // Finding D: single incoming chunk > 32 KiB succeeds identically to small chunks
+    const largeChunkDocx = buildZipBuffer([
+      ['[Content_Types].xml', '<Types/>'],
+      ['media/cover.bin', Buffer.alloc(48 * 1024, 0x41)],
+      ['word/document.xml', '<w:document/>'],
+    ]);
+    assert.doesNotThrow(() => runStream(docxMime, largeChunkDocx, largeChunkDocx.length));
+    assert.doesNotThrow(() => runStream(docxMime, largeChunkDocx, 19));
+
+    const largeChunkPptx = buildZipBuffer([
+      ['[Content_Types].xml', '<Types/>'],
+      ['media/slide-bg.bin', Buffer.alloc(44 * 1024, 0x42)],
+      ['ppt/presentation.xml', '<p:presentation/>'],
+    ]);
+    assert.doesNotThrow(() => runStream(pptxMime, largeChunkPptx, largeChunkPptx.length));
+
+    const largeChunkXlsx = buildZipBuffer([
+      ['[Content_Types].xml', '<Types/>'],
+      ['media/calc.bin', Buffer.alloc(44 * 1024, 0x43)],
+      ['xl/workbook.xml', '<workbook/>'],
+    ]);
+    assert.doesNotThrow(() => runStream(xlsxMime, largeChunkXlsx, largeChunkXlsx.length));
+
+    // Unfinished local file header exceeding 32 KiB limit still fails cleanly
+    const oversizedHeader = Buffer.alloc(40 * 1024, 0x41);
+    oversizedHeader.writeUInt32LE(0x04034b50, 0);
+    oversizedHeader.writeUInt16LE(100, 26); // fileNameLen = 100
+    oversizedHeader.writeUInt16LE(40 * 1024, 28); // extraLen > 32 KiB
+    assert.throws(
+      () => runStream(docxMime, oversizedHeader, 8192),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Finding E: [Content_Types].xml + >256 KiB padding + ppt/presentation.xml must be rejected as DOCX
+    const paddedCrossFormat = buildZipBuffer([
+      ['[Content_Types].xml', '<Types/>'],
+      ['junk/padding.bin', Buffer.alloc(270 * 1024, 0x44)],
+      ['ppt/presentation.xml', '<p:presentation/>'],
+    ]);
+    assert.throws(
+      () => runStream(docxMime, paddedCrossFormat, 4096),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+    assert.throws(
+      () => runStream(xlsxMime, paddedCrossFormat, 64 * 1024),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Padding + [Content_Types].xml without target Office root dir is also rejected
+    const paddedGenericContentTypes = buildZipBuffer([
+      ['[Content_Types].xml', '<Types/>'],
+      ['junk/padding.bin', Buffer.alloc(270 * 1024, 0x45)],
+    ]);
+    assert.throws(
+      () => runStream(docxMime, paddedGenericContentTypes, 16 * 1024),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Valid DOCX with media before word/document.xml passes even beyond 256 KiB payload offset
+    const validLargeMediaDocx = buildZipBuffer([
+      ['[Content_Types].xml', '<Types/>'],
+      ['docProps/thumbnail.bin', Buffer.alloc(270 * 1024, 0x46)],
+      ['word/document.xml', '<w:document/>'],
+    ]);
+    assert.doesNotThrow(() => runStream(docxMime, validLargeMediaDocx, 16 * 1024));
+
+    // Plain ZIP containing a word/ folder without [Content_Types].xml is rejected
+    const nonOoxmlWordFolderZip = buildZipBuffer([['word/notes.txt', 'hello']]);
+    assert.throws(
+      () => runStream(docxMime, nonOoxmlWordFolderZip, 64),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+  });
+
+  it('follows MS-CFB FAT directory chains across fragmented non-contiguous OLE2 sectors', () => {
+    function buildFragmentedOle2({ dirEntriesSec1, dirEntriesSec5, firstDirSector = 1 }) {
+      const S = 512;
+      const buf = Buffer.alloc(7 * S, 0);
+      Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(buf, 0);
+      buf.writeUInt16LE(0x003e, 24);
+      buf.writeUInt16LE(0x0003, 26);
+      buf.writeUInt16LE(0xfffe, 28);
+      buf.writeUInt16LE(9, 30);
+      buf.writeUInt16LE(6, 32);
+      buf.writeUInt32LE(1, 44);
+      buf.writeUInt32LE(firstDirSector, 48);
+      buf.writeUInt32LE(4096, 56);
+      buf.writeUInt32LE(0xfffffffe, 60);
+      buf.writeUInt32LE(0xfffffffe, 68);
+      buf.writeUInt32LE(0, 76);
+      for (let i = 1; i < 109; i += 1) {
+        buf.writeUInt32LE(0xffffffff, 76 + i * 4);
+      }
+
+      const fatOff = 1 * S;
+      for (let i = 0; i < 128; i += 1) {
+        buf.writeUInt32LE(0xffffffff, fatOff + i * 4);
+      }
+      buf.writeUInt32LE(0xfffffffd, fatOff + 0 * 4); // FATSECT
+      buf.writeUInt32LE(5, fatOff + 1 * 4); // dir sector 1 -> sector 5
+      buf.writeUInt32LE(3, fatOff + 2 * 4); // payload sectors 2 -> 3 -> 4
+      buf.writeUInt32LE(4, fatOff + 3 * 4);
+      buf.writeUInt32LE(0xfffffffe, fatOff + 4 * 4);
+      buf.writeUInt32LE(0xfffffffe, fatOff + 5 * 4); // dir ENDOFCHAIN
+
+      const writeEntries = (sec, entries) => {
+        entries.forEach(([name, type], idx) => {
+          const off = (sec + 1) * S + idx * 128;
+          const u = Buffer.from(`${name}\0`, 'utf16le');
+          u.copy(buf, off, 0, Math.min(64, u.length));
+          buf.writeUInt16LE(u.length, off + 64);
+          buf.writeUInt8(type, off + 66);
+          buf.writeUInt8(1, off + 67);
+        });
+      };
+
+      writeEntries(1, dirEntriesSec1);
+      buf.fill(0x55, (2 + 1) * S, (5 + 1) * S); // Intermediate non-directory payload sectors
+      writeEntries(5, dirEntriesSec5);
+      return buf;
+    }
+
+    function runOle(mimeType, buffer, chunkSize) {
+      const validator = createUploadStreamValidator(mimeType);
+      for (let i = 0; i < buffer.length; i += chunkSize) {
+        validator.onChunk(buffer.subarray(i, i + chunkSize));
+      }
+      validator.onEnd();
+    }
+
+    const docMime = 'application/msword';
+    const pptMime = 'application/vnd.ms-powerpoint';
+    const xlsMime = 'application/vnd.ms-excel';
+
+    const fragDoc = buildFragmentedOle2({
+      dirEntriesSec1: [
+        ['Root Entry', 5],
+        ['\x01CompObj', 2],
+        ['1Table', 2],
+        ['\x05SummaryInformation', 2],
+      ],
+      dirEntriesSec5: [['WordDocument', 2]],
+    });
+    const fragPpt = buildFragmentedOle2({
+      dirEntriesSec1: [
+        ['Root Entry', 5],
+        ['\x01CompObj', 2],
+        ['Current User', 2],
+        ['Pictures', 2],
+      ],
+      dirEntriesSec5: [['PowerPoint Document', 2]],
+    });
+    const fragXls = buildFragmentedOle2({
+      dirEntriesSec1: [
+        ['Root Entry', 5],
+        ['\x01CompObj', 2],
+        ['\x05SummaryInformation', 2],
+        ['\x05DocumentSummaryInformation', 2],
+      ],
+      dirEntriesSec5: [['Workbook', 2]],
+    });
+
+    for (const chunkSize of [13, 64, 512, 4096]) {
+      assert.doesNotThrow(() => runOle(docMime, fragDoc, chunkSize));
+      assert.doesNotThrow(() => runOle(pptMime, fragPpt, chunkSize));
+      assert.doesNotThrow(() => runOle(xlsMime, fragXls, chunkSize));
+    }
+
+    // Fragmented cross-format spoof (PowerPoint Document in chained sector 5 uploaded as .doc) rejects
+    assert.throws(
+      () => runOle(docMime, fragPpt, 64),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+    assert.throws(
+      () => runOle(xlsMime, fragDoc, 128),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+  });
+
+  it('rejects trailing forbidden OOXML entries and encrypted OOXML packages consistently', () => {
+    function buildZipBuffer(entries) {
+      const parts = [];
+      for (const [name, content, flags = 0] of entries) {
+        const nameBuf = Buffer.from(name, 'utf8');
+        const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+        const header = Buffer.alloc(30);
+        header.writeUInt32LE(0x04034b50, 0);
+        header.writeUInt16LE(20, 4);
+        header.writeUInt16LE(flags, 6);
+        header.writeUInt16LE(0, 8);
+        header.writeUInt32LE(flags & 0x0008 ? 0 : dataBuf.length, 18);
+        header.writeUInt32LE(flags & 0x0008 ? 0 : dataBuf.length, 22);
+        header.writeUInt16LE(nameBuf.length, 26);
+        header.writeUInt16LE(0, 28);
+        parts.push(header, nameBuf, dataBuf);
+        if (flags & 0x0008) {
+          const dd = Buffer.alloc(16);
+          dd.writeUInt32LE(0x08074b50, 0);
+          dd.writeUInt32LE(0, 4);
+          dd.writeUInt32LE(dataBuf.length, 8);
+          dd.writeUInt32LE(dataBuf.length, 12);
+          parts.push(dd);
+        }
+      }
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0);
+      parts.push(cd);
+      return Buffer.concat(parts);
+    }
+
+    function runStream(mimeType, buffer, chunkSize = 37) {
+      const validator = createUploadStreamValidator(mimeType);
+      for (let i = 0; i < buffer.length; i += chunkSize) {
+        validator.onChunk(buffer.subarray(i, i + chunkSize));
+      }
+      validator.onEnd();
+    }
+
+    const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    const pptxMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    const xlsxMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+    // Trailing forbidden entry placed AFTER both [Content_Types].xml and word/document.xml
+    const trailingForbiddenDocx = buildZipBuffer([
+      ['[Content_Types].xml', '<Types/>'],
+      ['word/document.xml', '<w:document/>'],
+      ['ppt/presentation.xml', '<p:presentation/>'],
+    ]);
+    assert.throws(
+      () => runStream(docxMime, trailingForbiddenDocx, 17),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Valid large .docx exceeding 512 entries once positive proof exists still passes in bounded work
+    const manyEntries = [
+      ['[Content_Types].xml', '<Types/>'],
+      ['word/document.xml', '<w:document/>'],
+    ];
+    for (let i = 0; i < 550; i += 1) {
+      manyEntries.push([`word/media/img-${i}.bin`, 'x']);
+    }
+    const largeValidDocx = buildZipBuffer(manyEntries);
+    assert.doesNotThrow(() => runStream(docxMime, largeValidDocx, 1024));
+
+    // OOXML bit-3 (0x0008) data descriptor fixtures: valid multi-chunk split across PK\x03\x04
+    const dataDescDocx = buildZipBuffer([
+      ['[Content_Types].xml', '<Types></Types>', 0x0008],
+      ['word/document.xml', '<w:document>notes</w:document>', 0x0008],
+      ['word/media/chart.bin', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0]), 0x0008],
+    ]);
+    assert.doesNotThrow(() => runStream(docxMime, dataDescDocx, 7));
+
+    // Malformed / cross-format bit-3 data descriptor ZIP rejects cleanly
+    const badDataDescZip = buildZipBuffer([
+      ['[Content_Types].xml', '<Types></Types>', 0x0008],
+      ['ppt/presentation.xml', '<p:presentation/>', 0x0008],
+    ]);
+    assert.throws(
+      () => runStream(docxMime, badDataDescZip, 11),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Encrypted OOXML: standard MS-OFFCRYPTO OLE2 container rejected at header inspection
+    const oleEncryptedHeader = Buffer.alloc(64);
+    Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(oleEncryptedHeader, 0);
+    for (const mime of [docxMime, pptxMime, xlsxMime]) {
+      assert.throws(
+        () => inspectUploadedFileHeader(mime, oleEncryptedHeader),
+        (err) => err.code === 'INVALID_FILE_CONTENT'
+      );
+    }
+
+    // Encrypted OOXML entries wrapped in ZIP are also rejected explicitly
+    const zipEncrypted = buildZipBuffer([
+      ['EncryptionInfo', 'enc-info'],
+      ['EncryptedPackage', 'cipher-bytes'],
+      ['[Content_Types].xml', '<Types/>'],
+      ['word/document.xml', '<w:document/>'],
+    ]);
+    assert.throws(
+      () => runStream(docxMime, zipEncrypted, 13),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+  });
+
+  it('supports MS-CFB continuation DIFAT sectors and documents single-pass FAT/directory ordering', () => {
+    const S = 512;
+    const totalSectors = 14010; // >7.1 MiB -> requires continuation DIFAT for FAT[109] (sectors 13952..14079)
+    const buf = Buffer.alloc((totalSectors + 1) * S, 0);
+    Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(buf, 0);
+    buf.writeUInt16LE(0x003e, 24);
+    buf.writeUInt16LE(0x0003, 26);
+    buf.writeUInt16LE(0xfffe, 28);
+    buf.writeUInt16LE(9, 30);
+    buf.writeUInt16LE(6, 32);
+    buf.writeUInt32LE(110, 44); // numFatSectors = 110 (> 109 header slots)
+    buf.writeUInt32LE(2, 48); // firstDirSector = 2 (chaining via FAT[0] -> 14000, then FAT[109] -> 14005)
+    buf.writeUInt32LE(4096, 56);
+    buf.writeUInt32LE(0xfffffffe, 60);
+    buf.writeUInt32LE(0, 68); // firstDifatSector = 0
+    buf.writeUInt32LE(1, 72); // numDifatSectors = 1
+    buf.writeUInt32LE(1, 76); // header DIFAT[0] = physical sector 1 (FAT[0])
+    for (let i = 1; i < 109; i += 1) {
+      buf.writeUInt32LE(0xffffffff, 76 + i * 4);
+    }
+
+    // Continuation DIFAT sector at physical sector 0: entry 0 = FAT[109] at physical sector 3; tail = ENDOFCHAIN
+    const difat0Off = (0 + 1) * S;
+    buf.fill(0xff, difat0Off, difat0Off + S);
+    buf.writeUInt32LE(3, difat0Off + 0 * 4); // FAT[109] = physical sector 3
+    buf.writeUInt32LE(0xfffffffe, difat0Off + 127 * 4);
+
+    // FAT[0] at physical sector 1: directory sector 2 -> 14000 (covered by FAT[109])
+    const fat0Off = (1 + 1) * S;
+    buf.fill(0xff, fat0Off, fat0Off + S);
+    buf.writeUInt32LE(14000, fat0Off + 2 * 4);
+
+    // FAT[109] at physical sector 3 (covers sectors 13952..14079): slot (14000 - 13952 = 48) -> 14005 -> ENDOFCHAIN
+    const fat109Off = (3 + 1) * S;
+    buf.fill(0xff, fat109Off, fat109Off + S);
+    buf.writeUInt32LE(14005, fat109Off + (14000 - 13952) * 4);
+    buf.writeUInt32LE(0xfffffffe, fat109Off + (14005 - 13952) * 4);
+
+    const writeDirEntries = (sec, entries) => {
+      entries.forEach(([name, type], idx) => {
+        const off = (sec + 1) * S + idx * 128;
+        const u = Buffer.from(`${name}\0`, 'utf16le');
+        u.copy(buf, off, 0, Math.min(64, u.length));
+        buf.writeUInt16LE(u.length, off + 64);
+        buf.writeUInt8(type, off + 66);
+        buf.writeUInt8(1, off + 67);
+      });
+    };
+
+    writeDirEntries(2, [['Root Entry', 5]]);
+    writeDirEntries(14000, [['1Table', 2]]);
+    writeDirEntries(14005, [['WordDocument', 2]]);
+
+    const runOle = (mime, data, chunkSize = 64 * 1024) => {
+      const validator = createUploadStreamValidator(mime);
+      for (let i = 0; i < data.length; i += chunkSize) {
+        validator.onChunk(data.subarray(i, i + chunkSize));
+      }
+      validator.onEnd();
+    };
+
+    const docMime = 'application/msword';
+    const pptMime = 'application/vnd.ms-powerpoint';
+    assert.doesNotThrow(() => runOle(docMime, buf, 64 * 1024));
+    assert.throws(
+      () => runOle(pptMime, buf, 64 * 1024),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Cyclic continuation DIFAT sector without WordDocument rejects without infinite loop
+    const cyclic = Buffer.alloc(4 * S, 0);
+    buf.subarray(0, 512).copy(cyclic, 0);
+    cyclic.writeUInt32LE(2, 72); // numDifatSectors = 2
+    cyclic.writeUInt32LE(2, 48); // firstDirSector = 2
+    writeDirEntries(2, [['Root Entry', 5]]);
+    cyclic.writeUInt32LE(0, (0 + 1) * S + 127 * 4); // DIFAT sector 0 points back to itself (cycle)
+    assert.throws(
+      () => runOle(docMime, cyclic, 512),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Ordering constraint: Dir0 before FAT0 followed by Dir1 after FAT0 passes;
+    // Dir1 physically before FAT0 cannot be revisited in bounded single-pass streaming and rejects.
+    const makeOrderedOle = ({ dir0, dir1, fat0 }) => {
+      const small = Buffer.alloc(5 * S, 0);
+      Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(small, 0);
+      small.writeUInt16LE(0x003e, 24);
+      small.writeUInt16LE(0x0003, 26);
+      small.writeUInt16LE(0xfffe, 28);
+      small.writeUInt16LE(9, 30);
+      small.writeUInt16LE(6, 32);
+      small.writeUInt32LE(1, 44);
+      small.writeUInt32LE(dir0, 48);
+      small.writeUInt32LE(4096, 56);
+      small.writeUInt32LE(0xfffffffe, 60);
+      small.writeUInt32LE(0xfffffffe, 68);
+      small.writeUInt32LE(fat0, 76);
+      for (let i = 1; i < 109; i += 1) small.writeUInt32LE(0xffffffff, 76 + i * 4);
+
+      const writeSmallDir = (sec, entries) => {
+        entries.forEach(([name, type], idx) => {
+          const off = (sec + 1) * S + idx * 128;
+          const u = Buffer.from(`${name}\0`, 'utf16le');
+          u.copy(small, off, 0, Math.min(64, u.length));
+          small.writeUInt16LE(u.length, off + 64);
+          small.writeUInt8(type, off + 66);
+          small.writeUInt8(1, off + 67);
+        });
+      };
+
+      const fatOff = (fat0 + 1) * S;
+      small.fill(0xff, fatOff, fatOff + S);
+      small.writeUInt32LE(dir1, fatOff + dir0 * 4);
+      small.writeUInt32LE(0xfffffffe, fatOff + dir1 * 4);
+      writeSmallDir(dir0, [['Root Entry', 5]]);
+      writeSmallDir(dir1, [['WordDocument', 2]]);
+      return small;
+    };
+
+    const dir0BeforeFatDir1After = makeOrderedOle({ dir0: 0, fat0: 1, dir1: 3 });
+    assert.doesNotThrow(() => runOle(docMime, dir0BeforeFatDir1After, 64));
+
+    const dir1BeforeFat = makeOrderedOle({ dir0: 0, dir1: 1, fat0: 3 });
+    assert.throws(
+      () => runOle(docMime, dir1BeforeFat, 64),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+  });
 });
