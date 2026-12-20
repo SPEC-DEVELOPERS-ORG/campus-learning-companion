@@ -173,9 +173,10 @@ function createUploadMiddleware({ storage, maxFileSizeBytes }) {
  * Create the Library module Express router (`/api/v1/library`).
  */
 export function createLibraryRouter(deps = {}) {
-  const service = deps.service || libraryService;
+  const hasExplicitService = Object.prototype.hasOwnProperty.call(deps, 'service');
+  const service = hasExplicitService ? deps.service : libraryService;
   const storage = deps.storageAdapter || storageAdapter;
-  const controller = deps.controller || createLibraryController({ service });
+  const controller = deps.controller || (service ? createLibraryController({ service }) : null);
   const auth = deps.authMiddleware || authMiddleware;
   const universityScope = deps.universityScopeMiddleware || universityScopeMiddleware;
   const validateRequest = deps.validate || validate;
@@ -193,6 +194,13 @@ export function createLibraryRouter(deps = {}) {
   const router = Router();
 
   router.use(auth, universityScope, ensureAuthenticatedContext);
+
+  if (!service) {
+    router.use((_req, _res, next) => {
+      next(new AppError('Library service is currently unavailable', 503, 'INTEGRATION_NOT_READY'));
+    });
+    return router;
+  }
 
   // POST /api/v1/library/resources (multipart document/image upload or JSON video URL)
   router.post(
