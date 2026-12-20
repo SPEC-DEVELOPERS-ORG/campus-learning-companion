@@ -108,7 +108,7 @@ Most of this work is already completed in the Architecture and System Design doc
 - [x] **P0** Identify the target users (Student, Moderator, Admin).
 - [x] **P0** Define functional and non-functional requirements.
 - [x] **P0** Define constraints (JS only, modular monolith, MongoDB, etc.).
-- [ ] **P1** Finalize remaining open questions (AI limits, providers, activityLogs, Admin moderation scope).
+- [ ] **P1** Finalize remaining open questions (AI limits, providers).
 - [ ] **P1** Confirm seed data plan for Software Engineering – Jimma University.
 
 ---
@@ -151,7 +151,7 @@ Already largely completed. Remaining actions:
 - [x] **P0** Choose modular monolith architecture.
 - [x] **P0** Select technology stack.
 - [x] **P0** Define module boundaries and communication.
-- [x] **P0** Design data model (16 collections + proposed activityLogs).
+- [x] **P0** Design data model (17 collections, including required `activityLogs`).
 - [ ] **P0** Finalize OpenAPI skeleton for core endpoints.
 - [ ] **P1** Confirm external providers (email, AI, vector DB) or keep as TBD adapters.
 - [ ] **P1** Record any remaining technical decisions in the Architecture document.
@@ -163,11 +163,11 @@ Already largely completed. Remaining actions:
 **Owner:** Wezir.M  
 **Contributors:** Fuad.S, Abdulhamid.J
 
-- [ ] **P0** Implement all Mongoose schemas for the 16 approved collections.
+- [ ] **P0** Implement all Mongoose schemas for the 17 approved collections (including `activityLogs` per DEC-14).
 - [ ] **P0** Add critical compound unique indexes (universityId + hash, requestId + userId, etc.).
 - [ ] **P0** Define shared validation helpers and error types.
 - [ ] **P0** Define standard API response and error envelope.
-- [ ] **P1** Decide on activityLogs collection (Proposed → Confirmed or rejected).
+- [x] **P0** Confirm `activityLogs` as the required 17th MVP collection (locked decision DEC-14).
 - [ ] **P1** Prepare seed script for Jimma University Software Engineering.
 
 ---
@@ -210,7 +210,7 @@ Already largely completed. Remaining actions:
 - [ ] **P0** Approve / Reject / Unpublish actions.
 - [ ] **P0** Report handling.
 - [ ] **P0** University-scoped moderator permissions.
-- [ ] **P1** Audit trail recording (activityLogs if approved).
+- [ ] **P0** Audit trail recording in the required `activityLogs` collection for moderation decisions, important admin actions and security events.
 
 ### Module 5 — Request Center
 **Owner:** Wezir.M
@@ -331,7 +331,7 @@ Already largely completed. Remaining actions:
 
 - [ ] **P1** Structured logging with request IDs.
 - [ ] **P1** Basic uptime monitoring and downtime alerts.
-- [ ] **P1** Business audit trail (if activityLogs approved).
+- [ ] **P0** Business audit trail in the required `activityLogs` collection covering moderation decisions, important admin actions and security events.
 - [ ] **P2** Deeper metrics after pilot usage is known.
 
 ---
