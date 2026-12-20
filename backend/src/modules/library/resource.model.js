@@ -107,6 +107,31 @@ const resourceSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    // Internal outbox-style delivery state for post-approval hooks (AI indexing / Request fulfillment).
+    approvalDeliveryPending: {
+      type: Boolean,
+      default: false,
+    },
+    approvalDeliveryState: {
+      type: String,
+      enum: ['not_applicable', 'pending', 'delivering', 'completed'],
+      default: 'not_applicable',
+    },
+    approvalDeliveredAt: {
+      type: Date,
+    },
+    approvalDeliveryAttempts: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    approvalDeliveryLastError: {
+      type: String,
+      maxlength: 500,
+    },
+    approvalDeliveringAt: {
+      type: Date,
+    },
   },
   {
     timestamps: true,
@@ -169,12 +194,21 @@ resourceSchema.index({ universityId: 1, status: 1, courseId: 1 });
 // Search/filtering by type, examYear, and chronological sort within a university.
 resourceSchema.index({ universityId: 1, status: 1, type: 1, examYear: 1, createdAt: -1 });
 
+// Outbox query index for retrying durable post-approval deliveries without full collection scans.
+resourceSchema.index({ status: 1, approvalDeliveryPending: 1, updatedAt: 1 });
+
 resourceSchema.set('toJSON', {
   transform(_doc, ret) {
     ret.id = String(ret._id);
     delete ret._id;
     delete ret.__v;
     delete ret.vectorCleanupPending;
+    delete ret.approvalDeliveryPending;
+    delete ret.approvalDeliveryState;
+    delete ret.approvalDeliveredAt;
+    delete ret.approvalDeliveryAttempts;
+    delete ret.approvalDeliveryLastError;
+    delete ret.approvalDeliveringAt;
     return ret;
   },
 });

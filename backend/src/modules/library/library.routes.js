@@ -28,7 +28,41 @@ export function ensureAuthenticatedContext(req, _res, next) {
   }
 }
 
-function createStreamingGridFsStorage({ storage, maxFileSizeBytes }) {
+function registerResponseClaimCleanup(res, req, releaseFn) {
+  if (!res || typeof res.once !== 'function') {
+    return () => {};
+  }
+
+  const onFinish = () => {
+    if (typeof res.removeListener === 'function') {
+      res.removeListener('close', onClose);
+    }
+    releaseFn();
+  };
+
+  const onClose = () => {
+    if (typeof res.removeListener === 'function') {
+      res.removeListener('finish', onFinish);
+    }
+    if ((req?._stagedRollbackInFlight || 0) > 0) {
+      req._releaseClaimWhenRollbackEnds = releaseFn;
+      return;
+    }
+    releaseFn();
+  };
+
+  res.once('finish', onFinish);
+  res.once('close', onClose);
+
+  return () => {
+    if (typeof res.removeListener === 'function') {
+      res.removeListener('finish', onFinish);
+      res.removeListener('close', onClose);
+    }
+  };
+}
+
+function createStreamingGridFsStorage({ storage, maxFileSizeBytes, service }) {
   return {
     _handleFile(req, file, cb) {
       let validatedMime;
@@ -46,6 +80,19 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes }) {
       }
 
       const abortController = new AbortController();
+      let uploadGridFsId = null;
+      let claimToken = null;
+      let claimReleased = false;
+
+      const releaseStagedClaim = () => {
+        if (claimReleased) {
+          return;
+        }
+        claimReleased = true;
+        if (uploadGridFsId && claimToken && typeof service?.releaseActiveUpload === 'function') {
+          service.releaseActiveUpload(uploadGridFsId, claimToken);
+        }
+      };
 
       const onRequestAbort = () => {
         if (!abortController.signal.aborted) {
@@ -77,25 +124,82 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes }) {
           maxBytes: maxFileSizeBytes,
           inspectHeader: (headerBuffer) => inspectUploadedFileHeader(validatedMime, headerBuffer),
           createStreamValidator: () => createUploadStreamValidator(validatedMime),
+          onStreamOpen(gridFsId) {
+            uploadGridFsId = gridFsId;
+            if (typeof service?.registerActiveUpload === 'function') {
+              claimToken = service.registerActiveUpload(gridFsId);
+            }
+          },
           signal: abortController.signal,
         })
-        .then((storedInfo) => cb(null, storedInfo))
-        .catch((err) => cb(err))
+        .then((storedInfo) => {
+          req._stagedRollbackInFlight = 0;
+          req._beginStagedRollback = () => {
+            req._stagedRollbackInFlight += 1;
+          };
+          const detachResponseCleanup = registerResponseClaimCleanup(
+            req.res,
+            req,
+            releaseStagedClaim
+          );
+          req._endStagedRollback = () => {
+            req._stagedRollbackInFlight = Math.max(0, req._stagedRollbackInFlight - 1);
+            if (
+              req._stagedRollbackInFlight === 0 &&
+              typeof req._releaseClaimWhenRollbackEnds === 'function'
+            ) {
+              const deferred = req._releaseClaimWhenRollbackEnds;
+              req._releaseClaimWhenRollbackEnds = null;
+              detachResponseCleanup();
+              deferred();
+            }
+          };
+          req._releaseStagedUploadClaim = () => {
+            if ((req._stagedRollbackInFlight || 0) > 0) {
+              req._releaseClaimWhenRollbackEnds = releaseStagedClaim;
+              return;
+            }
+            detachResponseCleanup();
+            releaseStagedClaim();
+          };
+          cb(null, storedInfo);
+        })
+        .catch((err) => {
+          releaseStagedClaim();
+          cb(err);
+        })
         .finally(() => {
           req.removeListener('aborted', onRequestAbort);
           req.removeListener('close', onRequestClose);
         });
     },
 
-    _removeFile(_req, file, cb) {
-      if (!file?.gridFsId) {
-        cb(null);
+    _removeFile(req, file, cb) {
+      const finalize = (err) => {
+        if (typeof req?._endStagedRollback === 'function') {
+          req._endStagedRollback();
+        }
+        if (typeof req?._releaseStagedUploadClaim === 'function') {
+          req._releaseStagedUploadClaim();
+        }
+        cb(err || null);
+      };
+
+      if (!file?.gridFsId || file.ownedByResource || file.ownershipUncertain) {
+        finalize(null);
         return;
       }
-      storage
-        .deleteFile(file.gridFsId)
-        .then(() => cb(null))
-        .catch((err) => cb(err));
+
+      if (typeof service?.discardStagedUpload === 'function') {
+        req?._beginStagedRollback?.();
+        service
+          .discardStagedUpload(file)
+          .then(() => finalize(null))
+          .catch((err) => finalize(err));
+        return;
+      }
+
+      finalize(null);
     },
   };
 }
@@ -127,11 +231,11 @@ function mapMulterError(err, maxFileSizeBytes) {
   }
 }
 
-function createUploadMiddleware({ storage, maxFileSizeBytes }) {
+function createUploadMiddleware({ storage, maxFileSizeBytes, service }) {
   // Busboy emits 'limit' when `fileSize === limit`, so configure `maxFileSizeBytes + 1`
   // so files equal to `maxFileSizeBytes` remain allowed and `maxFileSizeBytes + 1` is rejected.
   const uploader = multer({
-    storage: createStreamingGridFsStorage({ storage, maxFileSizeBytes }),
+    storage: createStreamingGridFsStorage({ storage, maxFileSizeBytes, service }),
     limits: {
       fileSize: maxFileSizeBytes + 1,
       files: 1,
@@ -182,11 +286,27 @@ export function createLibraryRouter(deps = {}) {
   const validateRequest = deps.validate || validate;
   const maxFileSizeBytes = deps.maxFileSizeBytes || DEFAULT_MAX_FILE_SIZE_BYTES;
 
-  const uploadMiddleware = createUploadMiddleware({ storage, maxFileSizeBytes });
+  const uploadMiddleware = createUploadMiddleware({ storage, maxFileSizeBytes, service });
 
   const cleanupUploadedFileOnError = async (err, req, _res, next) => {
-    if (!req.libraryResourceCreated && req.file?.gridFsId) {
-      await storage.deleteFile(req.file.gridFsId).catch(() => {});
+    const hasPendingFile = !req.libraryResourceCreated && Boolean(req.file?.gridFsId);
+    const hasRollbackService = hasPendingFile && typeof service?.discardStagedUpload === 'function';
+    if (hasRollbackService) {
+      req._beginStagedRollback?.();
+    }
+    try {
+      if (hasRollbackService) {
+        await service.discardStagedUpload(req.file);
+      }
+    } catch {
+      // Never delete files with uncertain ownership or mask the original error.
+    } finally {
+      if (hasRollbackService) {
+        req._endStagedRollback?.();
+      }
+      if (typeof req._releaseStagedUploadClaim === 'function') {
+        req._releaseStagedUploadClaim();
+      }
     }
     next(err);
   };

@@ -53,10 +53,13 @@ function hasForbiddenLeadingMagic(buffer) {
 
 const MAX_OOXML_HEADER_BYTES = 256 * 1024;
 const MAX_OOXML_BUFFER_BYTES = 32 * 1024;
-const MAX_OOXML_ENTRIES = 128;
+const MAX_OOXML_ENTRIES = 512;
 const OLE2_HEADER_SIZE = 512;
-const MAX_OLE2_DIR_SCAN_BYTES = 16 * 1024;
-const MAX_OLE2_SKIP_BYTES = 4 * 1024 * 1024;
+const MAX_OLE2_FAT_CACHE_BYTES = 256 * 1024;
+const MAX_OLE2_DIR_SECTORS = 64;
+const MAX_OLE2_DIFAT_SECTORS = 32;
+const MAX_OLE2_REGULAR_SECTOR = 0xfffffffa;
+const MAX_OLE2_SKIP_BYTES = 32 * 1024 * 1024;
 
 const OOXML_PACKAGE_RULES = Object.freeze({
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': {
@@ -98,23 +101,26 @@ function invalidFileContentError() {
 
 /**
  * Bounded streaming OOXML package inspector (`.docx`, `.pptx`, `.xlsx`).
- * Walks ZIP local file headers (`PK\x03\x04`) without extracting or decompressing
- * untrusted archive entries, rejecting generic ZIPs and cross-format Office renames.
+ * Processes arbitrarily sized incoming chunks incrementally, bounds only unfinished
+ * header buffering (`MAX_OOXML_BUFFER_BYTES`) and total parsed header metadata
+ * (`MAX_OOXML_HEADER_BYTES`), scans trailing deterministic headers for forbidden
+ * cross-format or encrypted-OOXML entries, and requires positive `[Content_Types].xml`
+ * plus the expected format-specific directory without decompression.
  */
 export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
   const zipSig = Buffer.from(ZIP_MAGIC);
   let buffer = Buffer.alloc(0);
   let skipRemaining = 0;
   let dataDescriptorMode = false;
-  let totalBytes = 0;
+  let metadataBytes = 0;
   let entryCount = 0;
   let hasContentTypes = false;
   let hasExpectedDir = false;
-  let validated = false;
+  let scanCompleted = false;
 
   return {
     onChunk(chunk) {
-      if (validated) {
+      if (scanCompleted) {
         return;
       }
 
@@ -122,8 +128,6 @@ export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
       if (buf.length === 0) {
         return;
       }
-
-      totalBytes += buf.length;
 
       if (skipRemaining > 0) {
         if (buf.length <= skipRemaining) {
@@ -134,20 +138,9 @@ export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
         skipRemaining = 0;
       }
 
-      if (totalBytes > MAX_OOXML_HEADER_BYTES && !hasContentTypes) {
-        throw invalidFileContentError();
-      }
-      if (totalBytes > MAX_OOXML_HEADER_BYTES && hasContentTypes) {
-        buffer = Buffer.alloc(0);
-        return;
-      }
-
       buffer = buffer.length > 0 ? Buffer.concat([buffer, buf]) : buf;
-      if (buffer.length > MAX_OOXML_BUFFER_BYTES && !dataDescriptorMode) {
-        throw invalidFileContentError();
-      }
 
-      while (!validated && entryCount < MAX_OOXML_ENTRIES) {
+      while (!scanCompleted) {
         if (dataDescriptorMode) {
           const nextSigIdx = buffer.indexOf(zipSig);
           if (nextSigIdx === -1) {
@@ -168,7 +161,19 @@ export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
           if (entryCount === 0) {
             throw invalidFileContentError();
           }
+          // Reached central directory (`PK\x01\x02`) or trailing records.
+          scanCompleted = true;
+          buffer = Buffer.alloc(0);
           break;
+        }
+
+        if (entryCount >= MAX_OOXML_ENTRIES) {
+          if (hasExpectedDir && hasContentTypes) {
+            scanCompleted = true;
+            buffer = Buffer.alloc(0);
+            return;
+          }
+          throw invalidFileContentError();
         }
 
         const flags = buffer.readUInt16LE(6);
@@ -188,10 +193,24 @@ export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
           break;
         }
 
+        metadataBytes += headerTotalSize;
+        if (metadataBytes > MAX_OOXML_HEADER_BYTES) {
+          if (hasExpectedDir && hasContentTypes) {
+            scanCompleted = true;
+            buffer = Buffer.alloc(0);
+            return;
+          }
+          throw invalidFileContentError();
+        }
+
         const entryName = buffer.subarray(30, 30 + fileNameLen).toString('utf8');
         entryCount += 1;
 
-        if (forbiddenDirs.some((dir) => entryName.startsWith(dir))) {
+        if (
+          entryName === 'EncryptionInfo' ||
+          entryName === 'EncryptedPackage' ||
+          forbiddenDirs.some((dir) => entryName.startsWith(dir))
+        ) {
           throw invalidFileContentError();
         }
         if (entryName === '[Content_Types].xml') {
@@ -199,13 +218,17 @@ export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
         }
         if (entryName.startsWith(expectedDir)) {
           hasExpectedDir = true;
-          validated = true;
-          buffer = Buffer.alloc(0);
-          return;
         }
 
         const remaining = buffer.subarray(headerTotalSize);
         if (flags & 0x0008) {
+          if (hasExpectedDir && hasContentTypes) {
+            // Once positive proof is established, stop before fuzzy byte-scanning
+            // bit-3 streams so compressed payloads containing `PK\x03\x04` do not false-fail.
+            scanCompleted = true;
+            buffer = Buffer.alloc(0);
+            return;
+          }
           dataDescriptorMode = true;
           buffer = remaining;
         } else if (remaining.length >= compressedSize) {
@@ -216,18 +239,14 @@ export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
           break;
         }
       }
+
+      if (!scanCompleted && !dataDescriptorMode && buffer.length > MAX_OOXML_BUFFER_BYTES) {
+        throw invalidFileContentError();
+      }
     },
 
     onEnd() {
-      if (validated) {
-        return;
-      }
-      if (entryCount === 0) {
-        throw invalidFileContentError();
-      }
-      // Require the format-specific root directory unless we hit the bounded
-      // header scan cap after already confirming an OOXML `[Content_Types].xml`.
-      if (!hasExpectedDir && !(hasContentTypes && totalBytes > MAX_OOXML_HEADER_BYTES)) {
+      if (entryCount === 0 || !hasExpectedDir || !hasContentTypes) {
         throw invalidFileContentError();
       }
     },
@@ -236,23 +255,78 @@ export function createOoxmlStreamValidator({ expectedDir, forbiddenDirs }) {
 
 /**
  * Bounded streaming OLE2 Compound File Binary inspector (`.doc`, `.ppt`, `.xls`).
- * Validates OLE2 header metadata, skips directly to the directory sector without buffering
- * intermediate payloads, and verifies expected Office stream entries.
+ * Parses the MS-CFB header and bounded DIFAT (header + continuation DIFAT sectors)
+ * and FAT sectors, then follows the directory FAT chain across fragmented sectors
+ * without buffering arbitrary intermediate payloads.
  */
 export function createOle2StreamValidator({ expectedStreams, forbiddenStreams }) {
   let headerBuf = Buffer.alloc(0);
   let headerParsed = false;
   let streamOffset = 0;
-  let dirStartOffset = 0;
-  let dirEndOffset = 0;
-  let dirBuf = Buffer.alloc(0);
+  let sectorSize = 512;
+  let entriesPerFatSector = 128;
+
+  const wantedDifatSectors = new Map(); // physicalSector -> difatOrdinal
+  const visitedDifatSectors = new Set();
+  const wantedFatSectors = new Map(); // physicalSector -> fatOrdinal
+  const fatSectors = new Map(); // fatOrdinal -> Buffer
+  const wantedDirSectors = new Set();
+  const visitedDirSectors = new Set();
+  let remainingDifatLimit = 0;
+  let dirChainTail = null;
+  let maxWantedDirSector = -1;
+  let maxCachedFatSectors = 0;
+
+  let activeSectorIdx = -1;
+  let activeSectorBuf = Buffer.alloc(0);
   let validated = false;
 
-  function inspectDirectoryEntries() {
-    while (dirBuf.length >= 128) {
-      const entry = dirBuf.subarray(0, 128);
-      dirBuf = dirBuf.subarray(128);
+  function recomputeMaxDirSector() {
+    let max = -1;
+    for (const sec of wantedDirSectors) {
+      if (sec > max) {
+        max = sec;
+      }
+    }
+    maxWantedDirSector = max;
+  }
 
+  function advanceDirChain() {
+    while (dirChainTail !== null && wantedDirSectors.size < MAX_OLE2_DIR_SECTORS) {
+      const fatOrdinal = Math.floor(dirChainTail / entriesPerFatSector);
+      const fatBuf = fatSectors.get(fatOrdinal);
+      if (!fatBuf) {
+        break;
+      }
+
+      const slot = dirChainTail % entriesPerFatSector;
+      const nextSector = fatBuf.readUInt32LE(slot * 4);
+      if (nextSector >= MAX_OLE2_REGULAR_SECTOR) {
+        dirChainTail = null;
+        break;
+      }
+
+      if (visitedDirSectors.has(nextSector)) {
+        dirChainTail = null;
+        break;
+      }
+
+      if ((nextSector + 1) * sectorSize > MAX_OLE2_SKIP_BYTES) {
+        throw invalidFileContentError();
+      }
+
+      visitedDirSectors.add(nextSector);
+      wantedDirSectors.add(nextSector);
+      if (nextSector > maxWantedDirSector) {
+        maxWantedDirSector = nextSector;
+      }
+      dirChainTail = nextSector;
+    }
+  }
+
+  function inspectDirectoryBuffer(dirBuffer) {
+    for (let offset = 0; offset + 128 <= dirBuffer.length && !validated; offset += 128) {
+      const entry = dirBuffer.subarray(offset, offset + 128);
       const nameByteLen = entry.readUInt16LE(64);
       const objectType = entry[66];
 
@@ -263,9 +337,59 @@ export function createOle2StreamValidator({ expectedStreams, forbiddenStreams })
         }
         if (objectType === 2 && expectedStreams.includes(name)) {
           validated = true;
-          dirBuf = Buffer.alloc(0);
           return;
         }
+      }
+    }
+  }
+
+  function processDifatSector(sectorIdx, sectorBuf) {
+    const difatOrdinal = wantedDifatSectors.get(sectorIdx);
+    wantedDifatSectors.delete(sectorIdx);
+
+    const entriesInDifat = entriesPerFatSector - 1;
+    const baseOrdinal = 109 + difatOrdinal * entriesInDifat;
+
+    for (let i = 0; i < entriesInDifat; i += 1) {
+      const fatOrdinal = baseOrdinal + i;
+      if (fatOrdinal >= maxCachedFatSectors) {
+        break;
+      }
+      const fatSec = sectorBuf.readUInt32LE(i * 4);
+      if (fatSec < MAX_OLE2_REGULAR_SECTOR && (fatSec + 1) * sectorSize <= MAX_OLE2_SKIP_BYTES) {
+        wantedFatSectors.set(fatSec, fatOrdinal);
+      }
+    }
+
+    const nextDifat = sectorBuf.readUInt32LE(entriesInDifat * 4);
+    if (
+      difatOrdinal + 1 < remainingDifatLimit &&
+      nextDifat < MAX_OLE2_REGULAR_SECTOR &&
+      !visitedDifatSectors.has(nextDifat) &&
+      (nextDifat + 1) * sectorSize <= MAX_OLE2_SKIP_BYTES
+    ) {
+      visitedDifatSectors.add(nextDifat);
+      wantedDifatSectors.set(nextDifat, difatOrdinal + 1);
+    }
+  }
+
+  function processCompletedSector(sectorIdx, sectorBuf) {
+    if (wantedDifatSectors.has(sectorIdx)) {
+      processDifatSector(sectorIdx, sectorBuf);
+    }
+
+    if (wantedFatSectors.has(sectorIdx)) {
+      const fatOrdinal = wantedFatSectors.get(sectorIdx);
+      if (fatSectors.size < maxCachedFatSectors) {
+        fatSectors.set(fatOrdinal, sectorBuf);
+        advanceDirChain();
+      }
+    }
+
+    if (wantedDirSectors.has(sectorIdx)) {
+      inspectDirectoryBuffer(sectorBuf);
+      if (!validated) {
+        advanceDirChain();
       }
     }
   }
@@ -304,48 +428,104 @@ export function createOle2StreamValidator({ expectedStreams, forbiddenStreams })
           throw invalidFileContentError();
         }
 
-        const sectorSize = 1 << sectorShift;
+        sectorSize = 1 << sectorShift;
+        entriesPerFatSector = sectorSize / 4;
+        maxCachedFatSectors = Math.max(1, Math.floor(MAX_OLE2_FAT_CACHE_BYTES / sectorSize));
+
+        const numFatSectors = headerBuf.readUInt32LE(44);
         const firstDirSector = headerBuf.readUInt32LE(48);
-        dirStartOffset = (firstDirSector + 1) * sectorSize;
-        if (dirStartOffset < OLE2_HEADER_SIZE || dirStartOffset > MAX_OLE2_SKIP_BYTES) {
+        const firstDifatSector = headerBuf.readUInt32LE(68);
+        const numDifatSectors = headerBuf.readUInt32LE(72);
+        if (
+          numFatSectors === 0 ||
+          firstDirSector >= MAX_OLE2_REGULAR_SECTOR ||
+          (firstDirSector + 1) * sectorSize > MAX_OLE2_SKIP_BYTES
+        ) {
           throw invalidFileContentError();
         }
 
-        dirEndOffset = dirStartOffset + Math.min(MAX_OLE2_DIR_SCAN_BYTES, sectorSize * 4);
+        const difatCount = Math.min(numFatSectors, 109);
+        for (let i = 0; i < difatCount; i += 1) {
+          const fatSec = headerBuf.readUInt32LE(76 + i * 4);
+          if (
+            fatSec < MAX_OLE2_REGULAR_SECTOR &&
+            (fatSec + 1) * sectorSize <= MAX_OLE2_SKIP_BYTES &&
+            i < maxCachedFatSectors
+          ) {
+            wantedFatSectors.set(fatSec, i);
+          }
+        }
+
+        remainingDifatLimit = Math.min(numDifatSectors, MAX_OLE2_DIFAT_SECTORS);
+        if (
+          remainingDifatLimit > 0 &&
+          firstDifatSector < MAX_OLE2_REGULAR_SECTOR &&
+          (firstDifatSector + 1) * sectorSize <= MAX_OLE2_SKIP_BYTES
+        ) {
+          wantedDifatSectors.set(firstDifatSector, 0);
+          visitedDifatSectors.add(firstDifatSector);
+        }
+
+        wantedDirSectors.add(firstDirSector);
+        visitedDirSectors.add(firstDirSector);
+        dirChainTail = firstDirSector;
+        recomputeMaxDirSector();
+
         headerParsed = true;
         headerBuf = null;
       }
 
-      if (buf.length === 0) {
-        return;
-      }
+      while (buf.length > 0 && !validated) {
+        const sectorIdx = Math.floor(streamOffset / sectorSize) - 1;
+        const inSectorOffset = streamOffset % sectorSize;
+        const take = Math.min(buf.length, sectorSize - inSectorOffset);
 
-      const chunkStart = streamOffset;
-      const chunkEnd = streamOffset + buf.length;
-      streamOffset = chunkEnd;
+        const isInteresting =
+          sectorIdx >= 0 &&
+          (wantedDifatSectors.has(sectorIdx) ||
+            wantedFatSectors.has(sectorIdx) ||
+            wantedDirSectors.has(sectorIdx));
 
-      if (chunkEnd <= dirStartOffset) {
-        return;
-      }
-
-      if (chunkStart < dirEndOffset) {
-        const sliceStart = Math.max(0, dirStartOffset - chunkStart);
-        const sliceEnd = Math.min(buf.length, dirEndOffset - chunkStart);
-        const part = buf.subarray(sliceStart, sliceEnd);
-        dirBuf = dirBuf.length > 0 ? Buffer.concat([dirBuf, part]) : part;
-
-        inspectDirectoryEntries();
-        if (validated) {
-          return;
+        if (!isInteresting) {
+          streamOffset += take;
+          buf = buf.subarray(take);
+          if (dirChainTail === null && sectorIdx > maxWantedDirSector) {
+            throw invalidFileContentError();
+          }
+          continue;
         }
-      }
 
-      if (streamOffset >= dirEndOffset) {
-        throw invalidFileContentError();
+        if (activeSectorIdx !== sectorIdx) {
+          activeSectorIdx = sectorIdx;
+          activeSectorBuf = Buffer.alloc(0);
+        }
+
+        const slice = buf.subarray(0, take);
+        activeSectorBuf =
+          activeSectorBuf.length > 0 ? Buffer.concat([activeSectorBuf, slice]) : slice;
+        streamOffset += take;
+        buf = buf.subarray(take);
+
+        if (activeSectorBuf.length === sectorSize) {
+          const completed = activeSectorBuf;
+          activeSectorBuf = Buffer.alloc(0);
+          activeSectorIdx = -1;
+          processCompletedSector(sectorIdx, completed);
+        }
       }
     },
 
     onEnd() {
+      if (validated) {
+        return;
+      }
+      if (
+        activeSectorIdx >= 0 &&
+        wantedDirSectors.has(activeSectorIdx) &&
+        activeSectorBuf.length >= 128
+      ) {
+        inspectDirectoryBuffer(activeSectorBuf);
+      }
       if (!validated) {
         throw invalidFileContentError();
       }

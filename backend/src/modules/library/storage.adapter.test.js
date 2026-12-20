@@ -56,7 +56,13 @@ function createMockGridFsBucket() {
     find(query = {}) {
       let list = [...files.values()].filter((entry) => {
         if (query._id) {
-          return String(entry._id) === String(query._id);
+          if (typeof query._id === 'object' && query._id.$gt) {
+            if (String(entry._id) <= String(query._id.$gt)) {
+              return false;
+            }
+          } else if (String(entry._id) !== String(query._id)) {
+            return false;
+          }
         }
         if (query.uploadDate?.$lt instanceof Date) {
           return (entry.uploadDate || new Date(0)).getTime() < query.uploadDate.$lt.getTime();
@@ -76,6 +82,9 @@ function createMockGridFsBucket() {
                   (b.uploadDate || new Date(0)).getTime()) *
                 dir
             );
+          } else if (spec._id) {
+            const dir = spec._id;
+            list = [...list].sort((a, b) => String(a._id).localeCompare(String(b._id)) * dir);
           }
           return cursor;
         },
@@ -418,5 +427,51 @@ describe('GridFS storage adapter', () => {
     assert.equal(candidates.length, 1);
     assert.equal(String(candidates[0]._id), String(aged.gridFsId));
     assert.notEqual(String(candidates[0]._id), String(fresh.gridFsId));
+  });
+
+  it('invokes onStreamOpen with gridFsId, tags staged claim metadata, and supports _id cursor pagination', async () => {
+    const bucket = createMockGridFsBucket();
+    const adapter = createStorageAdapter({ getBucket: () => bucket });
+    const openedIds = [];
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+    const createdIds = [];
+
+    for (let i = 0; i < 5; i += 1) {
+      const uploaded = await adapter.uploadFromStream({
+        stream: Readable.from([Buffer.from(`%PDF-1.7\nCandidate-${i}`)]),
+        filename: `candidate-${i}.pdf`,
+        mimeType: 'application/pdf',
+        metadata: { universityId: 'univ-1', uploaderId: 'user-1' },
+        inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+        onStreamOpen: (id) => openedIds.push(String(id)),
+      });
+      createdIds.push(String(uploaded.gridFsId));
+      const storedDoc = bucket.files.get(String(uploaded.gridFsId));
+      storedDoc.uploadDate = tenMinutesAgo;
+      assert.equal(storedDoc.metadata.uploadState, 'staged');
+      assert.ok(storedDoc.metadata.uploadClaimId);
+    }
+
+    assert.deepEqual(openedIds, createdIds);
+
+    const cutoff = new Date(Date.now() - 60 * 1000);
+    const page1 = await adapter.listUploadCandidatesOlderThan({ olderThan: cutoff, limit: 2 });
+    const page2 = await adapter.listUploadCandidatesOlderThan({
+      olderThan: cutoff,
+      afterId: page1[page1.length - 1]._id,
+      limit: 2,
+    });
+    const page3 = await adapter.listUploadCandidatesOlderThan({
+      olderThan: cutoff,
+      afterId: page2[page2.length - 1]._id,
+      limit: 2,
+    });
+
+    assert.equal(page1.length, 2);
+    assert.equal(page2.length, 2);
+    assert.equal(page3.length, 1);
+
+    const pagedIds = [...page1, ...page2, ...page3].map((d) => String(d._id));
+    assert.deepEqual(pagedIds, [...createdIds].sort());
   });
 });

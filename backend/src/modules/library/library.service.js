@@ -10,6 +10,8 @@ import { logger } from '../../shared/utils/logger.js';
 
 const VALID_ROLES = new Set(Object.values(ROLES));
 const DEFAULT_STAGED_GRACE_WINDOW_MS = 15 * 60 * 1000;
+const DEFAULT_DELIVERY_LOCK_TTL_MS = 60 * 1000;
+const MAX_DELIVERY_ERROR_LENGTH = 500;
 
 function isValidObjectId(value) {
   return Boolean(value) && mongoose.Types.ObjectId.isValid(String(value));
@@ -34,7 +36,15 @@ function formatErrorMessage(err) {
   if (err === null || err === undefined) {
     return 'Unknown error';
   }
-  return String(err);
+  try {
+    return String(err);
+  } catch {
+    return 'Unknown error';
+  }
+}
+
+function sanitizeErrorSummary(err) {
+  return formatErrorMessage(err).slice(0, MAX_DELIVERY_ERROR_LENGTH);
 }
 
 function buildPaginationMeta({ page, limit, total }) {
@@ -199,7 +209,69 @@ export function createLibraryService(deps = {}) {
     ...buildDefaultHooks(),
     ...(deps.hooks || {}),
   };
+  let approvalHookConfigured = typeof deps.hooks?.onResourceApproved === 'function';
   let vectorCleanupHookConfigured = typeof deps.hooks?.onResourceUnpublished === 'function';
+  const approvalDeliveryLockTtlMs =
+    Number.isFinite(deps.approvalDeliveryLockTtlMs) && deps.approvalDeliveryLockTtlMs > 0
+      ? deps.approvalDeliveryLockTtlMs
+      : DEFAULT_DELIVERY_LOCK_TTL_MS;
+  const activeUploadClaims = new Map();
+  const deferredAmbiguousUploads = new Map();
+
+  function registerActiveUpload(gridFsId) {
+    if (!gridFsId) {
+      return null;
+    }
+    const key = String(gridFsId);
+    const token = Symbol('upload-claim');
+    let claims = activeUploadClaims.get(key);
+    if (!claims) {
+      claims = new Set();
+      activeUploadClaims.set(key, claims);
+    }
+    claims.add(token);
+    return token;
+  }
+
+  function releaseActiveUpload(gridFsId, token) {
+    if (!gridFsId || !token) {
+      return;
+    }
+    const key = String(gridFsId);
+    const claims = activeUploadClaims.get(key);
+    if (!claims) {
+      return;
+    }
+    claims.delete(token);
+    if (claims.size === 0) {
+      activeUploadClaims.delete(key);
+    }
+  }
+
+  function isUploadActive(gridFsId) {
+    if (!gridFsId) {
+      return false;
+    }
+    const claims = activeUploadClaims.get(String(gridFsId));
+    return Boolean(claims && claims.size > 0);
+  }
+
+  function markOwnershipUncertain(file, metadata = {}) {
+    if (!file?.gridFsId) {
+      return;
+    }
+    file.ownershipUncertain = true;
+    const key = String(file.gridFsId);
+    if (!deferredAmbiguousUploads.has(key)) {
+      deferredAmbiguousUploads.set(key, {
+        gridFsId: file.gridFsId,
+        recordedAt: Date.now(),
+        universityId: metadata.universityId,
+        uploaderId: metadata.uploaderId,
+        fileHash: file.fileHash,
+      });
+    }
+  }
 
   /**
    * Register cross-module integration hooks without creating circular ES module imports.
@@ -217,22 +289,29 @@ export function createLibraryService(deps = {}) {
       }
     }
     Object.assign(hooks, customHooks);
+    if (typeof customHooks.onResourceApproved === 'function') {
+      approvalHookConfigured = true;
+    }
     if (typeof customHooks.onResourceUnpublished === 'function') {
       vectorCleanupHookConfigured = true;
     }
   }
 
   async function cleanupUnownedUploadedFile(file) {
-    if (!file?.gridFsId || file.ownedByResource) {
-      return;
+    if (!file?.gridFsId || file.ownedByResource || file.ownershipUncertain || file.deleted) {
+      return false;
     }
     try {
       await storage.deleteFile(file.gridFsId);
+      file.deleted = true;
+      deferredAmbiguousUploads.delete(String(file.gridFsId));
+      return true;
     } catch (cleanupErr) {
       logger.warn('Failed to roll back unowned GridFS file', {
         gridFsId: String(file.gridFsId),
         message: formatErrorMessage(cleanupErr),
       });
+      return false;
     }
   }
 
@@ -248,15 +327,195 @@ export function createLibraryService(deps = {}) {
     }
   }
 
+  /**
+   * Dispatch the post-approval integration hook (`onResourceApproved`) with atomic
+   * claim locking and fault isolation so durable approval transitions never fail
+   * on transient DB or hook errors.
+   *
+   * Delivery semantics: at-least-once delivery across transient DB or completion-persistence
+   * failures; downstream Module 5/6 hooks must be idempotent for a given `resource.id`.
+   */
   async function notifyApprovedSafely(resource, actor) {
-    try {
-      await hooks.onResourceApproved({ resource, actor });
-    } catch (err) {
-      logger.warn('Post-approval integration hook failed', {
-        resourceId: String(resource._id || resource.id),
-        message: formatErrorMessage(err),
-      });
+    const hookFn = hooks.onResourceApproved;
+    const hookConfiguredAtCall = approvalHookConfigured;
+
+    if (!hookConfiguredAtCall) {
+      try {
+        await hookFn({ resource, actor });
+      } catch (err) {
+        logger.warn('Post-approval integration hook failed', {
+          resourceId: String(resource._id || resource.id),
+          message: formatErrorMessage(err),
+        });
+      }
+      return { delivered: false, status: 'pending_hook' };
     }
+
+    const resourceId = resource._id || resource.id;
+    const universityId = String(resource.universityId);
+    const canAtomicClaim = typeof ResourceModel.findOneAndUpdate === 'function';
+    const claimAt = new Date();
+    const staleCutoff = new Date(claimAt.getTime() - approvalDeliveryLockTtlMs);
+
+    let claimedDoc = resource;
+    if (canAtomicClaim && resourceId) {
+      try {
+        claimedDoc = await ResourceModel.findOneAndUpdate(
+          {
+            _id: resourceId,
+            universityId,
+            status: RESOURCE_STATUSES.APPROVED,
+            approvalDeliveryPending: true,
+            $or: [
+              { approvalDeliveryState: 'pending' },
+              {
+                approvalDeliveryState: 'delivering',
+                approvalDeliveringAt: { $lte: staleCutoff },
+              },
+            ],
+          },
+          {
+            $set: {
+              approvalDeliveryState: 'delivering',
+              approvalDeliveringAt: claimAt,
+            },
+          },
+          { new: true }
+        );
+      } catch (claimErr) {
+        const errorSummary = sanitizeErrorSummary(claimErr);
+        logger.warn('Failed to claim post-approval delivery lock; leaving pending for retry', {
+          resourceId: String(resourceId),
+          message: errorSummary,
+        });
+        return { delivered: false, status: 'pending_retry', error: errorSummary };
+      }
+
+      if (!claimedDoc) {
+        return { delivered: false, skipped: true };
+      }
+    }
+
+    const nextAttempts =
+      Number.isInteger(claimedDoc.approvalDeliveryAttempts) &&
+      claimedDoc.approvalDeliveryAttempts >= 0
+        ? claimedDoc.approvalDeliveryAttempts + 1
+        : 1;
+
+    // Step 1: Execute the downstream hook independently of DB completion persistence.
+    try {
+      await hookFn({ resource: claimedDoc, actor });
+    } catch (hookErr) {
+      const errorSummary = sanitizeErrorSummary(hookErr);
+      logger.warn('Post-approval integration hook failed', {
+        resourceId: String(resourceId),
+        message: errorSummary,
+      });
+
+      if (canAtomicClaim && resourceId) {
+        try {
+          await ResourceModel.findOneAndUpdate(
+            {
+              _id: resourceId,
+              universityId,
+              approvalDeliveryState: 'delivering',
+              approvalDeliveringAt: claimAt,
+            },
+            {
+              $set: {
+                approvalDeliveryPending: true,
+                approvalDeliveryState: 'pending',
+                approvalDeliveryAttempts: nextAttempts,
+                approvalDeliveryLastError: errorSummary,
+              },
+              $unset: { approvalDeliveringAt: 1 },
+            },
+            { new: true }
+          );
+        } catch (releaseErr) {
+          logger.warn('Failed to release approval delivery claim lock', {
+            resourceId: String(resourceId),
+            message: formatErrorMessage(releaseErr),
+          });
+        }
+      }
+
+      return { delivered: false, status: 'pending_retry', error: errorSummary };
+    }
+
+    // Step 2: Persist completion separately so completion DB failures are never
+    // misclassified as downstream hook failures.
+    if (canAtomicClaim && resourceId) {
+      try {
+        const completedDoc = await ResourceModel.findOneAndUpdate(
+          {
+            _id: resourceId,
+            universityId,
+            approvalDeliveryState: 'delivering',
+            approvalDeliveringAt: claimAt,
+          },
+          {
+            $set: {
+              approvalDeliveryPending: false,
+              approvalDeliveryState: 'completed',
+              approvalDeliveredAt: new Date(),
+              approvalDeliveryAttempts: nextAttempts,
+              approvalDeliveryLastError: '',
+            },
+            $unset: { approvalDeliveringAt: 1 },
+          },
+          { new: true }
+        );
+        if (!completedDoc) {
+          let latestState = null;
+          if (typeof ResourceModel.findOne === 'function') {
+            latestState = await ResourceModel.findOne({ _id: resourceId, universityId }).catch(
+              () => null
+            );
+          }
+          if (latestState?.approvalDeliveryState === 'completed') {
+            return { delivered: true, status: 'completed' };
+          }
+          logger.warn('Post-approval delivery lock superseded before completion persistence', {
+            resourceId: String(resourceId),
+          });
+          return { delivered: false, status: 'lock_lost' };
+        }
+      } catch (persistErr) {
+        const errorSummary = sanitizeErrorSummary(persistErr);
+        logger.warn(
+          'Downstream approval hook succeeded, but persisting completion failed; releasing lock cleanly',
+          {
+            resourceId: String(resourceId),
+            message: errorSummary,
+          }
+        );
+        try {
+          await ResourceModel.findOneAndUpdate(
+            {
+              _id: resourceId,
+              universityId,
+              approvalDeliveryState: 'delivering',
+              approvalDeliveringAt: claimAt,
+            },
+            {
+              $set: {
+                approvalDeliveryPending: true,
+                approvalDeliveryState: 'pending',
+                approvalDeliveryAttempts: nextAttempts,
+              },
+              $unset: { approvalDeliveringAt: 1 },
+            },
+            { new: true }
+          );
+        } catch {
+          // Leave lock to expire via approvalDeliveryLockTtlMs if release also fails.
+        }
+        return { delivered: false, status: 'completion_persist_failed', error: errorSummary };
+      }
+    }
+
+    return { delivered: true, status: 'completed' };
   }
 
   function validateModerationIds(resourceId, universityId) {
@@ -270,6 +529,9 @@ export function createLibraryService(deps = {}) {
 
   return {
     registerHooks,
+    registerActiveUpload,
+    releaseActiveUpload,
+    isUploadActive,
 
     /**
      * Phase 7 readiness contract: ensure `{ universityId: 1, fileHash: 1 }` partial unique index
@@ -281,20 +543,30 @@ export function createLibraryService(deps = {}) {
 
     /**
      * Discard a staged GridFS upload when request validation fails before persistence,
-     * after verifying no persisted Resource already owns the GridFS file.
+     * after verifying no persisted Resource owns the GridFS file and ownership is not uncertain.
      */
     async discardStagedUpload(file) {
-      if (!file?.gridFsId || file.ownedByResource) {
-        return;
+      if (!file?.gridFsId || file.ownedByResource || file.ownershipUncertain) {
+        return { deleted: false, preserved: true };
+      }
+      if (file.deleted) {
+        return { deleted: false, preserved: false };
+      }
+      if (deferredAmbiguousUploads.has(String(file.gridFsId))) {
+        file.ownershipUncertain = true;
+        return { deleted: false, preserved: true };
       }
       const ownership = await isGridFsFileOwned(file.gridFsId);
       if (!ownership.known || ownership.resource) {
         if (ownership.resource) {
           file.ownedByResource = true;
+        } else {
+          markOwnershipUncertain(file);
         }
-        return;
+        return { deleted: false, preserved: true };
       }
-      await cleanupUnownedUploadedFile(file);
+      const deleted = await cleanupUnownedUploadedFile(file);
+      return { deleted, preserved: !deleted };
     },
 
     /**
@@ -305,149 +577,202 @@ export function createLibraryService(deps = {}) {
      * - LIB-06: Duplicate SHA-256 `fileHash` within the same university is blocked.
      *
      * Handles ambiguous MongoDB write acknowledgment failures safely: never deletes a
-     * GridFS binary if a persisted Resource exists or if ownership cannot be verified.
+     * GridFS binary if a persisted Resource exists or if an uncertain write may still commit.
      */
     async createResource({ payload, file, actor }) {
       const context = assertActorContext(actor);
+      const activeClaim = registerActiveUpload(file?.gridFsId);
 
       try {
-        if (payload.type === 'video') {
-          if (file?.gridFsId || file?.fileHash) {
+        try {
+          if (payload.type === 'video') {
+            if (file?.gridFsId || file?.fileHash) {
+              throw new AppError(
+                'Video resources must be external URLs and cannot include an uploaded file',
+                HTTP_STATUS.BAD_REQUEST,
+                'VIDEO_FILE_NOT_ALLOWED'
+              );
+            }
+          } else if (!file || !file.gridFsId || !file.fileHash) {
             throw new AppError(
-              'Video resources must be external URLs and cannot include an uploaded file',
+              'A supported document or image file is required for this resource type',
               HTTP_STATUS.BAD_REQUEST,
-              'VIDEO_FILE_NOT_ALLOWED'
+              'FILE_REQUIRED'
             );
           }
-        } else if (!file || !file.gridFsId || !file.fileHash) {
-          throw new AppError(
-            'A supported document or image file is required for this resource type',
-            HTTP_STATUS.BAD_REQUEST,
-            'FILE_REQUIRED'
-          );
+
+          await hooks.verifyCourse({
+            courseId: payload.courseId,
+            universityId: context.universityId,
+          });
+
+          if (payload.type !== 'video') {
+            const existingDuplicate = await ResourceModel.findOne({
+              universityId: context.universityId,
+              fileHash: file.fileHash,
+            });
+            if (existingDuplicate) {
+              throw new AppError(
+                'This file has already been uploaded in your university',
+                HTTP_STATUS.BAD_REQUEST,
+                'DUPLICATE_RESOURCE_FILE'
+              );
+            }
+          }
+        } catch (err) {
+          await cleanupUnownedUploadedFile(file);
+          throw err;
         }
 
-        await hooks.verifyCourse({
-          courseId: payload.courseId,
-          universityId: context.universityId,
-        });
+        const initialStatus =
+          context.role === ROLES.MODERATOR || context.role === ROLES.ADMIN
+            ? RESOURCE_STATUSES.APPROVED
+            : RESOURCE_STATUSES.PENDING;
 
-        if (payload.type !== 'video') {
-          const existingDuplicate = await ResourceModel.findOne({
-            universityId: context.universityId,
-            fileHash: file.fileHash,
-          });
-          if (existingDuplicate) {
+        const docInput = {
+          universityId: context.universityId,
+          courseId: payload.courseId,
+          uploaderId: context.userId,
+          type: payload.type,
+          title: payload.title,
+          description: payload.description || '',
+          status: initialStatus,
+          ...(initialStatus === RESOURCE_STATUSES.APPROVED
+            ? {
+                approvalDeliveryPending: true,
+                approvalDeliveryState: 'pending',
+                approvalDeliveryAttempts: 0,
+              }
+            : {}),
+        };
+
+        if (payload.type === 'exam' && payload.examYear !== undefined) {
+          docInput.examYear = payload.examYear;
+        }
+
+        if (payload.type === 'video') {
+          docInput.externalUrl = payload.externalUrl;
+        } else {
+          docInput.fileHash = file.fileHash;
+          docInput.gridFsId = file.gridFsId;
+          docInput.fileName = file.filename || file.originalname;
+          docInput.mimeType = file.mimeType || file.mimetype;
+          docInput.fileSize = file.size;
+        }
+
+        let created;
+        try {
+          created = await ResourceModel.create(docInput);
+          if (file) {
+            file.ownedByResource = true;
+            deferredAmbiguousUploads.delete(String(file.gridFsId));
+          }
+        } catch (err) {
+          if (isValidationOrCastError(err)) {
+            await cleanupUnownedUploadedFile(file);
+            throw err;
+          }
+
+          if (isDuplicateKeyError(err)) {
+            if (file?.gridFsId) {
+              try {
+                const persistedOwn = await ResourceModel.findOne({
+                  universityId: context.universityId,
+                  gridFsId: file.gridFsId,
+                });
+                if (
+                  persistedOwn &&
+                  String(persistedOwn.uploaderId) === context.userId &&
+                  persistedOwn.fileHash === file.fileHash
+                ) {
+                  file.ownedByResource = true;
+                  deferredAmbiguousUploads.delete(String(file.gridFsId));
+                  if (persistedOwn.status === RESOURCE_STATUSES.APPROVED) {
+                    await notifyApprovedSafely(persistedOwn, context);
+                  }
+                  return serializeResource(persistedOwn);
+                }
+                await cleanupUnownedUploadedFile(file);
+              } catch {
+                markOwnershipUncertain(file, {
+                  universityId: context.universityId,
+                  uploaderId: context.userId,
+                });
+              }
+            }
             throw new AppError(
               'This file has already been uploaded in your university',
               HTTP_STATUS.BAD_REQUEST,
               'DUPLICATE_RESOURCE_FILE'
             );
           }
-        }
-      } catch (err) {
-        await cleanupUnownedUploadedFile(file);
-        throw err;
-      }
 
-      const initialStatus =
-        context.role === ROLES.MODERATOR || context.role === ROLES.ADMIN
-          ? RESOURCE_STATUSES.APPROVED
-          : RESOURCE_STATUSES.PENDING;
+          if (file?.gridFsId) {
+            let verifiedPersisted = null;
+            let verificationSucceeded = false;
 
-      const docInput = {
-        universityId: context.universityId,
-        courseId: payload.courseId,
-        uploaderId: context.userId,
-        type: payload.type,
-        title: payload.title,
-        description: payload.description || '',
-        status: initialStatus,
-      };
-
-      if (payload.type === 'exam' && payload.examYear !== undefined) {
-        docInput.examYear = payload.examYear;
-      }
-
-      if (payload.type === 'video') {
-        docInput.externalUrl = payload.externalUrl;
-      } else {
-        docInput.fileHash = file.fileHash;
-        docInput.gridFsId = file.gridFsId;
-        docInput.fileName = file.filename || file.originalname;
-        docInput.mimeType = file.mimeType || file.mimetype;
-        docInput.fileSize = file.size;
-      }
-
-      let created;
-      try {
-        created = await ResourceModel.create(docInput);
-        if (file) {
-          file.ownedByResource = true;
-        }
-      } catch (err) {
-        if (isDuplicateKeyError(err)) {
-          await cleanupUnownedUploadedFile(file);
-          throw new AppError(
-            'This file has already been uploaded in your university',
-            HTTP_STATUS.BAD_REQUEST,
-            'DUPLICATE_RESOURCE_FILE'
-          );
-        }
-
-        if (isValidationOrCastError(err)) {
-          await cleanupUnownedUploadedFile(file);
-          throw err;
-        }
-
-        if (file?.gridFsId) {
-          let verifiedPersisted = null;
-          let verificationSucceeded = false;
-
-          try {
-            verifiedPersisted = await ResourceModel.findOne({
-              universityId: context.universityId,
-              gridFsId: file.gridFsId,
-            });
-            verificationSucceeded = true;
-          } catch (verifyErr) {
-            logger.warn(
-              'Ambiguous Resource insert error and ownership verification failed; preserving GridFS binary for reconciliation',
-              {
+            try {
+              verifiedPersisted = await ResourceModel.findOne({
                 universityId: context.universityId,
-                uploaderId: context.userId,
-                gridFsId: String(file.gridFsId),
-                fileHash: file.fileHash,
-                message: formatErrorMessage(verifyErr),
-              }
-            );
-          }
+                gridFsId: file.gridFsId,
+              });
+              verificationSucceeded = true;
+            } catch (verifyErr) {
+              logger.warn(
+                'Ambiguous Resource insert error and ownership verification failed; preserving GridFS binary for deferred reconciliation',
+                {
+                  universityId: context.universityId,
+                  uploaderId: context.userId,
+                  gridFsId: String(file.gridFsId),
+                  fileHash: file.fileHash,
+                  message: formatErrorMessage(verifyErr),
+                }
+              );
+            }
 
-          if (verificationSucceeded && verifiedPersisted) {
-            const matchesUploader = String(verifiedPersisted.uploaderId) === context.userId;
-            const matchesHash = verifiedPersisted.fileHash === file.fileHash;
-            if (matchesUploader && matchesHash) {
-              file.ownedByResource = true;
-              if (verifiedPersisted.status === RESOURCE_STATUSES.APPROVED) {
-                await notifyApprovedSafely(verifiedPersisted, context);
+            if (verificationSucceeded && verifiedPersisted) {
+              const matchesUploader = String(verifiedPersisted.uploaderId) === context.userId;
+              const matchesHash = verifiedPersisted.fileHash === file.fileHash;
+              if (matchesUploader && matchesHash) {
+                file.ownedByResource = true;
+                deferredAmbiguousUploads.delete(String(file.gridFsId));
+                if (verifiedPersisted.status === RESOURCE_STATUSES.APPROVED) {
+                  await notifyApprovedSafely(verifiedPersisted, context);
+                }
+                return serializeResource(verifiedPersisted);
               }
-              return serializeResource(verifiedPersisted);
+            }
+
+            // Never delete GridFS bytes when an insert error left commit status uncertain,
+            // even if an immediate verification query returns null (a delayed write may still commit).
+            markOwnershipUncertain(file, {
+              universityId: context.universityId,
+              uploaderId: context.userId,
+            });
+            if (verificationSucceeded && !verifiedPersisted) {
+              logger.warn(
+                'Ambiguous Resource insert returned no immediate record; preserving GridFS binary for deferred reconciliation',
+                {
+                  universityId: context.universityId,
+                  uploaderId: context.userId,
+                  gridFsId: String(file.gridFsId),
+                  fileHash: file.fileHash,
+                }
+              );
             }
           }
 
-          if (verificationSucceeded && !verifiedPersisted) {
-            await cleanupUnownedUploadedFile(file);
-          }
+          throw err;
         }
 
-        throw err;
-      }
+        if (created.status === RESOURCE_STATUSES.APPROVED) {
+          await notifyApprovedSafely(created, context);
+        }
 
-      if (created.status === RESOURCE_STATUSES.APPROVED) {
-        await notifyApprovedSafely(created, context);
+        return serializeResource(created);
+      } finally {
+        releaseActiveUpload(file?.gridFsId, activeClaim);
       }
-
-      return serializeResource(created);
     },
 
     /**
@@ -620,7 +945,7 @@ export function createLibraryService(deps = {}) {
     },
 
     /**
-     * Atomically approve a pending resource (Module 4 boundary) and notify downstream hooks.
+     * Atomically approve a pending resource (Module 4 boundary) and trigger durable downstream hooks.
      */
     async approveResourceForModeration({ resourceId, universityId, actor }) {
       validateModerationIds(resourceId, universityId);
@@ -631,7 +956,14 @@ export function createLibraryService(deps = {}) {
           universityId: String(universityId),
           status: RESOURCE_STATUSES.PENDING,
         },
-        { $set: { status: RESOURCE_STATUSES.APPROVED } },
+        {
+          $set: {
+            status: RESOURCE_STATUSES.APPROVED,
+            approvalDeliveryPending: true,
+            approvalDeliveryState: 'pending',
+            approvalDeliveryAttempts: 0,
+          },
+        },
         { new: true }
       );
 
@@ -760,9 +1092,11 @@ export function createLibraryService(deps = {}) {
         resource = existing;
       }
 
-      await hooks.onResourceUnpublished({ resource, actor, reason });
+      const unpublishHook = hooks.onResourceUnpublished;
+      const hookConfiguredAtCall = vectorCleanupHookConfigured;
+      await unpublishHook({ resource, actor, reason });
 
-      if (!vectorCleanupHookConfigured) {
+      if (!hookConfiguredAtCall) {
         return {
           ...serializeResource(resource),
           vectorCleanupStatus: 'pending_hook',
@@ -787,26 +1121,43 @@ export function createLibraryService(deps = {}) {
     },
 
     /**
-     * Reconcile durable `deleting` tombstones and stale unowned GridFS uploads older than a grace window.
+     * Reconcile durable `deleting` tombstones, deferred ambiguous uploads, and aged unowned
+     * GridFS uploads using cursor pagination (`_id > afterId`) without starving later orphans.
      * Intended to be invoked by a scheduled job in `backend/src/jobs/index.js`.
      */
     async reconcileLibraryStorage({
       graceWindowMs = DEFAULT_STAGED_GRACE_WINDOW_MS,
+      ambiguousGraceWindowMs = graceWindowMs,
       limit = 50,
+      maxOrphans = limit,
+      afterId,
     } = {}) {
+      const batchLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
+      const effectiveMaxOrphans =
+        Number.isInteger(maxOrphans) && maxOrphans >= 0 ? maxOrphans : batchLimit;
       let tombstonesCleared = 0;
       let orphansCleared = 0;
+      let scannedCandidates = 0;
+      let failedCandidates = 0;
+      let scanCursor = afterId;
+      let safeResumeCursor = afterId;
+      let hasErroredInRun = false;
+      let hasMore = false;
 
       const tombstones = await ResourceModel.find({
         status: RESOURCE_STATUSES.DELETING,
       })
         .sort({ updatedAt: 1 })
-        .limit(limit);
+        .limit(batchLimit);
 
       for (const doc of tombstones) {
         try {
+          if (doc.gridFsId && isUploadActive(doc.gridFsId)) {
+            continue;
+          }
           if (doc.gridFsId) {
             await storage.deleteFile(doc.gridFsId);
+            deferredAmbiguousUploads.delete(String(doc.gridFsId));
           }
           await ResourceModel.deleteOne({
             _id: doc._id,
@@ -822,31 +1173,229 @@ export function createLibraryService(deps = {}) {
         }
       }
 
+      const now = Date.now();
+      const clearedIds = new Set();
+
+      for (const [key, entry] of deferredAmbiguousUploads.entries()) {
+        if (orphansCleared >= effectiveMaxOrphans) {
+          break;
+        }
+        if (isUploadActive(entry.gridFsId)) {
+          continue;
+        }
+        if (now - entry.recordedAt < ambiguousGraceWindowMs) {
+          continue;
+        }
+        try {
+          const owner = await ResourceModel.findOne({ gridFsId: entry.gridFsId });
+          if (owner) {
+            deferredAmbiguousUploads.delete(key);
+            clearedIds.add(key);
+            continue;
+          }
+          await storage.deleteFile(entry.gridFsId);
+          deferredAmbiguousUploads.delete(key);
+          clearedIds.add(key);
+          orphansCleared += 1;
+        } catch (err) {
+          logger.warn('Skipping deferred ambiguous upload during reconciliation', {
+            gridFsId: key,
+            message: formatErrorMessage(err),
+          });
+        }
+      }
+
       if (typeof storage.listUploadCandidatesOlderThan === 'function') {
         const cutoff = new Date(Date.now() - graceWindowMs);
-        const candidates = await storage.listUploadCandidatesOlderThan({
-          olderThan: cutoff,
-          limit,
-        });
+        const examinedCandidateIds = new Set();
 
-        for (const fileDoc of candidates) {
-          try {
-            const owner = await ResourceModel.findOne({ gridFsId: fileDoc._id });
-            if (!owner) {
-              await storage.deleteFile(fileDoc._id);
-              orphansCleared += 1;
+        while (orphansCleared < effectiveMaxOrphans) {
+          const candidates = await storage.listUploadCandidatesOlderThan({
+            olderThan: cutoff,
+            afterId: scanCursor,
+            limit: batchLimit,
+          });
+
+          if (!Array.isArray(candidates) || candidates.length === 0) {
+            hasMore = hasErroredInRun;
+            break;
+          }
+
+          // Guard against custom test mocks that ignore `afterId` pagination.
+          const unseenCandidates = candidates.filter(
+            (fileDoc) => !examinedCandidateIds.has(String(fileDoc._id))
+          );
+          if (unseenCandidates.length === 0) {
+            hasMore = hasErroredInRun;
+            break;
+          }
+
+          let brokeEarlyInBatch = false;
+          for (let idx = 0; idx < unseenCandidates.length; idx += 1) {
+            const fileDoc = unseenCandidates[idx];
+            const fileKey = String(fileDoc._id);
+            examinedCandidateIds.add(fileKey);
+            scannedCandidates += 1;
+            scanCursor = fileDoc._id;
+
+            if (clearedIds.has(fileKey)) {
+              if (!hasErroredInRun) {
+                safeResumeCursor = fileDoc._id;
+              }
+              continue;
             }
-          } catch (err) {
-            // Never delete a GridFS file when ownership lookup or deletion fails.
-            logger.warn('Skipping GridFS candidate during reconciliation', {
-              gridFsId: String(fileDoc._id),
-              message: formatErrorMessage(err),
-            });
+
+            if (isUploadActive(fileDoc._id)) {
+              // Do not advance the resumable cursor past an active or deferred upload.
+              hasErroredInRun = true;
+              continue;
+            }
+
+            const deferred = deferredAmbiguousUploads.get(fileKey);
+            if (deferred && Date.now() - deferred.recordedAt < ambiguousGraceWindowMs) {
+              hasErroredInRun = true;
+              continue;
+            }
+
+            try {
+              const owner = await ResourceModel.findOne({ gridFsId: fileDoc._id });
+              if (owner) {
+                deferredAmbiguousUploads.delete(fileKey);
+                if (!hasErroredInRun) {
+                  safeResumeCursor = fileDoc._id;
+                }
+                continue;
+              }
+              await storage.deleteFile(fileDoc._id);
+              deferredAmbiguousUploads.delete(fileKey);
+              orphansCleared += 1;
+              if (!hasErroredInRun) {
+                safeResumeCursor = fileDoc._id;
+              }
+              if (orphansCleared >= effectiveMaxOrphans) {
+                brokeEarlyInBatch = idx < unseenCandidates.length - 1;
+                break;
+              }
+            } catch (err) {
+              // Never delete a GridFS file or advance the resumable cursor past a failed candidate.
+              failedCandidates += 1;
+              hasErroredInRun = true;
+              logger.warn('Skipping GridFS candidate during reconciliation', {
+                gridFsId: fileKey,
+                message: formatErrorMessage(err),
+              });
+            }
+          }
+
+          if (candidates.length < batchLimit && !brokeEarlyInBatch) {
+            hasMore = hasErroredInRun;
+            break;
+          }
+
+          if (orphansCleared >= effectiveMaxOrphans) {
+            hasMore = true;
+            break;
           }
         }
       }
 
-      return { tombstonesCleared, orphansCleared };
+      return {
+        tombstonesCleared,
+        orphansCleared,
+        scannedCandidates,
+        failedCandidates,
+        nextCursor: hasMore ? (hasErroredInRun ? (safeResumeCursor ?? null) : scanCursor) : null,
+      };
+    },
+
+    /**
+     * Reconcile `approved` resources whose post-approval downstream hook (`onResourceApproved`)
+     * is pending or has an expired `delivering` lock, preventing head-of-line blocking by active
+     * unexpired locks and never repeating approval transitions.
+     */
+    async reconcilePendingApprovalDeliveries({ limit = 50, universityId } = {}) {
+      if (!approvalHookConfigured) {
+        return { processed: 0, succeeded: 0, failed: 0, skipped: 'HOOK_NOT_CONFIGURED' };
+      }
+
+      const batchLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
+      const staleCutoff = new Date(Date.now() - approvalDeliveryLockTtlMs);
+      const filter = {
+        status: RESOURCE_STATUSES.APPROVED,
+        approvalDeliveryPending: true,
+        $or: [
+          { approvalDeliveryState: 'pending' },
+          {
+            approvalDeliveryState: 'delivering',
+            approvalDeliveringAt: { $lte: staleCutoff },
+          },
+        ],
+      };
+      if (universityId) {
+        if (!isValidObjectId(universityId)) {
+          throw new AppError('Invalid university ID', HTTP_STATUS.BAD_REQUEST, 'VALIDATION_ERROR');
+        }
+        filter.universityId = String(universityId);
+      }
+
+      const pendingDocs = await ResourceModel.find(filter).sort({ updatedAt: 1 }).limit(batchLimit);
+      let succeeded = 0;
+      let failed = 0;
+
+      for (const doc of pendingDocs) {
+        const outcome = await notifyApprovedSafely(doc, undefined);
+        if (outcome.delivered) {
+          succeeded += 1;
+        } else if (
+          outcome.status === 'pending_retry' ||
+          outcome.status === 'completion_persist_failed'
+        ) {
+          failed += 1;
+        }
+      }
+
+      return { processed: pendingDocs.length, succeeded, failed };
+    },
+
+    /**
+     * Idempotently retry downstream hook delivery for a single already-approved resource.
+     */
+    async retryApprovalDelivery({ resourceId, universityId, actor } = {}) {
+      validateModerationIds(resourceId, universityId);
+
+      const existing = await ResourceModel.findOne({
+        _id: resourceId,
+        universityId: String(universityId),
+      });
+      if (!existing || existing.status === RESOURCE_STATUSES.DELETING) {
+        throw new AppError('Resource not found', HTTP_STATUS.NOT_FOUND, 'RESOURCE_NOT_FOUND');
+      }
+      if (existing.status !== RESOURCE_STATUSES.APPROVED) {
+        throw new AppError(
+          'Only approved resources can retry post-approval delivery',
+          HTTP_STATUS.BAD_REQUEST,
+          'INVALID_RESOURCE_STATUS'
+        );
+      }
+
+      if (!existing.approvalDeliveryPending || existing.approvalDeliveryState === 'completed') {
+        return {
+          ...serializeResource(existing),
+          approvalDeliveryStatus: 'completed',
+        };
+      }
+
+      const outcome = await notifyApprovedSafely(existing, actor);
+      const refreshed = await ResourceModel.findOne({
+        _id: resourceId,
+        universityId: String(universityId),
+      });
+
+      return {
+        ...serializeResource(refreshed || existing),
+        approvalDeliveryStatus:
+          outcome.status || (outcome.skipped ? 'in_progress' : 'pending_retry'),
+      };
     },
 
     /**
@@ -858,19 +1407,25 @@ export function createLibraryService(deps = {}) {
         return { processed: 0, succeeded: 0, failed: 0, skipped: 'HOOK_NOT_CONFIGURED' };
       }
 
+      const batchLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
       const pendingDocs = await ResourceModel.find({
         status: RESOURCE_STATUSES.UNPUBLISHED,
         vectorCleanupPending: true,
       })
         .sort({ updatedAt: 1 })
-        .limit(limit);
+        .limit(batchLimit);
 
       let succeeded = 0;
       let failed = 0;
 
       for (const doc of pendingDocs) {
+        const unpublishHook = hooks.onResourceUnpublished;
+        const hookConfiguredAtCall = vectorCleanupHookConfigured;
+        if (!hookConfiguredAtCall) {
+          break;
+        }
         try {
-          await hooks.onResourceUnpublished({ resource: doc });
+          await unpublishHook({ resource: doc });
           await ResourceModel.findOneAndUpdate(
             {
               _id: doc._id,
