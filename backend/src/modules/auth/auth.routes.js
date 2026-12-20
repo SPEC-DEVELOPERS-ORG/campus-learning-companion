@@ -3,6 +3,14 @@ import { authController } from './auth.controller.js';
 import { authValidation } from './auth.validation.js';
 import { validate } from '../../shared/middleware/validate.middleware.js';
 import { authMiddleware } from '../../shared/middleware/auth.middleware.js';
+import {
+  loginRateLimiter,
+  registerRateLimiter,
+  refreshRateLimiter,
+  verifyEmailRateLimiter,
+  forgotPasswordRateLimiter,
+  resetPasswordRateLimiter,
+} from '../../shared/middleware/rateLimit.middleware.js';
 
 const router = Router();
 
@@ -13,6 +21,7 @@ const router = Router();
 // POST /auth/register - Register new user
 router.post(
   '/register',
+  registerRateLimiter,
   validate(authValidation.register),
   authController.register
 );
@@ -20,6 +29,7 @@ router.post(
 // POST /auth/verify-email - Verify email with token
 router.post(
   '/verify-email',
+  verifyEmailRateLimiter,
   validate(authValidation.verifyEmail),
   authController.verifyEmail
 );
@@ -27,6 +37,7 @@ router.post(
 // POST /auth/login - Authenticate and get tokens
 router.post(
   '/login',
+  loginRateLimiter,
   validate(authValidation.login),
   authController.login
 );
@@ -34,6 +45,7 @@ router.post(
 // POST /auth/refresh - Rotate refresh token
 router.post(
   '/refresh',
+  refreshRateLimiter,
   validate(authValidation.refresh),
   authController.refresh
 );
@@ -48,6 +60,7 @@ router.post(
 // POST /auth/forgot-password - Request password reset
 router.post(
   '/forgot-password',
+  forgotPasswordRateLimiter,
   validate(authValidation.forgotPassword),
   authController.forgotPassword
 );
@@ -55,6 +68,7 @@ router.post(
 // POST /auth/reset-password - Reset password with token
 router.post(
   '/reset-password',
+  resetPasswordRateLimiter,
   validate(authValidation.resetPassword),
   authController.resetPassword
 );
@@ -68,6 +82,13 @@ router.get(
   '/me',
   authMiddleware,
   authController.getCurrentUser
+);
+
+// GET /users/:id/profile - Get public profile for a user
+router.get(
+  '/users/:id/profile',
+  authMiddleware,
+  authController.getPublicProfile
 );
 
 // PATCH /auth/profile - Update current user profile

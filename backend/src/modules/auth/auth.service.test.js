@@ -54,6 +54,7 @@ let testUniversityId;
     await test9_Refresh_RevokesFamily_OnTokenReuse();
     await test10_Logout_RevokesToken();
     await test11_ForgotPassword_GeneratesResetToken();
+    await test11b_ForgotPassword_ReturnsErrorForNonExistentUser();
     await test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens();
     await test13_VerifyAccessToken_DecodesValidToken();
     await test14_TokenRotation_MaintainsSameFamily();
@@ -469,6 +470,30 @@ let testUniversityId;
 
       // Cleanup
       await User.deleteMany({ email: 'test11@university.edu' });
+    });
+  }
+
+  async function test11b_ForgotPassword_ReturnsErrorForNonExistentUser() {
+    await runTest('Test 11b: ForgotPassword returns 404 for non-existent user', async () => {
+      await User.deleteMany({ email: 'nonexistent@university.edu' });
+
+      // Request password reset for non-existent user
+      try {
+        await authService.forgotPassword({
+          email: 'nonexistent@university.edu',
+          universityId: testUniversityId.toString(),
+        });
+        throw new Error('Should throw error for non-existent user');
+      } catch (error) {
+        if (error.statusCode !== 404) {
+          throw new Error(`Expected 404 error, got ${error.statusCode}`);
+        }
+        if (!error.message.includes('No account found')) {
+          throw new Error(`Expected "No account found" message, got: ${error.message}`);
+        }
+      }
+
+      // Cleanup (nothing to clean)
     });
   }
 

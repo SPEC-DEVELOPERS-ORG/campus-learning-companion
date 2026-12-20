@@ -303,22 +303,14 @@ export async function logout(token) {
  * - Token stored as SHA-256 hash
  * - Return raw token to caller (for email sending)
  * - Token expires in 1 hour
- * - Returns success for non-existent users to prevent user enumeration
+ * - Returns 404 for non-existent users (registered users only)
  */
 export async function forgotPassword({ email, universityId }) {
   const user = await User.findOne({ email, universityId }).select('+passwordResetToken +passwordResetExpires');
   
-  // Always return success to prevent user enumeration attacks
+  // Return 404 for non-existent users (registered users only)
   if (!user) {
-    // Return mock data with same structure to prevent timing attacks
-    return {
-      user: {
-        id: null,
-        email: email,
-        fullName: 'User',
-      },
-      resetToken: crypto.randomBytes(32).toString('hex'), // Generate but don't store
-    };
+    throw new AppError('No account found with that email address', 404);
   }
 
   // Generate password reset token
@@ -515,6 +507,39 @@ export async function updateProfile(userId, updates) {
   await user.save();
 
   return user.getAuthProfile();
+}
+
+/**
+ * Get public profile for a user by ID.
+ *
+ * @param {string} targetUserId - User ObjectId to retrieve
+ * @param {string} requestingUniversityId - University ID of requesting user
+ * @returns {Promise<Object>} User public profile
+ * @throws {AppError} 404 - If user not found or profile is private
+ *
+ * SECURITY:
+ * - Only returns profiles from the same university (multi-tenancy)
+ * - Respects profileVisibility setting
+ * - Uses getPublicProfile() method which excludes sensitive fields
+ */
+export async function getPublicProfile(targetUserId, requestingUniversityId) {
+  const user = await User.findById(targetUserId);
+  
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  // Enforce university isolation - users can only view profiles from their own university
+  if (user.universityId.toString() !== requestingUniversityId) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  // Enforce profile visibility - private profiles cannot be accessed
+  if (!user.profileVisibility) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  return user.getPublicProfile();
 }
 
 /**

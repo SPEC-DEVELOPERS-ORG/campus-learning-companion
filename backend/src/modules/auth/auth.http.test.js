@@ -12,9 +12,10 @@
  * 7. POST /auth/reset-password - Password reset
  * 8. GET /auth/me - Get current user (protected)
  * 9. PATCH /auth/profile - Update profile (protected)
- * 10. Validation errors
- * 11. Invalid/expired tokens
- * 12. Missing authentication
+ * 10. GET /users/:id/profile - Get public profile (protected)
+ * 11. Validation errors
+ * 12. Invalid/expired tokens
+ * 13. Missing authentication
  *
  * DEPENDENCIES:
  * - MongoDB connection (via mongoose)
@@ -68,6 +69,7 @@ let resetToken;
     await test12_Refresh_RejectsInvalidToken();
     await test13_Logout_RevokesToken();
     await test14_ForgotPassword_ReturnsSuccessMessage();
+    await test14b_ForgotPassword_Returns404ForNonExistentUser();
     await test15_ResetPassword_UpdatesPassword();
     await test16_ResetPassword_RejectsInvalidToken();
     await test17_GetMe_ReturnsAuthenticatedUser();
@@ -77,10 +79,16 @@ let resetToken;
     await test21_UpdateProfile_UpdatesProfileVisibility();
     await test22_UpdateProfile_RejectsUnauthenticated();
     await test23_UpdateProfile_RequiresAtLeastOneField();
+    await test24_GetPublicProfile_ReturnsPublicProfile();
+    await test25_GetPublicProfile_RejectsPrivateProfile();
+    await test26_GetPublicProfile_RejectsNonexistentUser();
+    await test27_GetPublicProfile_EnforcesUniversityIsolation();
+    await test28_GetPublicProfile_RequiresAuthentication();
+    await test29_GetCurrentUser_StillWorks();
 
     // Summary
     if (failureCount === 0) {
-      console.log(`\n✅ All 23 tests passed`);
+      console.log(`\n✅ All 29 tests passed`);
       process.exitCode = 0;
     } else {
       console.log(`\n❌ ${failureCount} test(s) failed`);
@@ -430,6 +438,21 @@ let resetToken;
     });
   }
 
+  async function test14b_ForgotPassword_Returns404ForNonExistentUser() {
+    await runTest('Test 14b: POST /auth/forgot-password returns 404 for non-existent user', async () => {
+      const res = await request(app)
+        .post('/api/v1/auth/forgot-password')
+        .send({
+          email: 'nonexistent@university.edu',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(404);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.message.includes('No account found'), 'Should indicate account not found');
+    });
+  }
+
   async function test15_ResetPassword_UpdatesPassword() {
     await runTest('Test 15: POST /auth/reset-password rejects invalid token', async () => {
       // We can't get the raw reset token from HTTP response, so test with invalid token
@@ -560,6 +583,127 @@ let resetToken;
 
       assert(res.body.success === false, 'Response should indicate failure');
       assert(res.body.error.code === 'VALIDATION_ERROR', 'Should return validation error');
+    });
+  }
+
+  async function test24_GetPublicProfile_ReturnsPublicProfile() {
+    await runTest('Test 24: GET /users/:id/profile returns public profile', async () => {
+      // Create a second user with public profile
+      await User.deleteMany({ email: 'publicuser@university.edu' });
+      const publicUser = await User.create({
+        email: 'publicuser@university.edu',
+        password: 'TempPass123!',
+        fullName: 'Public User',
+        universityId: testUniversityId.toString(),
+        emailVerified: true,
+        profileVisibility: true, // Public profile
+      });
+
+      const res = await request(app)
+        .get(`/api/v1/auth/users/${publicUser._id}/profile`)
+        .set('Authorization', `Bearer ${testAccessToken}`)
+        .expect(200);
+
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(res.body.data.profile.fullName === 'Public User', 'Should return user full name');
+      assert(res.body.data.profile.role === 'student', 'Should return role');
+      assert(res.body.data.profile.profileVisibility === true, 'Should return visibility');
+      assert(res.body.data.profile.email === undefined, 'Should NOT expose email');
+      assert(res.body.data.profile.password === undefined, 'Should NOT expose password');
+
+      // Cleanup
+      await User.deleteMany({ email: 'publicuser@university.edu' });
+    });
+  }
+
+  async function test25_GetPublicProfile_RejectsPrivateProfile() {
+    await runTest('Test 25: GET /users/:id/profile rejects private profile', async () => {
+      // Create a user with private profile
+      await User.deleteMany({ email: 'privateuser@university.edu' });
+      const privateUser = await User.create({
+        email: 'privateuser@university.edu',
+        password: 'TempPass123!',
+        fullName: 'Private User',
+        universityId: testUniversityId.toString(),
+        emailVerified: true,
+        profileVisibility: false, // Private profile
+      });
+
+      const res = await request(app)
+        .get(`/api/v1/auth/users/${privateUser._id}/profile`)
+        .set('Authorization', `Bearer ${testAccessToken}`)
+        .expect(404);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'USER_NOT_FOUND', 'Should return user not found');
+
+      // Cleanup
+      await User.deleteMany({ email: 'privateuser@university.edu' });
+    });
+  }
+
+  async function test26_GetPublicProfile_RejectsNonexistentUser() {
+    await runTest('Test 26: GET /users/:id/profile rejects nonexistent user', async () => {
+      const fakeUserId = '507f1f77bcf86cd799439011'; // Valid ObjectId format but doesn't exist
+
+      const res = await request(app)
+        .get(`/api/v1/auth/users/${fakeUserId}/profile`)
+        .set('Authorization', `Bearer ${testAccessToken}`)
+        .expect(404);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'USER_NOT_FOUND', 'Should return user not found');
+    });
+  }
+
+  async function test27_GetPublicProfile_EnforcesUniversityIsolation() {
+    await runTest('Test 27: GET /users/:id/profile enforces university isolation', async () => {
+      // Create a user from a different university
+      const otherUniversityId = new mongoose.Types.ObjectId();
+      await User.deleteMany({ email: 'otheruni@otheruni.edu' });
+      const otherUser = await User.create({
+        email: 'otheruni@otheruni.edu',
+        password: 'TempPass123!',
+        fullName: 'Other University User',
+        universityId: otherUniversityId.toString(),
+        emailVerified: true,
+        profileVisibility: true, // Public profile
+      });
+
+      const res = await request(app)
+        .get(`/api/v1/auth/users/${otherUser._id}/profile`)
+        .set('Authorization', `Bearer ${testAccessToken}`)
+        .expect(404);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'USER_NOT_FOUND', 'Should return user not found (enforces isolation)');
+
+      // Cleanup
+      await User.deleteMany({ email: 'otheruni@otheruni.edu' });
+    });
+  }
+
+  async function test28_GetPublicProfile_RequiresAuthentication() {
+    await runTest('Test 28: GET /users/:id/profile requires authentication', async () => {
+      const res = await request(app)
+        .get(`/api/v1/auth/users/${testUser._id}/profile`)
+        .expect(401);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'MISSING_ACCESS_TOKEN', 'Should require access token');
+    });
+  }
+
+  async function test29_GetCurrentUser_StillWorks() {
+    await runTest('Test 29: GET /auth/me still returns authenticated user profile', async () => {
+      const res = await request(app)
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${testAccessToken}`)
+        .expect(200);
+
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(res.body.data.user.email === 'test1@university.edu', 'Should return user email');
+      assert(res.body.data.user.id !== undefined, 'Should return user id');
     });
   }
 })();

@@ -155,6 +155,20 @@ export const getCurrentUser = asyncHandler(async (req, res) => {
 });
 
 /**
+ * GET /users/:id/profile
+ * Get public profile for a user.
+ * Requires: authMiddleware (req.user set)
+ */
+export const getPublicProfile = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { universityId } = req.user; // Set by authMiddleware
+
+  const profile = await authService.getPublicProfile(id, universityId);
+
+  return sendSuccess(res, { profile });
+});
+
+/**
  * PATCH /auth/profile
  * Update current authenticated user profile.
  * Requires: authMiddleware (req.user set)
@@ -177,5 +191,6 @@ export const authController = {
   forgotPassword,
   resetPassword,
   getCurrentUser,
+  getPublicProfile,
   updateProfile,
 };
