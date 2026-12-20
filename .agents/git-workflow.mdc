@@ -582,11 +582,13 @@ Follow the same review and safety rules even when the process is expedited.
 
 ## 25. Release Tags
 
-Tag meaningful, verified milestones on the verified merged `main` commit, not on whichever branch is currently checked out:
+Tag meaningful, verified milestones on the verified merged `main` commit, not on whichever branch is currently checked out. Fetch `origin/main` and verify the merged release commit, then replace the illustrative SHA below with that verified full commit SHA before running the commands:
 
 ```bash
 git fetch origin main
-git tag v0.1.0 <verified-main-commit-sha>   # the verified origin/main release commit
+# Replace with the verified merged origin/main commit SHA before running:
+RELEASE_COMMIT=0123456789abcdef0123456789abcdef01234567
+git tag v0.1.0 "$RELEASE_COMMIT"
 git push origin v0.1.0
 ```
 

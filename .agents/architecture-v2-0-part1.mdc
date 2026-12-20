@@ -525,7 +525,7 @@ Shared concerns (authentication middleware, university isolation helper, error h
 
 ## 4.7 University Isolation at System Level
 
-Every university-owned record carries a `universityId`. The authenticated token carries the user's `universityId`. Scope middleware attaches that trusted value to the request (`req.universityId`); it does not filter database queries itself. Every service must apply the trusted `req.universityId` scope to all of its database queries and mutations so records are restricted to the caller's university. Client-supplied `universityId` values are ignored for normal operations.
+Every university-owned record carries a `universityId`. The authenticated token carries the user's `universityId`. Scope middleware attaches that trusted value to the request (`req.universityId`); it does not filter database queries itself. Every service must apply the trusted `req.universityId` scope to all of its database queries and mutations so records are restricted to the caller's university. Academic routes reject client-supplied `universityId` fields in the request body or query with `400 VALIDATION_ERROR`, while other routes may strip the field in shared middleware; client-supplied `universityId` values are never trusted for normal operations.
 
 ## 4.8 Deployment View
 
@@ -907,7 +907,7 @@ This approach is simpler to operate than a separate database per university and 
 | Layer | Behavior |
 |-------|----------|
 | Authentication | Token contains `userId`, `role` and `universityId`. These values are trusted. |
-| Middleware | Attaches `universityId` to the request context. Rejects any attempt by the client to supply a different `universityId` for normal operations. |
+| Middleware | Attaches the trusted `universityId` to the request context. Academic routes reject client-supplied `universityId` in the body or query with `400 VALIDATION_ERROR`; other routes may strip the field. |
 | Services | All find, create, update and delete operations automatically scope by the context `universityId`. |
 | Models / Indexes | Compound unique indexes include `universityId` (for example: `universityId + fileHash`). |
 
@@ -958,7 +958,7 @@ Because isolation is a security property, it must be tested, not only designed. 
 | Student of A tries to download a resource belonging to B | Denied |
 | Moderator of A tries to approve a resource of B | Denied |
 | AI retrieval for a student of A | Only resources of A are considered |
-| Client sends a forged `universityId` in the body | Ignored; server uses the token's `universityId` |
+| Client sends a forged `universityId` in the body or query | Rejected with `400 VALIDATION_ERROR` on Academic routes; other routes may strip the field and use the token's `universityId` |
 
 ## 7.9 Why Not Database-per-University
 
@@ -1006,7 +1006,7 @@ MongoDB Atlas with Mongoose is the confirmed database for the MVP. Reasons:
 | `reports` | User reports against resources, profiles or suggestions |
 | `projectsuggestions` | AI-generated course project ideas |
 | `projects` | Student projects linked to suggestions |
-| `activitylogs` | Required MVP audit trail for moderation decisions, important admin actions and security events (DEC-14) |
+| `activityLogs` | Required MVP audit trail for moderation decisions, important admin actions and security events (DEC-14) |
 
 ## 8.3 Key Fields by Collection
 

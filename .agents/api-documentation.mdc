@@ -100,7 +100,7 @@ For paginated responses, `meta` includes `page`, `limit`, `total` and `totalPage
 | POST | `/auth/forgot-password` | Request a password-reset link. |
 | POST | `/auth/reset-password` | Consume single-use reset token and set new password. |
 
-> **Status (Phase 1):** These authentication endpoints are planned and the auth router is not yet mounted in `backend/src/app.js`; `/api/v1/auth/*` requests return `404` until Module 1 integration.
+> **Status (Phase 1):** These authentication endpoints are planned and the auth router is not yet mounted in `backend/src/app.js`. Because the `/api/v1` academic router is mounted with placeholder `authMiddleware` and shared scope middleware, valid JSON requests to `POST /api/v1/auth/login` leave `req.user` unset and are rejected by scope middleware with `401 UNAUTHENTICATED` until Module 1 integration.
 
 ### Authentication and session notes
 
