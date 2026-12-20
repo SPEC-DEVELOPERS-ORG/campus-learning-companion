@@ -639,6 +639,54 @@ button:disabled {
   white-space: pre;
 }
 
+/* Markdown tables */
+.ai-table-wrapper {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0 0 12px;
+}
+
+.ai-markdown table {
+  width: 100%;
+  max-width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+}
+
+.ai-markdown th,
+.ai-markdown td {
+  padding: 8px 10px;
+  border: 1px solid var(--color-ai-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.ai-markdown th {
+  background: var(--color-blue-50);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.ai-markdown td {
+  color: var(--color-text-secondary);
+}
+
+.ai-markdown th.ai-table__th--left,
+.ai-markdown td.ai-table__td--left {
+  text-align: left;
+}
+
+.ai-markdown th.ai-table__th--right,
+.ai-markdown td.ai-table__td--right {
+  text-align: right;
+}
+
+.ai-markdown th.ai-table__th--center,
+.ai-markdown td.ai-table__td--center {
+  text-align: center;
+}
+
 /* Typing indicator */
 .ai-typing {
   width: 100%;
