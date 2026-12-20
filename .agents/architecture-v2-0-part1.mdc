@@ -525,7 +525,7 @@ Shared concerns (authentication middleware, university isolation helper, error h
 
 ## 4.7 University Isolation at System Level
 
-Every university-owned record carries a `universityId`. The authenticated token carries the user's `universityId`. A central middleware forces every query and mutation to operate only on records that match the token's `universityId`. Client-supplied `universityId` values are ignored for normal operations.
+Every university-owned record carries a `universityId`. The authenticated token carries the user's `universityId`. Scope middleware attaches that trusted value to the request (`req.universityId`); it does not filter database queries itself. Every service must apply the trusted `req.universityId` scope to all of its database queries and mutations so records are restricted to the caller's university. Client-supplied `universityId` values are ignored for normal operations.
 
 ## 4.8 Deployment View
 
@@ -898,7 +898,7 @@ The chosen strategy is a **shared database with university-level isolation**:
 - One MongoDB cluster serves all universities
 - Every university-owned record carries a `universityId` field
 - The authenticated user's `universityId` is taken from the token, never from the client request
-- A central middleware forces every query and mutation to include the correct `universityId`
+- Shared scope middleware attaches the trusted `universityId` to the request context; every service must apply that scope to its database queries and mutations
 
 This approach is simpler to operate than a separate database per university and is sufficient for the expected scale of the pilot and early growth.
 
@@ -972,7 +972,7 @@ The shared database with strong `universityId` enforcement is the pragmatic and 
 
 ## 7.10 Summary
 
-University isolation is a central, non-negotiable property of Campus Resource Hub. It is implemented by carrying `universityId` on every relevant record, placing the user's `universityId` in the authentication token, and enforcing the correct scope in a single middleware used by all modules. Isolation tests are required before the pilot is considered ready for release.
+University isolation is a central, non-negotiable property of Campus Resource Hub. It is implemented by carrying `universityId` on every relevant record, placing the user's `universityId` in the authentication token, attaching that trusted scope to every request through shared middleware, and requiring every service to apply the scope to all database queries and mutations. Isolation tests are required before the pilot is considered ready for release.
 
 ---
 
@@ -1006,7 +1006,7 @@ MongoDB Atlas with Mongoose is the confirmed database for the MVP. Reasons:
 | `reports` | User reports against resources, profiles or suggestions |
 | `projectsuggestions` | AI-generated course project ideas |
 | `projects` | Student projects linked to suggestions |
-| `activitylogs` | Proposed – audit trail of important actions |
+| `activitylogs` | Required MVP audit trail for moderation decisions, important admin actions and security events (DEC-14) |
 
 ## 8.3 Key Fields by Collection
 
@@ -1034,12 +1034,12 @@ These indexes enforce business rules and protect isolation:
 
 | Index | Purpose |
 |-------|---------|
-| `resources: { universityId: 1, fileHash: 1 }` unique | Prevent duplicate files inside one university (LIB-06) |
+| `resources: { universityId: 1, fileHash: 1 }` unique, partial on `{ fileHash: { $type: "string" } }` | Prevent duplicate uploaded files inside one university (LIB-06). Link-only resources without a `fileHash` (for example videos) are excluded; uploaded files must carry a `fileHash`. |
 | `requestvotes: { requestId: 1, userId: 1 }` unique | Prevent double voting (REQ-03) |
 | `projects: { studentId: 1, suggestionId: 1 }` unique | One project per student per suggestion (BL-04) |
 | `resources: { universityId: 1, status: 1, courseId: 1 }` | Fast search of approved resources |
 | `users: { email: 1 }` unique | Prevent duplicate accounts |
-| `curriculums: { universityId: 1, departmentId: 1, year: 1, semester: 1, courseId: 1 }` | Support academic structure queries |
+| `curriculums: { universityId: 1, departmentId: 1, academicYear: 1, semester: 1, courseId: 1 }` unique | Support academic structure queries and prevent duplicate curriculum placements |
 
 ## 8.5 File Storage (GridFS)
 
@@ -1049,6 +1049,7 @@ Resource files are stored in MongoDB GridFS. Metadata lives in the `resources` c
 
 - `universityId` is required on every university-owned document
 - Client-supplied `universityId` is never trusted for writes
+- Uploaded resource files require a `fileHash`; link-only resources (for example videos) may omit it
 - Referential integrity (for example `courseId` must exist) is checked in the service layer
 - Soft states (pending, unpublished, closed) are preferred over hard deletes where history matters
 - Suggestions are archived, never deleted, because projects refer to them
@@ -1064,9 +1065,9 @@ For the pilot the following seed data is required:
 - At least one Term marked as current
 - Optional sample course outlines
 
-## 8.8 Proposed activityLogs Collection
+## 8.8 activityLogs Collection (Required MVP)
 
-A simple `activityLogs` collection is proposed for audit purposes (moderation decisions, important admin actions). Decision on whether to implement it in the MVP is still open.
+A simple `activityLogs` collection is required in the MVP as the 17th collection (locked decision DEC-14). It records audit events for moderation decisions, important admin actions and security events.
 
 ## 8.9 Summary
 
@@ -1095,7 +1096,7 @@ This part describes how the backend exposes its capabilities to the frontend and
 | Validation | Zod schemas on every endpoint; invalid input returns 400 with clear messages |
 | Success response | Consistent envelope: `{ success: true, data: ... }` |
 | Error response | Consistent envelope: `{ success: false, error: { code, message } }` |
-| Pagination | `page` and `limit` query parameters; response includes `total` and `hasMore` |
+| Pagination | `page` and `limit` query parameters; response `meta` includes `page`, `limit`, `total` and `totalPages` |
 | Timestamps | ISO 8601 strings |
 
 ## 9.3 Core Endpoint Groups
@@ -1115,7 +1116,7 @@ This part describes how the backend exposes its capabilities to the frontend and
 - `GET /api/v1/universities/:id`
 - `GET /api/v1/departments`
 - `GET /api/v1/courses`
-- `GET /api/v1/curriculums`
+- `GET /api/v1/curriculum`
 - Admin CRUD endpoints for departments, courses, curriculum, terms, outlines
 
 **Library**
@@ -1672,7 +1673,7 @@ This part describes how the architecture can grow after the MVP without requirin
 | Additional departments at Jimma | No architectural change required; add data only |
 | Additional universities | Create University record + seed academic structure; isolation already enforced |
 | Email notifications | Add behind the existing email adapter |
-| Richer activity / audit log | Promote the proposed `activityLogs` collection |
+| Richer activity / audit log | Extend the required MVP `activityLogs` collection with additional event detail or retention |
 | Stronger Admin MFA | TOTP or similar on top of existing auth |
 
 ## 15.3 Medium-Term Possibilities

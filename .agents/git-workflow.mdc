@@ -582,12 +582,15 @@ Follow the same review and safety rules even when the process is expedited.
 
 ## 25. Release Tags
 
-Tag meaningful, verified milestones:
+Tag meaningful, verified milestones on the verified merged `main` commit, not on whichever branch is currently checked out:
 
 ```bash
-git tag v0.1.0
+git fetch origin main
+git tag v0.1.0 <verified-main-commit-sha>   # the verified origin/main release commit
 git push origin v0.1.0
 ```
+
+After a squash merge, the feature branch commit is not the merged release commit; verify and tag the merged `origin/main` commit explicitly so the tag includes all merged changes.
 
 Suggested milestones for NEXORA:
 

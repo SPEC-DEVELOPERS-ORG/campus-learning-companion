@@ -35,7 +35,7 @@ The deployment-specific host is not specified in the architecture document.
 | Documentation | OpenAPI 3.x and Swagger UI |
 | Response language | English response messages |
 | Caching | No HTTP caching in the MVP |
-| Health endpoint | No dedicated `/health` API endpoint in the MVP |
+| Health endpoint | `GET /health` is exposed at the app root (outside `/api/v1`) as a scaffolding/liveness check; it is not a dedicated MVP API endpoint |
 
 ---
 
@@ -46,7 +46,6 @@ The deployment-specific host is not specified in the architecture document.
 ```json
 {
   "success": true,
-  "message": "Resources retrieved successfully",
   "data": [],
   "meta": {
     "page": 1,
@@ -62,9 +61,9 @@ The deployment-specific host is not specified in the architecture document.
 ```json
 {
   "success": false,
-  "message": "Resource not found",
   "error": {
-    "code": "RESOURCE_NOT_FOUND"
+    "code": "RESOURCE_NOT_FOUND",
+    "message": "Resource not found"
   }
 }
 ```
@@ -101,6 +100,8 @@ For paginated responses, `meta` includes `page`, `limit`, `total` and `totalPage
 | POST | `/auth/forgot-password` | Request a password-reset link. |
 | POST | `/auth/reset-password` | Consume single-use reset token and set new password. |
 
+> **Status (Phase 1):** These authentication endpoints are planned and the auth router is not yet mounted in `backend/src/app.js`; `/api/v1/auth/*` requests return `404` until Module 1 integration.
+
 ### Authentication and session notes
 
 Access tokens are short-lived and held in frontend memory. Refresh tokens are delivered in secure HttpOnly cookies and stored hashed in MongoDB. Refresh rotates the token, invalidates the previous token and issues a new pair. Reuse of a previously invalidated token revokes the token family. Production cookies require `Secure` and an appropriate `SameSite` policy. Cookie path/domain and expiry are *To Be Finalized During Implementation*.
@@ -121,7 +122,7 @@ Access tokens are short-lived and held in frontend memory. Refresh tokens are de
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET / POST | `/universities` | List/create universities; creation is Admin-only. |
+| GET / POST | `/universities` | `GET` lists universities within the caller's scope. `POST` creation is deferred for Phase 1 and returns `403 FORBIDDEN` for authenticated Admin requests; internal provisioning remains available through the service layer. |
 | GET / PATCH | `/universities/:id` | Read/update university configuration. |
 | GET / POST | `/departments` | List/create departments. |
 | GET / PATCH | `/departments/:id` | Read/update department. |
