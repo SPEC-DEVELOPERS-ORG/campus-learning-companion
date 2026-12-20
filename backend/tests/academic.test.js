@@ -968,6 +968,105 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     );
   });
 
+  it('does not overwrite a concurrent term edit when a current-term transaction retries', async () => {
+    const termModel = createMemoryModel();
+    const initialCurrent = {
+      _id: TERM_A,
+      universityId: UNIV_A,
+      label: 'Current',
+      startDate: new Date('2026-01-01'),
+      endDate: new Date('2026-06-01'),
+      isCurrent: true,
+      __v: 0,
+    };
+    const initialTarget = {
+      _id: TERM_B,
+      universityId: UNIV_A,
+      label: 'Next',
+      startDate: new Date('2026-09-01'),
+      endDate: new Date('2027-01-15'),
+      isCurrent: false,
+      __v: 0,
+    };
+    const concurrentTarget = {
+      ...cloneDoc(initialTarget),
+      label: 'Concurrent edit',
+      __v: 1,
+    };
+    const restoreCommittedState = () => {
+      termModel.store.length = 0;
+      termModel.store.push(cloneDoc(initialCurrent), cloneDoc(concurrentTarget));
+    };
+    termModel.store.push(cloneDoc(initialCurrent), cloneDoc(initialTarget));
+
+    const originalStartSession = termModel.startSession.bind(termModel);
+    termModel.startSession = async () => {
+      const session = await originalStartSession();
+      let attempts = 0;
+      session.withTransaction = async (fn) => {
+        while (attempts < 2) {
+          attempts += 1;
+          try {
+            const result = await fn(session);
+            session.committed = true;
+            session.events.push('commit');
+            return result;
+          } catch (err) {
+            session.events.push('abort');
+            restoreCommittedState();
+            if (
+              attempts === 1 &&
+              err &&
+              Array.isArray(err.errorLabels) &&
+              err.errorLabels.includes('TransientTransactionError')
+            ) {
+              continue;
+            }
+            session.aborted = true;
+            throw err;
+          }
+        }
+        throw new Error('transaction did not converge');
+      };
+      return session;
+    };
+
+    const originalFindOneAndUpdate = termModel.findOneAndUpdate.bind(termModel);
+    let firstWrite = true;
+    termModel.findOneAndUpdate = async (filter, update, options) => {
+      if (firstWrite) {
+        firstWrite = false;
+        const conflict = new Error('WriteConflict');
+        conflict.errorLabels = ['TransientTransactionError'];
+        const target = termModel.store.find((term) => term._id === TERM_B);
+        target.label = 'Concurrent edit';
+        target.__v = 1;
+        throw conflict;
+      }
+      return originalFindOneAndUpdate(filter, update, options);
+    };
+
+    const service = createAcademicService({ Term: termModel });
+    await assert.rejects(
+      () =>
+        service.updateTerm(
+          TERM_B,
+          { isCurrent: true, label: 'Promote B' },
+          UNIV_A
+        ),
+      (err) => err.statusCode === 409 && err.code === 'TERM_CONCURRENT_UPDATE'
+    );
+
+    const current = termModel.store.find((term) => term._id === TERM_A);
+    const target = termModel.store.find((term) => term._id === TERM_B);
+    assert.equal(current.isCurrent, true);
+    assert.equal(current.__v, 0);
+    assert.equal(target.label, 'Concurrent edit');
+    assert.equal(target.isCurrent, false);
+    assert.equal(target.__v, 1);
+    assert.equal(termModel.sessions[0].events.filter((event) => event === 'abort').length, 2);
+  });
+
   it('rejects non-boolean isCurrent values before term current-state decisions', async () => {
     const termModel = createMemoryModel();
     termModel.store.push(

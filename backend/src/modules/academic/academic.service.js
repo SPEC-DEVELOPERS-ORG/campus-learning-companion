@@ -621,6 +621,11 @@ export function createAcademicService(deps = {}) {
         'isCurrent',
       ]);
 
+      // Pin the first observed target state so a driver-level withTransaction
+      // retry cannot adopt a newer version and silently overwrite a concurrent
+      // edit; a retry after a concurrent change must still return 409.
+      let observedTarget = null;
+
       const applyUpdate = async (session) => {
         const existing = session
           ? await models.Term.findOne({ _id: id, universityId }, null, { session })
@@ -630,8 +635,16 @@ export function createAcademicService(deps = {}) {
           throw new AppError('Term not found', HTTP_STATUS.NOT_FOUND, 'TERM_NOT_FOUND');
         }
 
-        const nextStart = update.startDate !== undefined ? update.startDate : existing.startDate;
-        const nextEnd = update.endDate !== undefined ? update.endDate : existing.endDate;
+        if (!observedTarget) {
+          observedTarget = {
+            __v: existing.__v ?? 0,
+            startDate: existing.startDate,
+            endDate: existing.endDate,
+          };
+        }
+
+        const nextStart = update.startDate !== undefined ? update.startDate : observedTarget.startDate;
+        const nextEnd = update.endDate !== undefined ? update.endDate : observedTarget.endDate;
         assertValidTermDateRange(nextStart, nextEnd);
 
         if (update.isCurrent === true) {
@@ -642,15 +655,15 @@ export function createAcademicService(deps = {}) {
           );
         }
 
-        const expectedVersion = existing.__v ?? 0;
+        const expectedVersion = observedTarget.__v;
         const options = { new: true, runValidators: true };
         if (session) {
           options.session = session;
         }
         const writeFilter = { _id: id, universityId, __v: expectedVersion };
         if (update.startDate !== undefined || update.endDate !== undefined) {
-          writeFilter.startDate = existing.startDate;
-          writeFilter.endDate = existing.endDate;
+          writeFilter.startDate = observedTarget.startDate;
+          writeFilter.endDate = observedTarget.endDate;
         }
         const updated = await models.Term.findOneAndUpdate(
           writeFilter,
