@@ -197,6 +197,23 @@ userSchema.statics.hashToken = function (token) {
 };
 
 /**
+ * Hash password using argon2id.
+ * This is a STATIC method - call it as User.hashPassword(password).
+ * Used when password needs to be hashed outside of the save hook.
+ *
+ * @param {string} password - Plaintext password
+ * @returns {Promise<string>} Hashed password
+ */
+userSchema.statics.hashPassword = async function (password) {
+  return await argon2.hash(password, {
+    type: argon2.argon2id,
+    memoryCost: 19456, // 19 MiB
+    timeCost: 2,
+    parallelism: 1,
+  });
+};
+
+/**
  * Hash password using argon2id before saving to database.
  *
  * @param {string} password - Plaintext password

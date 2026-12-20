@@ -94,6 +94,7 @@ export function validateTestDatabase(uri, nodeEnv = process.env.NODE_ENV) {
 
 /**
  * Extract database name from MongoDB URI.
+ * Uses proper URI parsing to prevent path traversal attacks.
  * 
  * Supports various URI formats:
  * - mongodb://localhost:27017/dbname
@@ -106,26 +107,29 @@ export function validateTestDatabase(uri, nodeEnv = process.env.NODE_ENV) {
  */
 function extractDatabaseName(uri) {
   try {
-    // Remove protocol
-    const withoutProtocol = uri.replace(/^mongodb(\+srv)?:\/\//, '');
+    // Parse URI properly to handle path normalization
+    const url = new URL(uri);
     
-    // Remove authentication (user:pass@)
-    const withoutAuth = withoutProtocol.replace(/^[^@]+@/, '');
+    // Get pathname and remove leading slash
+    let pathname = url.pathname.substring(1);
     
-    // Split by '/' to get path part
-    const parts = withoutAuth.split('/');
-    if (parts.length < 2) {
+    // Decode URL encoding (prevents %70roduction bypass)
+    pathname = decodeURIComponent(pathname);
+    
+    // Normalize path to prevent ../production bypass
+    // Split by / and filter out empty, '.', and '..' segments
+    const segments = pathname.split('/').filter(seg => seg && seg !== '.' && seg !== '..');
+    
+    if (segments.length === 0) {
       return null;
     }
     
-    // Database name is after the first '/'
-    const dbWithOptions = parts[1];
-    
-    // Remove query parameters
-    const dbName = dbWithOptions.split('?')[0];
+    // Take the first valid segment as database name
+    const dbName = segments[0];
     
     return dbName || null;
   } catch (error) {
+    // If URL parsing fails, return null
     return null;
   }
 }

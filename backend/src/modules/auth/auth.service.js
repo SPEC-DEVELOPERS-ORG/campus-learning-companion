@@ -213,27 +213,48 @@ export async function refresh(token) {
 
   const { jti: tokenId, userId, universityId } = payload;
 
-  // Find refresh token in database
-  const tokenDoc = await RefreshToken.findOne({ tokenId }).populate('userId');
+  // Atomically claim the refresh token (prevents race conditions)
+  // Uses findOneAndUpdate to ensure only one concurrent request can claim the token
+  const tokenDoc = await RefreshToken.findOneAndUpdate(
+    {
+      tokenId,
+      isRevoked: false,
+      expiresAt: { $gt: new Date() }
+    },
+    {
+      isRevoked: true,
+      revokedAt: new Date()
+    },
+    {
+      new: false // Return the document before update
+    }
+  ).populate('userId');
+
+  // If no document found, token was already used, expired, or doesn't exist
   if (!tokenDoc) {
-    throw new AppError('Refresh token not found', HTTP_STATUS.UNAUTHORIZED, 'REFRESH_TOKEN_NOT_FOUND');
-  }
-
-  // Check if token already revoked (reuse attack)
-  if (tokenDoc.isRevoked) {
-    // Revoke entire family (all tokens with same family)
-    await RefreshToken.revokeFamily(tokenDoc.family);
-    throw new AppError(
-      'Token reuse detected. All tokens in this family have been revoked.',
-      HTTP_STATUS.UNAUTHORIZED,
-      'TOKEN_REUSE_DETECTED'
-    );
-  }
-
-  // Check if token expired
-  if (tokenDoc.isExpired()) {
-    await tokenDoc.revoke();
-    throw new AppError('Refresh token expired', HTTP_STATUS.UNAUTHORIZED, 'REFRESH_TOKEN_EXPIRED');
+    // Try to find the token to determine the specific error
+    const existingToken = await RefreshToken.findOne({ tokenId });
+    
+    if (!existingToken) {
+      throw new AppError('Refresh token not found', HTTP_STATUS.UNAUTHORIZED, 'REFRESH_TOKEN_NOT_FOUND');
+    }
+    
+    if (existingToken.isRevoked) {
+      // Token was already used - reuse attack detected
+      await RefreshToken.revokeFamily(existingToken.family);
+      throw new AppError(
+        'Token reuse detected. All tokens in this family have been revoked.',
+        HTTP_STATUS.UNAUTHORIZED,
+        'TOKEN_REUSE_DETECTED'
+      );
+    }
+    
+    if (existingToken.isExpired()) {
+      throw new AppError('Refresh token expired', HTTP_STATUS.UNAUTHORIZED, 'REFRESH_TOKEN_EXPIRED');
+    }
+    
+    // Fallback error
+    throw new AppError('Refresh token not valid', HTTP_STATUS.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN');
   }
 
   // Verify token belongs to correct user and university
@@ -243,10 +264,8 @@ export async function refresh(token) {
     throw new AppError('Token user mismatch', HTTP_STATUS.UNAUTHORIZED, 'TOKEN_USER_MISMATCH');
   }
 
-  // Mark current token as revoked (rotation)
-  await tokenDoc.revoke();
-
   // Generate new token pair in same family
+  // Token is already marked as revoked by the atomic update above
   const { accessToken, refreshToken: newRefreshToken, refreshTokenDoc } = await generateTokenPair(
     user,
     tokenDoc.deviceInfo,
@@ -395,19 +414,39 @@ export async function forgotPassword({ email, universityId }) {
  * @throws {AppError} 400 - If token invalid or expired
  *
  * SECURITY:
+ * - Atomic token consumption and password update (prevents race conditions)
  * - Token hash comparison
  * - Token expiry enforcement
- * - Token cleared after successful reset
  * - Password hashed with Argon2id
  * - Revoke all refresh tokens (force re-login on all devices)
  */
 export async function resetPassword({ token, newPassword }) {
   const tokenHash = User.hashToken(token);
 
-  const user = await User.findOne({
-    passwordResetToken: tokenHash,
-    passwordResetExpires: { $gt: new Date() },
-  }).select('+passwordResetToken +passwordResetExpires +password');
+  // Hash the new password first (outside of transaction)
+  const hashedPassword = await User.hashPassword(newPassword);
+
+  // Atomically consume the reset token and update password
+  // This prevents race conditions where two resets could both succeed
+  const user = await User.findOneAndUpdate(
+    {
+      passwordResetToken: tokenHash,
+      passwordResetExpires: { $gt: new Date() }
+    },
+    {
+      $set: { 
+        password: hashedPassword  // Pre-hashed password
+      },
+      $unset: { 
+        passwordResetToken: 1,
+        passwordResetExpires: 1
+      }
+    },
+    {
+      new: true,  // Return updated document
+      runValidators: false  // Skip validators since we pre-hashed
+    }
+  );
 
   if (!user) {
     throw new AppError(
@@ -416,12 +455,6 @@ export async function resetPassword({ token, newPassword }) {
       'INVALID_RESET_TOKEN'
     );
   }
-
-  // Update password (will be hashed by pre-save hook)
-  user.password = newPassword;
-  user.passwordResetToken = null;
-  user.passwordResetExpires = null;
-  await user.save();
 
   // Revoke all refresh tokens for this user (force re-login on all devices)
   await RefreshToken.revokeAllUserTokens(user._id);

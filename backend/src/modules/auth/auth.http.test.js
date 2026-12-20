@@ -304,7 +304,12 @@ let resetToken;
 
   async function test6b_ResendVerification_ReturnsGenericSuccessForVerifiedUser() {
     await runTest('Test 6b: POST /auth/resend-verification returns generic success for verified user', async () => {
-      // Use test1 user which is already verified
+      // Ensure test1 user is verified before testing
+      testUser.emailVerified = true;
+      testUser.emailVerificationToken = null;
+      testUser.emailVerificationExpires = null;
+      await testUser.save();
+      
       const res = await request(app)
         .post('/api/v1/auth/resend-verification')
         .send({

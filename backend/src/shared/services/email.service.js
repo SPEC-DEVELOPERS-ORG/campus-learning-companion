@@ -13,6 +13,7 @@
  * - Tokens are only sent via email (never in API responses)
  * - Email delivery failures are logged but not exposed to users
  * - API credentials read from environment variables only
+ * - HTML content is escaped to prevent injection attacks
  *
  * TESTING:
  * - Mock Resend in tests using dependency injection
@@ -21,6 +22,20 @@
 
 import { Resend } from 'resend';
 import { env } from '../../config/env.js';
+
+/**
+ * Escape HTML to prevent injection attacks.
+ * @param {string} value - The value to escape
+ * @returns {string} HTML-safe string
+ */
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 // Initialize Resend client
 let resendClient = null;
@@ -103,7 +118,7 @@ export async function sendVerificationEmail({ email, fullName, verificationToken
                     <tr>
                       <td style="padding: 20px 40px;">
                         <p style="margin: 0 0 16px 0; color: #666666; font-size: 16px; line-height: 1.5;">
-                          Hi ${fullName},
+                          Hi ${escapeHtml(fullName)},
                         </p>
                         <p style="margin: 0 0 16px 0; color: #666666; font-size: 16px; line-height: 1.5;">
                           Thank you for registering! Please verify your email address by clicking the button below:
@@ -231,7 +246,7 @@ export async function sendPasswordResetEmail({ email, fullName, resetToken }) {
                     <tr>
                       <td style="padding: 20px 40px;">
                         <p style="margin: 0 0 16px 0; color: #666666; font-size: 16px; line-height: 1.5;">
-                          Hi ${fullName},
+                          Hi ${escapeHtml(fullName)},
                         </p>
                         <p style="margin: 0 0 16px 0; color: #666666; font-size: 16px; line-height: 1.5;">
                           We received a request to reset your password. Click the button below to create a new password:
@@ -355,7 +370,7 @@ export async function sendPasswordChangedNotification({ email, fullName }) {
                     <tr>
                       <td style="padding: 20px 40px;">
                         <p style="margin: 0 0 16px 0; color: #666666; font-size: 16px; line-height: 1.5;">
-                          Hi ${fullName},
+                          Hi ${escapeHtml(fullName)},
                         </p>
                         <p style="margin: 0 0 16px 0; color: #666666; font-size: 16px; line-height: 1.5;">
                           Your password has been successfully changed. All active sessions have been logged out for security.
