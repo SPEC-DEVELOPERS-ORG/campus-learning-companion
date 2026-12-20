@@ -45,6 +45,25 @@ describe('requestService listing', () => {
     expect(lastPage.meta.page).toBe(3);
   });
 
+  it('normalizes fractional page numbers before slicing', async () => {
+    const seed = Array.from({ length: 7 }, (_, index) =>
+      makeRequest({
+        id: `req_${index + 1}`,
+        title: `Request number ${index + 1}`,
+        createdAt: `2026-12-0${index + 1}T10:00:00.000Z`,
+      }),
+    );
+    const service = makeService(seed);
+
+    const first = await service.listRequests({ page: 1.9, limit: 3 });
+    expect(first.meta.page).toBe(1);
+    expect(first.data.map((item) => item.id)).toEqual(['req_7', 'req_6', 'req_5']);
+
+    const second = await service.listRequests({ page: 2.7, limit: 3 });
+    expect(second.meta.page).toBe(2);
+    expect(second.data.map((item) => item.id)).toEqual(['req_4', 'req_3', 'req_2']);
+  });
+
   it('searches by title, filters by course and status', async () => {
     const service = makeService([
       makeRequest({ id: 'req_a', title: 'Database notes', courseId: 'course_se310' }),
@@ -139,6 +158,39 @@ describe('requestService creation', () => {
         owner,
       ),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', status: 400 });
+  });
+});
+
+describe('requestService request ids', () => {
+  const payload = {
+    title: 'Need linear algebra notes',
+    description: 'Chapter summaries for eigenvalues and eigenvectors.',
+    courseId: 'course_math150',
+    wantedType: 'notes',
+  };
+
+  it('generates unique ids across independent service instances', async () => {
+    const first = createRequestService({ seed: [], latencyMs: 0 });
+    const second = createRequestService({ seed: [], latencyMs: 0 });
+
+    const created = await Promise.all([
+      first.createRequest(payload, owner),
+      first.createRequest(payload, owner),
+      second.createRequest(payload, owner),
+      second.createRequest(payload, owner),
+    ]);
+
+    const ids = created.map((request) => request.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    ids.forEach((id) => expect(id).toMatch(/^req_/));
+  });
+
+  it('does not reuse an id already present in the seed', async () => {
+    const service = makeService([makeRequest({ id: 'req_new_1' })]);
+
+    const created = await service.createRequest(payload, owner);
+
+    expect(created.id).not.toBe('req_new_1');
   });
 });
 

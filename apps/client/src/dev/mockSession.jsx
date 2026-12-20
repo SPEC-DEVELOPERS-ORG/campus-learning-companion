@@ -17,11 +17,18 @@
  */
 
 import { useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { AUTH_STATUS } from '../shared/auth/AuthContext.jsx';
 import { DEMO_CURRENT_USER } from '../features/requests/data/mockRequests.js';
 import { isDevMockAuthEnabled } from './mockAuthFlag.js';
 
 export const MOCK_SESSION_QUERY_PARAM = 'demo';
+export const MOCK_SESSION_QUERY_VALUE = '1';
+
+/** Only the exact `?demo=1` enables the mock session. */
+export function hasDemoSession(params) {
+  return params.get(MOCK_SESSION_QUERY_PARAM) === MOCK_SESSION_QUERY_VALUE;
+}
 
 /**
  * Shape matches what the UI reads from AuthContext (`id`, `fullName`,
@@ -45,7 +52,7 @@ export function getDevMockAuth() {
   if (!isDevMockAuthEnabled || typeof window === 'undefined') return undefined;
 
   const params = new URLSearchParams(window.location.search);
-  if (!params.has(MOCK_SESSION_QUERY_PARAM)) return undefined;
+  if (!hasDemoSession(params)) return undefined;
 
   return { status: AUTH_STATUS.AUTHENTICATED, user: DEV_MOCK_USER, error: null };
 }
@@ -55,20 +62,28 @@ export function getDevMockAuth() {
  * Rendering only: it does not authenticate anyone.
  */
 export function DevMockSession({ children }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+
   useEffect(() => {
     if (!isDevMockAuthEnabled) return;
 
-    const params = new URLSearchParams(window.location.search);
-    if (!params.has(MOCK_SESSION_QUERY_PARAM)) return;
+    const params = new URLSearchParams(location.search);
+    if (!hasDemoSession(params)) return;
 
     params.delete(MOCK_SESSION_QUERY_PARAM);
-    const query = params.toString();
-    window.history.replaceState(
-      {},
-      '',
-      `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`,
+    const search = params.toString();
+    // Router-aware replace keeps React Router's location in sync and
+    // preserves every other query parameter and the URL hash.
+    navigate(
+      {
+        pathname: location.pathname,
+        search: search ? `?${search}` : '',
+        hash: location.hash,
+      },
+      { replace: true },
     );
-  }, []);
+  }, [navigate, location]);
 
   return children;
 }

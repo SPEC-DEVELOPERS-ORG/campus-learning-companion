@@ -62,4 +62,18 @@ describe('RequestFilters', () => {
 
     expect(onClear).toHaveBeenCalledTimes(1);
   });
+
+  it('clears the local search draft when clearing filters', async () => {
+    const user = userEvent.setup();
+    const { onClear } = renderFilters({ search: 'database', hasActiveFilters: true });
+
+    const input = screen.getByLabelText(/Search requests by title/i);
+    await user.clear(input);
+    await user.type(input, 'unsaved draft');
+
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }));
+
+    expect(input).toHaveValue('');
+    expect(onClear).toHaveBeenCalledTimes(1);
+  });
 });

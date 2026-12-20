@@ -73,6 +73,26 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
   }));
   let createdCount = 0;
 
+  /**
+   * Collision-resistant id for a new request. A per-instance counter alone
+   * repeats ids across independent services (and after a reload), so prefer
+   * `crypto.randomUUID()` and keep a bounded retry against existing ids.
+   */
+  const createRequestId = () => {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const uniquePart =
+        typeof globalThis.crypto?.randomUUID === 'function'
+          ? globalThis.crypto.randomUUID()
+          : `${Date.now().toString(36)}_${(createdCount += 1)}_${Math.random()
+              .toString(36)
+              .slice(2, 10)}`;
+      const id = `req_new_${uniquePart}`;
+      if (!requests.some((request) => request.id === id)) return id;
+    }
+    createdCount += 1;
+    return `req_new_fallback_${Date.now().toString(36)}_${createdCount}`;
+  };
+
   const wait = () =>
     latencyMs > 0
       ? new Promise((resolve) => {
@@ -161,7 +181,10 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
 
     const total = filtered.length;
     const totalPages = Math.ceil(total / safeLimit);
-    const requestedPage = Math.max(1, Number(page) || 1);
+    // Normalize to a positive integer first: a fractional page would produce a
+    // fractional slice offset and leak into the response metadata.
+    const numericPage = Math.trunc(Number(page));
+    const requestedPage = Number.isFinite(numericPage) ? Math.max(1, numericPage) : 1;
     const currentPage = Math.min(requestedPage, Math.max(1, totalPages));
     const start = (currentPage - 1) * safeLimit;
 
@@ -225,7 +248,7 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
 
     const now = new Date().toISOString();
     const request = {
-      id: `req_new_${++createdCount}`,
+      id: createRequestId(),
       title,
       description,
       courseId,

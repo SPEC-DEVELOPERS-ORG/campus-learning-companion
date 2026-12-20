@@ -27,6 +27,13 @@ export function RequestFilters({
     onSearch(searchValue.trim());
   };
 
+  const handleClear = () => {
+    // Reset the local draft too, otherwise an unsubmitted search term stays in
+    // the input while the applied filters are cleared.
+    setSearchValue('');
+    onClear();
+  };
+
   return (
     <section className="filters" aria-label="Search and filter requests">
       <form className="filters-search" onSubmit={handleSearchSubmit} role="search">
@@ -87,7 +94,7 @@ export function RequestFilters({
 
       {hasActiveFilters ? (
         <div className="filters-actions">
-          <button type="button" className="button button-secondary button-small" onClick={onClear}>
+          <button type="button" className="button button-secondary button-small" onClick={handleClear}>
             Clear filters
           </button>
         </div>
