@@ -6,6 +6,7 @@ import { corsOptions } from './config/cors.js';
 import { requestIdMiddleware } from './shared/middleware/requestId.middleware.js';
 import { errorHandler } from './shared/errors/errorHandler.js';
 import authRoutes from './modules/auth/auth.routes.js';
+import academicRoutes from './modules/academic/academic.routes.js';
 
 const app = express();
 
@@ -27,10 +28,13 @@ app.get('/health', (req, res) => {
   });
 });
 
-// Module routes
+// Module 1 (Authentication) routes
 app.use('/api/v1/auth', authRoutes);
 
-// Additional module routes (/api/v1/academic, /library, /moderation, /requests, /ai, /buildlab)
+// Module 2 (Academic Structure) routes
+app.use('/api/v1', academicRoutes);
+
+// Additional module routes (/library, /moderation, /requests, /ai, /buildlab)
 // will be mounted here as they are implemented.
 
 app.use(errorHandler);

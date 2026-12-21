@@ -3,12 +3,13 @@
  * HTTP request handlers for authentication endpoints.
  *
  * Controllers handle HTTP concerns only:
- * - Extract data from req.body, req.params, req.query
+ * - Extract data from req.validated (populated by validate middleware)
  * - Call service functions (business logic)
  * - Format responses with sendSuccess()
  * - Let error handler middleware catch service errors
  *
  * Note: All async controller functions are wrapped to pass errors to next()
+ * Note: req.validated is populated by the validate middleware
  */
 
 import * as authService from './auth.service.js';
@@ -32,7 +33,7 @@ function asyncHandler(fn) {
  * Used for simplified authentication flow.
  */
 export const checkEmail = asyncHandler(async (req, res) => {
-  const { email } = req.body;
+  const { email } = req.validated.body;
 
   const result = await authService.checkEmail(email);
 
@@ -44,7 +45,7 @@ export const checkEmail = asyncHandler(async (req, res) => {
  * Register a new user account.
  */
 export const register = asyncHandler(async (req, res) => {
-  const { email, password, fullName, universityId } = req.body;
+  const { email, password, fullName, universityId } = req.validated.body;
 
   const result = await authService.register({
     email,
@@ -81,7 +82,7 @@ export const register = asyncHandler(async (req, res) => {
  * Verify user email with token from email link.
  */
 export const verifyEmail = asyncHandler(async (req, res) => {
-  const { token } = req.body;
+  const { token } = req.validated.body;
 
   const user = await authService.verifyEmail(token);
 
@@ -96,7 +97,7 @@ export const verifyEmail = asyncHandler(async (req, res) => {
  * Authenticate user and issue tokens.
  */
 export const login = asyncHandler(async (req, res) => {
-  const { email, password, universityId, deviceInfo } = req.body;
+  const { email, password, universityId, deviceInfo } = req.validated.body;
 
   const result = await authService.login({
     email,
@@ -113,7 +114,7 @@ export const login = asyncHandler(async (req, res) => {
  * Rotate refresh token and issue new access token.
  */
 export const refresh = asyncHandler(async (req, res) => {
-  const { refreshToken } = req.body;
+  const { refreshToken } = req.validated.body;
 
   const result = await authService.refresh(refreshToken);
 
@@ -125,7 +126,7 @@ export const refresh = asyncHandler(async (req, res) => {
  * Revoke refresh token (logout from current device).
  */
 export const logout = asyncHandler(async (req, res) => {
-  const { refreshToken } = req.body;
+  const { refreshToken } = req.validated.body;
 
   await authService.logout(refreshToken);
 
@@ -139,7 +140,7 @@ export const logout = asyncHandler(async (req, res) => {
  * Resend email verification token.
  */
 export const resendVerificationEmail = asyncHandler(async (req, res) => {
-  const { email, universityId } = req.body;
+  const { email, universityId } = req.validated.body;
 
   const result = await authService.resendVerification({ email, universityId });
 
@@ -168,7 +169,7 @@ export const resendVerificationEmail = asyncHandler(async (req, res) => {
  * Request password reset token.
  */
 export const forgotPassword = asyncHandler(async (req, res) => {
-  const { email, universityId } = req.body;
+  const { email, universityId } = req.validated.body;
 
   const result = await authService.forgotPassword({ email, universityId });
 
@@ -197,7 +198,7 @@ export const forgotPassword = asyncHandler(async (req, res) => {
  * Reset password with token from email link.
  */
 export const resetPassword = asyncHandler(async (req, res) => {
-  const { token, newPassword } = req.body;
+  const { token, newPassword } = req.validated.body;
 
   const user = await authService.resetPassword({ token, newPassword });
 
@@ -237,7 +238,7 @@ export const getCurrentUser = asyncHandler(async (req, res) => {
  * Requires: authMiddleware (req.user set)
  */
 export const getPublicProfile = asyncHandler(async (req, res) => {
-  const { id } = req.params;
+  const { id } = req.validated.params;
   const { universityId } = req.user; // Set by authMiddleware
 
   const profile = await authService.getPublicProfile(id, universityId);
@@ -252,7 +253,7 @@ export const getPublicProfile = asyncHandler(async (req, res) => {
  */
 export const updateProfile = asyncHandler(async (req, res) => {
   const { userId } = req.user; // Set by authMiddleware
-  const updates = req.body;
+  const updates = req.validated.body;
 
   const user = await authService.updateProfile(userId, updates);
 

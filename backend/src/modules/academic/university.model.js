@@ -233,4 +233,5 @@ universitySchema.statics.findByEmailDomain = async function(email) {
   });
 };
 
-export const University = mongoose.model('University', universitySchema);
+export const University =
+  mongoose.models.University || mongoose.model('University', universitySchema);

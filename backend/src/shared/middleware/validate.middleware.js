@@ -5,37 +5,36 @@ import { HTTP_STATUS } from '../constants/statusCodes.js';
  * Zod request validation middleware.
  *
  * Validates req.body, req.query, and req.params against a Zod schema.
- * On validation error, throws AppError with 400 status and detailed error messages.
+ * Accepts a Zod schema shaped as { body?, query?, params? } and validates
+ * each present segment, attaching parsed values to req.validated.
  *
- * @param {import('zod').ZodSchema} schema - Zod schema to validate against
+ * On validation error, returns AppError with 400 status and first error detail.
+ *
+ * @param {import('zod').ZodTypeAny} schema - Zod schema to validate against
  * @returns {Function} Express middleware
  */
 export function validate(schema) {
   return (req, _res, next) => {
-    try {
-      const parsed = schema.parse({
-        body: req.body,
-        query: req.query,
-        params: req.params,
-      });
+    const result = schema.safeParse({
+      body: req.body,
+      query: req.query,
+      params: req.params,
+    });
 
-      // Replace req properties with validated/transformed data
-      req.body = parsed.body || req.body;
-      req.query = parsed.query || req.query;
-      req.params = parsed.params || req.params;
-
-      next();
-    } catch (err) {
-      if (err.name === 'ZodError') {
-        // Format Zod validation errors into a readable message
-        const errorMessages = err.errors.map((e) => `${e.path.join('.')}: ${e.message}`);
-        throw new AppError(
-          errorMessages.join(', '),
+    if (!result.success) {
+      const firstIssue = result.error.issues[0];
+      const fieldPath = firstIssue?.path?.join('.') || 'request';
+      const detail = firstIssue?.message || 'Invalid request input';
+      return next(
+        new AppError(
+          `Validation failed at ${fieldPath}: ${detail}`,
           HTTP_STATUS.BAD_REQUEST,
           'VALIDATION_ERROR'
-        );
-      }
-      throw err;
+        )
+      );
     }
+
+    req.validated = result.data;
+    return next();
   };
 }
