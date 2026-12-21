@@ -778,4 +778,76 @@ describe('Library validation', () => {
       (err) => err.code === 'INVALID_FILE_CONTENT'
     );
   });
+
+  it('validates optional forRequestId cleanly for uploads, videos, null values, and malformed ObjectIds', () => {
+    const reqId = '675f00000000000000000055';
+
+    const omitted = parseLibraryRequest(libraryValidation.createResource, {
+      body: {
+        courseId: VALID_ID,
+        type: 'notes',
+        title: 'Notes without request',
+      },
+    });
+    assert.equal(omitted.body.forRequestId, null);
+
+    const explicitNull = parseLibraryRequest(libraryValidation.createResource, {
+      body: {
+        courseId: VALID_ID,
+        type: 'notes',
+        title: 'Notes explicit null',
+        forRequestId: null,
+      },
+    });
+    assert.equal(explicitNull.body.forRequestId, null);
+
+    const emptyString = parseLibraryRequest(libraryValidation.createResource, {
+      body: {
+        courseId: VALID_ID,
+        type: 'notes',
+        title: 'Notes blank form field',
+        forRequestId: '',
+      },
+    });
+    assert.equal(emptyString.body.forRequestId, null);
+
+    const validFileUpload = parseLibraryRequest(libraryValidation.createResource, {
+      body: {
+        courseId: VALID_ID,
+        type: 'exam',
+        title: 'Requested Exam',
+        examYear: 2024,
+        forRequestId: ` ${reqId} `,
+      },
+    });
+    assert.equal(validFileUpload.body.forRequestId, reqId);
+
+    const validVideo = parseLibraryRequest(libraryValidation.createResource, {
+      body: {
+        universityId: '675f00000000000000000099',
+        courseId: VALID_ID,
+        type: 'video',
+        title: 'Requested Lecture Video',
+        externalUrl: 'https://www.youtube.com/watch?v=abc123',
+        forRequestId: reqId,
+      },
+    });
+    assert.equal(validVideo.body.forRequestId, reqId);
+    assert.equal(validVideo.body.universityId, undefined);
+
+    for (const badValue of ['not-an-id', '675f', '12-byte-str!', 12345, { id: reqId }]) {
+      assert.throws(
+        () =>
+          parseLibraryRequest(libraryValidation.createResource, {
+            body: {
+              courseId: VALID_ID,
+              type: 'notes',
+              title: 'Invalid request ID',
+              forRequestId: badValue,
+            },
+          }),
+        (err) => err.code === 'VALIDATION_ERROR'
+      );
+    }
+  });
 });

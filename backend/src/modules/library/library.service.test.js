@@ -2172,4 +2172,356 @@ describe('Library service business rules and isolation', () => {
     assert.equal(storageAdapter.files.has(String(ids[2])), false);
     assert.equal(second.nextCursor, null);
   });
+
+  it('supports optional forRequestId with fail-closed verifyRequest hook, isolation, course consistency, serialization, and approval handoff', async () => {
+    const REQ_A1 = '675f00000000000000000101';
+    const REQ_A2 = '675f00000000000000000102';
+    const REQ_OTHER_COURSE = '675f00000000000000000103';
+    const REQ_OTHER_UNIV = '675f00000000000000000104';
+    const REQ_REMOVED = '675f00000000000000000105';
+    const COURSE_A2 = '675f00000000000000000019';
+
+    // 1. Fail closed with 503 INTEGRATION_NOT_READY when verifyRequest is unconfigured.
+    const baseHarness = makeHarness();
+    const gUnconfigured = new mongoose.Types.ObjectId();
+    baseHarness.storageAdapter.seedFile(gUnconfigured, '%PDF-1.7\nunwired-req');
+    await assert.rejects(
+      () =>
+        baseHarness.service.createResource({
+          payload: {
+            courseId: COURSE_A1,
+            type: 'notes',
+            title: 'Request Hook Unwired',
+            forRequestId: REQ_A1,
+          },
+          file: {
+            gridFsId: gUnconfigured,
+            fileHash: 'w'.repeat(63) + '1',
+            filename: 'unwired.pdf',
+            mimeType: 'application/pdf',
+            size: 19,
+          },
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      (err) => err.statusCode === 503 && err.code === 'INTEGRATION_NOT_READY'
+    );
+    assert.equal(baseHarness.storageAdapter.files.has(String(gUnconfigured)), false);
+
+    // Omitted and explicit null forRequestId do not require verifyRequest.
+    const gOmitted = new mongoose.Types.ObjectId();
+    baseHarness.storageAdapter.seedFile(gOmitted, '%PDF-1.7\nomitted-req');
+    const createdOmitted = await baseHarness.service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Without Request' },
+      file: {
+        gridFsId: gOmitted,
+        fileHash: 'w'.repeat(63) + '2',
+        filename: 'omitted.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(createdOmitted.forRequestId, null);
+    assert.equal(baseHarness.approvedNotifications.length, 1);
+    assert.equal(baseHarness.approvedNotifications[0].resource.forRequestId, null);
+
+    const gExplicitNull = new mongoose.Types.ObjectId();
+    baseHarness.storageAdapter.seedFile(gExplicitNull, '%PDF-1.7\nnull-req');
+    const createdNull = await baseHarness.service.createResource({
+      payload: {
+        courseId: COURSE_A1,
+        type: 'notes',
+        title: 'Explicit Null Request',
+        forRequestId: null,
+      },
+      file: {
+        gridFsId: gExplicitNull,
+        fileHash: 'w'.repeat(63) + '3',
+        filename: 'null.pdf',
+        mimeType: 'application/pdf',
+        size: 16,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(createdNull.forRequestId, null);
+
+    // 2. Wire verifyRequest via registerHooks and seed request records.
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const approvedEvents = [];
+    const requestsDb = new Map([
+      [
+        REQ_A1,
+        {
+          _id: REQ_A1,
+          universityId: UNIV_A,
+          courseId: COURSE_A1,
+          status: 'open',
+          isRemoved: false,
+        },
+      ],
+      [
+        REQ_A2,
+        {
+          _id: REQ_A2,
+          universityId: UNIV_A,
+          courseId: COURSE_A1,
+          status: 'open',
+          isRemoved: false,
+        },
+      ],
+      [
+        REQ_OTHER_COURSE,
+        {
+          _id: REQ_OTHER_COURSE,
+          universityId: UNIV_A,
+          courseId: COURSE_A2,
+          status: 'open',
+          isRemoved: false,
+        },
+      ],
+      [
+        REQ_OTHER_UNIV,
+        {
+          _id: REQ_OTHER_UNIV,
+          universityId: UNIV_B,
+          courseId: COURSE_A1,
+          status: 'open',
+          isRemoved: false,
+        },
+      ],
+      [
+        REQ_REMOVED,
+        {
+          _id: REQ_REMOVED,
+          universityId: UNIV_A,
+          courseId: COURSE_A1,
+          status: 'open',
+          isRemoved: true,
+        },
+      ],
+    ]);
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          if (String(courseId) === COURSE_A1 && String(universityId) === UNIV_A) {
+            return { _id: courseId, universityId };
+          }
+          const err = new Error('Course not found');
+          err.statusCode = 404;
+          err.code = 'COURSE_NOT_FOUND';
+          throw err;
+        },
+        async onResourceApproved(event) {
+          approvedEvents.push(event);
+        },
+      },
+    });
+
+    const verifyCalls = [];
+    service.registerHooks({
+      async verifyRequest({ requestId, universityId, courseId }) {
+        verifyCalls.push({ requestId, universityId, courseId });
+        return requestsDb.get(String(requestId)) || null;
+      },
+    });
+
+    // Reject invalid ObjectId passed directly to service and clean up staged file.
+    const gBadId = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gBadId, '%PDF-1.7\nbad-req-id');
+    await assert.rejects(
+      () =>
+        service.createResource({
+          payload: {
+            courseId: COURSE_A1,
+            type: 'notes',
+            title: 'Bad Request ID',
+            forRequestId: 'not-a-valid-object-id',
+          },
+          file: {
+            gridFsId: gBadId,
+            fileHash: 'w'.repeat(63) + '4',
+            filename: 'bad.pdf',
+            mimeType: 'application/pdf',
+            size: 18,
+          },
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      (err) => err.code === 'VALIDATION_ERROR' && err.statusCode === 400
+    );
+    assert.equal(storageAdapter.files.has(String(gBadId)), false);
+
+    // Reject nonexistent request and removed request.
+    for (const missingReqId of ['675f00000000000000009999', REQ_REMOVED]) {
+      const gMissing = new mongoose.Types.ObjectId();
+      storageAdapter.seedFile(gMissing, '%PDF-1.7\nmissing-req');
+      await assert.rejects(
+        () =>
+          service.createResource({
+            payload: {
+              courseId: COURSE_A1,
+              type: 'notes',
+              title: 'Missing Request Target',
+              forRequestId: missingReqId,
+            },
+            file: {
+              gridFsId: gMissing,
+              fileHash: 'w'.repeat(63) + '5',
+              filename: 'missing.pdf',
+              mimeType: 'application/pdf',
+              size: 19,
+            },
+            actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+          }),
+        (err) => err.code === 'REQUEST_NOT_FOUND' && err.statusCode === 404
+      );
+      assert.equal(storageAdapter.files.has(String(gMissing)), false);
+    }
+
+    // Reject cross-university request association (ignores any spoofed universityId).
+    const gCrossUniv = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gCrossUniv, '%PDF-1.7\ncross-univ');
+    await assert.rejects(
+      () =>
+        service.createResource({
+          payload: {
+            universityId: UNIV_B,
+            courseId: COURSE_A1,
+            type: 'notes',
+            title: 'Cross University Request',
+            forRequestId: REQ_OTHER_UNIV,
+          },
+          file: {
+            gridFsId: gCrossUniv,
+            fileHash: 'w'.repeat(63) + '6',
+            filename: 'cross.pdf',
+            mimeType: 'application/pdf',
+            size: 19,
+          },
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      (err) => err.code === 'REQUEST_NOT_FOUND' && err.statusCode === 404
+    );
+    assert.equal(storageAdapter.files.has(String(gCrossUniv)), false);
+
+    // Reject request belonging to a different course.
+    const gWrongCourse = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gWrongCourse, '%PDF-1.7\nwrong-course');
+    await assert.rejects(
+      () =>
+        service.createResource({
+          payload: {
+            courseId: COURSE_A1,
+            type: 'notes',
+            title: 'Wrong Course Request',
+            forRequestId: REQ_OTHER_COURSE,
+          },
+          file: {
+            gridFsId: gWrongCourse,
+            fileHash: 'w'.repeat(63) + '7',
+            filename: 'course-mismatch.pdf',
+            mimeType: 'application/pdf',
+            size: 20,
+          },
+          actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+        }),
+      (err) => err.code === 'REQUEST_COURSE_MISMATCH' && err.statusCode === 400
+    );
+    assert.equal(storageAdapter.files.has(String(gWrongCourse)), false);
+
+    // Valid student upload with forRequestId -> persists, visible in moderation queue,
+    // preserved during approval, passed to onResourceApproved, and Request status stays untouched by Library.
+    const gValid = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gValid, '%PDF-1.7\nvalid-linked-notes');
+    const createdLinked = await service.createResource({
+      payload: {
+        courseId: COURSE_A1,
+        type: 'notes',
+        title: 'Linked Request Notes',
+        forRequestId: REQ_A1,
+      },
+      file: {
+        gridFsId: gValid,
+        fileHash: 'w'.repeat(63) + '8',
+        filename: 'linked.pdf',
+        mimeType: 'application/pdf',
+        size: 27,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(createdLinked.status, 'pending');
+    assert.equal(createdLinked.forRequestId, REQ_A1);
+    assert.equal(String(Resource.docs[0].forRequestId), REQ_A1);
+
+    const queue = await service.listPendingResourcesForModeration({ universityId: UNIV_A });
+    assert.equal(queue.items.length, 1);
+    assert.equal(queue.items[0].forRequestId, REQ_A1);
+
+    const approvedLinked = await service.approveResourceForModeration({
+      resourceId: createdLinked.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(approvedLinked.status, 'approved');
+    assert.equal(approvedLinked.forRequestId, REQ_A1);
+    assert.equal(approvedEvents.length, 1);
+    assert.equal(String(approvedEvents[0].resource.forRequestId), REQ_A1);
+    // Library never mutates Request status directly; Request Center owns fulfillment.
+    assert.equal(requestsDb.get(REQ_A1).status, 'open');
+
+    // Valid external video resource with forRequestId (moderator auto-approved).
+    const createdVideo = await service.createResource({
+      payload: {
+        courseId: COURSE_A1,
+        type: 'video',
+        title: 'Linked Request Video',
+        externalUrl: 'https://www.youtube.com/watch?v=linked123',
+        forRequestId: REQ_A2,
+      },
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(createdVideo.status, 'approved');
+    assert.equal(createdVideo.forRequestId, REQ_A2);
+    assert.equal(approvedEvents.length, 2);
+    assert.equal(String(approvedEvents[1].resource.forRequestId), REQ_A2);
+
+    // Backward compatibility: legacy document missing `forRequestId` field serializes `null`.
+    Resource.docs.push({
+      _id: new mongoose.Types.ObjectId(),
+      universityId: UNIV_A,
+      courseId: COURSE_A1,
+      uploaderId: MOD_A,
+      type: 'slides',
+      title: 'Legacy Doc Without Field',
+      fileHash: 'w'.repeat(63) + '9',
+      gridFsId: new mongoose.Types.ObjectId(),
+      status: 'approved',
+      createdAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    });
+
+    const listed = await service.listResources({
+      query: {},
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(listed.items.length, 3);
+    assert.equal(listed.items.find((r) => r.id === createdLinked.id).forRequestId, REQ_A1);
+    assert.equal(listed.items.find((r) => r.id === createdVideo.id).forRequestId, REQ_A2);
+    assert.equal(
+      listed.items.find((r) => r.title === 'Legacy Doc Without Field').forRequestId,
+      null
+    );
+
+    const detail = await service.getResourceById({
+      resourceId: createdLinked.id,
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    assert.equal(detail.forRequestId, REQ_A1);
+
+    // Last verifyRequest call received context-derived universityId (never client-spoofed UNIV_B).
+    assert.ok(verifyCalls.every((c) => c.universityId === UNIV_A));
+  });
 });

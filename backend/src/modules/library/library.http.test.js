@@ -1420,4 +1420,268 @@ describe('Library HTTP routes', () => {
     assert.equal(abortCalls, 1);
     assert.equal(nextCalls, 1);
   });
+
+  it('validates, verifies, persists, and serializes optional forRequestId across HTTP uploads and video creation', async () => {
+    const REQ_A = '675f00000000000000000201';
+    const REQ_OTHER_UNIV = '675f00000000000000000202';
+    const REQ_OTHER_COURSE = '675f00000000000000000203';
+
+    const localBucket = createInMemoryBucket();
+    const localResource = createInMemoryResourceModel();
+    const localStorage = createStorageAdapter({ getBucket: () => localBucket });
+    const approvedCalls = [];
+    const requests = new Map([
+      [REQ_A, { _id: REQ_A, universityId: UNIV_A, courseId: COURSE_A, status: 'open' }],
+      [
+        REQ_OTHER_UNIV,
+        { _id: REQ_OTHER_UNIV, universityId: UNIV_B, courseId: COURSE_A, status: 'open' },
+      ],
+      [
+        REQ_OTHER_COURSE,
+        { _id: REQ_OTHER_COURSE, universityId: UNIV_A, courseId: COURSE_B, status: 'open' },
+      ],
+    ]);
+
+    // First verify fail-closed 503 when verifyRequest hook is not registered.
+    const unwiredService = createLibraryService({
+      Resource: createInMemoryResourceModel(),
+      storageAdapter: localStorage,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+      },
+    });
+    const unwiredApp = express();
+    unwiredApp.use(express.json());
+    unwiredApp.use(
+      '/api/v1/library',
+      createLibraryRouter({
+        service: unwiredService,
+        storageAdapter: localStorage,
+        authMiddleware: testAuthFromHeaders,
+      })
+    );
+    unwiredApp.use(errorHandler);
+    const unwiredSrv = await new Promise((resolve) => {
+      const s = unwiredApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const form503 = new FormData();
+      form503.set('courseId', COURSE_A);
+      form503.set('type', 'notes');
+      form503.set('title', 'Unwired Request Hook');
+      form503.set('forRequestId', REQ_A);
+      form503.set(
+        'file',
+        new Blob(['%PDF-1.7\nunwired-http'], { type: 'application/pdf' }),
+        'u.pdf'
+      );
+      const res503 = await fetch(
+        `http://127.0.0.1:${unwiredSrv.address().port}/api/v1/library/resources`,
+        {
+          method: 'POST',
+          headers: {
+            'x-test-user-id': STUDENT_A,
+            'x-test-university-id': UNIV_A,
+            'x-test-role': ROLES.STUDENT,
+          },
+          body: form503,
+        }
+      );
+      assert.equal(res503.status, 503);
+      assert.equal((await res503.json()).error.code, 'INTEGRATION_NOT_READY');
+      assert.equal(localBucket.files.size, 0);
+    } finally {
+      unwiredSrv.closeAllConnections?.();
+      await new Promise((resolve) => unwiredSrv.close(resolve));
+    }
+
+    // Wire Request Center verification and approval hooks via service.
+    const wiredService = createLibraryService({
+      Resource: localResource,
+      storageAdapter: localStorage,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          if (String(courseId) !== COURSE_A || String(universityId) !== UNIV_A) {
+            const err = new Error('Course not found');
+            err.statusCode = 404;
+            err.code = 'COURSE_NOT_FOUND';
+            throw err;
+          }
+          return { _id: courseId, universityId };
+        },
+        async verifyRequest({ requestId }) {
+          return requests.get(String(requestId)) || null;
+        },
+        async onResourceApproved(event) {
+          approvedCalls.push(event);
+        },
+      },
+    });
+
+    const wiredApp = express();
+    wiredApp.use(express.json());
+    wiredApp.use(
+      '/api/v1/library',
+      createLibraryRouter({
+        service: wiredService,
+        storageAdapter: localStorage,
+        authMiddleware: testAuthFromHeaders,
+      })
+    );
+    wiredApp.use(errorHandler);
+    const srv = await new Promise((resolve) => {
+      const s = wiredApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const url = `http://127.0.0.1:${srv.address().port}/api/v1/library`;
+
+    try {
+      // Invalid ObjectId -> 400 and cleans up staged GridFS file.
+      const invalidForm = new FormData();
+      invalidForm.set('courseId', COURSE_A);
+      invalidForm.set('type', 'notes');
+      invalidForm.set('title', 'Malformed Request ID');
+      invalidForm.set('forRequestId', 'bad-req-id');
+      invalidForm.set(
+        'file',
+        new Blob(['%PDF-1.7\nbad-http'], { type: 'application/pdf' }),
+        'b.pdf'
+      );
+      const badRes = await fetch(`${url}/resources`, {
+        method: 'POST',
+        headers: {
+          'x-test-user-id': MOD_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.MODERATOR,
+        },
+        body: invalidForm,
+      });
+      assert.equal(badRes.status, 400);
+      assert.equal((await badRes.json()).error.code, 'VALIDATION_ERROR');
+      assert.equal(localBucket.files.size, 0);
+
+      // Cross-university request -> 404 and zero GridFS leak.
+      const crossForm = new FormData();
+      crossForm.set('courseId', COURSE_A);
+      crossForm.set('type', 'notes');
+      crossForm.set('title', 'Cross University Request HTTP');
+      crossForm.set('universityId', UNIV_B);
+      crossForm.set('forRequestId', REQ_OTHER_UNIV);
+      crossForm.set(
+        'file',
+        new Blob(['%PDF-1.7\ncross-http'], { type: 'application/pdf' }),
+        'c.pdf'
+      );
+      const crossRes = await fetch(`${url}/resources`, {
+        method: 'POST',
+        headers: {
+          'x-test-user-id': MOD_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.MODERATOR,
+        },
+        body: crossForm,
+      });
+      assert.equal(crossRes.status, 404);
+      assert.equal((await crossRes.json()).error.code, 'REQUEST_NOT_FOUND');
+      assert.equal(localBucket.files.size, 0);
+
+      // Course mismatch -> 400 and zero GridFS leak.
+      const mismatchForm = new FormData();
+      mismatchForm.set('courseId', COURSE_A);
+      mismatchForm.set('type', 'notes');
+      mismatchForm.set('title', 'Mismatch Course HTTP');
+      mismatchForm.set('forRequestId', REQ_OTHER_COURSE);
+      mismatchForm.set(
+        'file',
+        new Blob(['%PDF-1.7\nmismatch-http'], { type: 'application/pdf' }),
+        'm.pdf'
+      );
+      const mismatchRes = await fetch(`${url}/resources`, {
+        method: 'POST',
+        headers: {
+          'x-test-user-id': MOD_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.MODERATOR,
+        },
+        body: mismatchForm,
+      });
+      assert.equal(mismatchRes.status, 400);
+      assert.equal((await mismatchRes.json()).error.code, 'REQUEST_COURSE_MISMATCH');
+      assert.equal(localBucket.files.size, 0);
+
+      // Valid multipart upload with forRequestId by moderator (auto-approved + hook triggered).
+      const validForm = new FormData();
+      validForm.set('courseId', COURSE_A);
+      validForm.set('type', 'notes');
+      validForm.set('title', 'HTTP Linked Notes');
+      validForm.set('forRequestId', REQ_A);
+      validForm.set(
+        'file',
+        new Blob(['%PDF-1.7\nlinked-http'], { type: 'application/pdf' }),
+        'ok.pdf'
+      );
+      const uploadRes = await fetch(`${url}/resources`, {
+        method: 'POST',
+        headers: {
+          'x-test-user-id': MOD_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.MODERATOR,
+        },
+        body: validForm,
+      });
+      assert.equal(uploadRes.status, 201);
+      const uploadBody = await uploadRes.json();
+      assert.equal(uploadBody.data.resource.forRequestId, REQ_A);
+      assert.equal(approvedCalls.length, 1);
+      assert.equal(String(approvedCalls[0].resource.forRequestId), REQ_A);
+
+      // Valid JSON video resource with explicit null forRequestId.
+      const videoRes = await fetch(`${url}/resources`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-test-user-id': MOD_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.MODERATOR,
+        },
+        body: JSON.stringify({
+          courseId: COURSE_A,
+          type: 'video',
+          title: 'HTTP Null Request Video',
+          externalUrl: 'https://www.youtube.com/watch?v=nullreq',
+          forRequestId: null,
+        }),
+      });
+      assert.equal(videoRes.status, 201);
+      const videoBody = await videoRes.json();
+      assert.equal(videoBody.data.resource.forRequestId, null);
+
+      // Verify detail and list responses expose `forRequestId` consistently.
+      const detailRes = await fetch(`${url}/resources/${uploadBody.data.resource.id}`, {
+        headers: {
+          'x-test-user-id': STUDENT_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.STUDENT,
+        },
+      });
+      assert.equal(detailRes.status, 200);
+      assert.equal((await detailRes.json()).data.resource.forRequestId, REQ_A);
+
+      const listRes = await fetch(`${url}/resources`, {
+        headers: {
+          'x-test-user-id': STUDENT_A,
+          'x-test-university-id': UNIV_A,
+          'x-test-role': ROLES.STUDENT,
+        },
+      });
+      assert.equal(listRes.status, 200);
+      const items = (await listRes.json()).data.items;
+      assert.equal(items.find((i) => i.id === uploadBody.data.resource.id).forRequestId, REQ_A);
+      assert.equal(items.find((i) => i.id === videoBody.data.resource.id).forRequestId, null);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
 });

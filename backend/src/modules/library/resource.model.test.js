@@ -221,4 +221,40 @@ describe('Resource Mongoose model', () => {
     assert.equal('approvalDeliveryLastError' in json, false);
     assert.equal('approvalDeliveringAt' in json, false);
   });
+
+  it('supports optional forRequestId defaulting to null and preserving Request references', async () => {
+    const requestId = new mongoose.Types.ObjectId();
+
+    const withoutRequest = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      type: 'notes',
+      title: 'Regular Notes Without Request',
+      fileHash: VALID_HASH,
+      gridFsId: GRIDFS_ID,
+    });
+    await withoutRequest.validate();
+    assert.equal(withoutRequest.forRequestId, null);
+    assert.equal(withoutRequest.toJSON().forRequestId, null);
+
+    const withRequest = new Resource({
+      universityId: UNIV_ID,
+      courseId: COURSE_ID,
+      uploaderId: USER_ID,
+      forRequestId: requestId,
+      type: 'exam',
+      title: 'Requested Final Exam',
+      fileHash: VALID_HASH,
+      gridFsId: GRIDFS_ID,
+      examYear: 2024,
+    });
+    await withRequest.validate();
+    assert.equal(String(withRequest.forRequestId), String(requestId));
+    assert.equal(String(withRequest.toJSON().forRequestId), String(requestId));
+
+    const indexes = Resource.schema.indexes();
+    const requestIndex = indexes.find(([fields]) => fields.forRequestId === 1);
+    assert.ok(requestIndex, 'Expected index on { forRequestId: 1 }');
+  });
 });

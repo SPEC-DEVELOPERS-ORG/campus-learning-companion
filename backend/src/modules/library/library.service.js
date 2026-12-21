@@ -9,12 +9,41 @@ import { AppError } from '../../shared/errors/AppError.js';
 import { logger } from '../../shared/utils/logger.js';
 
 const VALID_ROLES = new Set(Object.values(ROLES));
+const EXACT_OBJECT_ID_HEX_REGEX = /^[a-fA-F0-9]{24}$/;
 const DEFAULT_STAGED_GRACE_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_DELIVERY_LOCK_TTL_MS = 60 * 1000;
 const MAX_DELIVERY_ERROR_LENGTH = 500;
 
 function isValidObjectId(value) {
   return Boolean(value) && mongoose.Types.ObjectId.isValid(String(value));
+}
+
+function normalizeOptionalRequestId(value) {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+  if (value instanceof mongoose.Types.ObjectId) {
+    return String(value).toLowerCase();
+  }
+  if (typeof value !== 'string') {
+    throw new AppError('Invalid request ID', HTTP_STATUS.BAD_REQUEST, 'VALIDATION_ERROR');
+  }
+  const trimmed = value.trim();
+  if (!EXACT_OBJECT_ID_HEX_REGEX.test(trimmed)) {
+    throw new AppError('Invalid request ID', HTTP_STATUS.BAD_REQUEST, 'VALIDATION_ERROR');
+  }
+  return trimmed.toLowerCase();
+}
+
+function extractRefId(value) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value === 'object' && !(value instanceof mongoose.Types.ObjectId)) {
+    const inner = value._id ?? value.id;
+    return inner !== undefined && inner !== null ? String(inner) : null;
+  }
+  return String(value);
 }
 
 function escapeRegex(value) {
@@ -74,6 +103,7 @@ export function serializeResource(doc) {
     universityId: String(plain.universityId),
     courseId: String(plain.courseId),
     uploaderId: String(plain.uploaderId),
+    forRequestId: plain.forRequestId ? String(plain.forRequestId) : null,
     type: plain.type,
     title: plain.title,
     description: plain.description || '',
@@ -159,6 +189,20 @@ function buildDefaultHooks() {
         );
       }
       return academicService.getCourseById(courseId, universityId);
+    },
+
+    /**
+     * Request Center verification contract (Module 5):
+     * `({ requestId, universityId, courseId }) => Promise<Request>`
+     * Must verify request existence, university isolation, and course consistency.
+     * Fails closed with 503 until Request Center integration is connected.
+     */
+    async verifyRequest() {
+      throw new AppError(
+        'Request verification integration is not yet available',
+        503,
+        'INTEGRATION_NOT_READY'
+      );
     },
 
     /**
@@ -276,8 +320,11 @@ export function createLibraryService(deps = {}) {
   /**
    * Register cross-module integration hooks without creating circular ES module imports.
    *
-   * Required Module 6 (AI) contracts:
-   * - `onResourceApproved({ resource, actor })`: idempotently queue/index approved text PDFs/slides.
+   * Required Module 5 (Request Center) & Module 6 (AI) contracts:
+   * - `verifyRequest({ requestId, universityId, courseId })`: verify existence, university
+   *   ownership, and course match before persisting `forRequestId`.
+   * - `onResourceApproved({ resource, actor })`: idempotently queue/index approved text PDFs/slides
+   *   and fulfill any linked request (`resource.forRequestId`).
    * - `onResourceUnpublished({ resource, actor, reason })`: idempotently delete vector chunks
    *   for `resource.id` scoped to `resource.universityId`; must throw on transient failure so
    *   `vectorCleanupPending` remains `true` for retry/reconciliation.
@@ -584,7 +631,10 @@ export function createLibraryService(deps = {}) {
       const activeClaim = registerActiveUpload(file?.gridFsId);
 
       try {
+        let forRequestId = null;
         try {
+          forRequestId = normalizeOptionalRequestId(payload.forRequestId);
+
           if (payload.type === 'video') {
             if (file?.gridFsId || file?.fileHash) {
               throw new AppError(
@@ -605,6 +655,52 @@ export function createLibraryService(deps = {}) {
             courseId: payload.courseId,
             universityId: context.universityId,
           });
+
+          if (forRequestId !== null) {
+            const verifiedRequest = await hooks.verifyRequest({
+              requestId: forRequestId,
+              universityId: context.universityId,
+              courseId: String(payload.courseId),
+            });
+            if (!verifiedRequest) {
+              throw new AppError(
+                'Referenced request not found',
+                HTTP_STATUS.NOT_FOUND,
+                'REQUEST_NOT_FOUND'
+              );
+            }
+            if (typeof verifiedRequest === 'object') {
+              if (verifiedRequest.isRemoved === true) {
+                throw new AppError(
+                  'Referenced request not found',
+                  HTTP_STATUS.NOT_FOUND,
+                  'REQUEST_NOT_FOUND'
+                );
+              }
+              const reqUniversityId = extractRefId(verifiedRequest.universityId);
+              if (
+                reqUniversityId !== null &&
+                reqUniversityId.toLowerCase() !== context.universityId.toLowerCase()
+              ) {
+                throw new AppError(
+                  'Referenced request not found',
+                  HTTP_STATUS.NOT_FOUND,
+                  'REQUEST_NOT_FOUND'
+                );
+              }
+              const reqCourseId = extractRefId(verifiedRequest.courseId);
+              if (
+                reqCourseId !== null &&
+                reqCourseId.toLowerCase() !== String(payload.courseId).toLowerCase()
+              ) {
+                throw new AppError(
+                  'Resource course must match the referenced request course',
+                  HTTP_STATUS.BAD_REQUEST,
+                  'REQUEST_COURSE_MISMATCH'
+                );
+              }
+            }
+          }
 
           if (payload.type !== 'video') {
             const existingDuplicate = await ResourceModel.findOne({
@@ -633,6 +729,7 @@ export function createLibraryService(deps = {}) {
           universityId: context.universityId,
           courseId: payload.courseId,
           uploaderId: context.userId,
+          forRequestId,
           type: payload.type,
           title: payload.title,
           description: payload.description || '',

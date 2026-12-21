@@ -31,6 +31,12 @@ const resourceSchema = new mongoose.Schema(
       required: [true, 'Uploader ID is required'],
       index: true,
     },
+    forRequestId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Request',
+      default: null,
+      index: true,
+    },
     type: {
       type: String,
       enum: {

@@ -777,6 +777,13 @@ const optionalObjectIdSchema = z.preprocess((value) => {
   return value;
 }, objectIdSchema.optional());
 
+const optionalNullableObjectIdSchema = z.preprocess((value) => {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+  return value;
+}, objectIdSchema.nullable());
+
 const optionalTrimmedStringSchema = z.preprocess((value) => {
   if (value === undefined || value === null) {
     return undefined;
@@ -874,6 +881,7 @@ const createResourceBodySchema = z
       .default(''),
     externalUrl: optionalTrimmedStringSchema,
     examYear: optionalExamYearSchema,
+    forRequestId: optionalNullableObjectIdSchema,
   })
   .superRefine((data, ctx) => {
     if (data.type === 'video') {
