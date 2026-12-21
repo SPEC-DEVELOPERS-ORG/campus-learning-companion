@@ -33,6 +33,7 @@ import request from 'supertest';
 import app from '../../app.js';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
+import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
 import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
 
@@ -56,14 +57,31 @@ let resetToken;
     await mongoose.connect(databaseUri);
     console.log('✓ Connected to MongoDB');
 
-    // Setup: Create test university ID
-    testUniversityId = new mongoose.Types.ObjectId();
+    // Setup: Create test university with allowPersonalEmails=true
+    await University.deleteMany({ emailDomain: 'university.edu' });
+    const testUniversity = await University.create({
+      name: 'Test University',
+      shortName: 'TU',
+      emailDomain: 'university.edu',
+      country: 'Test Country',
+      requestExpiryDays: 90,
+      isActive: true,
+      settings: {
+        allowPersonalEmails: true, // Allow Gmail, Yahoo, etc.
+        requireEmailVerification: true,
+      },
+    });
+    testUniversityId = testUniversity._id;
 
     // Run tests
     await test1_Register_ReturnsCreatedUser();
     await test2_Register_RejectsInvalidEmail();
     await test3_Register_RejectsWeakPassword();
     await test4_Register_RejectsDuplicateEmail();
+    await test4a_Register_RejectsNonExistentUniversity();
+    await test4b_Register_AcceptsPersonalEmailWhenAllowed();
+    await test4c_Register_RejectsPersonalEmailWhenDisallowed();
+    await test4d_Register_AcceptsUniversityEmailWhenPolicyStrict();
     await test5_VerifyEmail_MarksEmailVerified();
     await test6_VerifyEmail_RejectsInvalidToken();
     await test6a_ResendVerification_ReturnsGenericSuccess();
@@ -98,7 +116,7 @@ let resetToken;
 
     // Summary
     if (failureCount === 0) {
-      console.log(`\n✅ All 34 tests passed`);
+      console.log(`\n✅ All 38 tests passed`);
       process.exitCode = 0;
     } else {
       console.log(`\n❌ ${failureCount} test(s) failed`);
@@ -108,6 +126,8 @@ let resetToken;
     console.error('Fatal error:', err);
     process.exitCode = 1;
   } finally {
+    // Cleanup: Delete test university
+    await University.deleteMany({ emailDomain: 'university.edu' });
     await mongoose.connection.close();
   }
 
@@ -223,6 +243,118 @@ let resetToken;
 
       assert(res.body.success === false, 'Response should indicate failure');
       assert(res.body.error.code === 'USER_ALREADY_EXISTS', 'Should return duplicate user error');
+    });
+  }
+
+  async function test4a_Register_RejectsNonExistentUniversity() {
+    await runTest('Test 4a: POST /auth/register rejects non-existent university', async () => {
+      const fakeUniversityId = new mongoose.Types.ObjectId();
+      
+      const res = await request(app)
+        .post('/api/v1/auth/register')
+        .send({
+          email: 'test@nonexistent.edu',
+          password: 'SecurePass123!',
+          fullName: 'Test User',
+          universityId: fakeUniversityId.toString(),
+        })
+        .expect(400);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'UNIVERSITY_NOT_FOUND', 'Should return university not found error');
+    });
+  }
+
+  async function test4b_Register_AcceptsPersonalEmailWhenAllowed() {
+    await runTest('Test 4b: POST /auth/register accepts Gmail when allowPersonalEmails=true', async () => {
+      await User.deleteMany({ email: 'testgmail@gmail.com' });
+      
+      const res = await request(app)
+        .post('/api/v1/auth/register')
+        .send({
+          email: 'testgmail@gmail.com',
+          password: 'SecurePass123!',
+          fullName: 'Gmail User',
+          universityId: testUniversityId.toString(),
+        })
+        .expect(201);
+
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(res.body.data.user.email === 'testgmail@gmail.com', 'Email should match');
+      
+      // Cleanup
+      await User.deleteMany({ email: 'testgmail@gmail.com' });
+    });
+  }
+
+  async function test4c_Register_RejectsPersonalEmailWhenDisallowed() {
+    await runTest('Test 4c: POST /auth/register rejects Gmail when allowPersonalEmails=false', async () => {
+      // Create a strict university that only allows university emails
+      const strictUniversity = await University.create({
+        name: 'Strict University',
+        shortName: 'SU',
+        emailDomain: 'strict.edu',
+        country: 'Test Country',
+        requestExpiryDays: 90,
+        isActive: true,
+        settings: {
+          allowPersonalEmails: false, // Only university emails allowed
+          requireEmailVerification: true,
+        },
+      });
+      
+      const res = await request(app)
+        .post('/api/v1/auth/register')
+        .send({
+          email: 'testgmail@gmail.com',
+          password: 'SecurePass123!',
+          fullName: 'Gmail User',
+          universityId: strictUniversity._id.toString(),
+        })
+        .expect(400);
+
+      assert(res.body.success === false, 'Response should indicate failure');
+      assert(res.body.error.code === 'EMAIL_NOT_ALLOWED', 'Should return email not allowed error');
+      
+      // Cleanup
+      await University.findByIdAndDelete(strictUniversity._id);
+    });
+  }
+
+  async function test4d_Register_AcceptsUniversityEmailWhenPolicyStrict() {
+    await runTest('Test 4d: POST /auth/register accepts university email when allowPersonalEmails=false', async () => {
+      // Create a strict university
+      const strictUniversity = await University.create({
+        name: 'Strict University 2',
+        shortName: 'SU2',
+        emailDomain: 'strict2.edu',
+        country: 'Test Country',
+        requestExpiryDays: 90,
+        isActive: true,
+        settings: {
+          allowPersonalEmails: false, // Only university emails allowed
+          requireEmailVerification: true,
+        },
+      });
+      
+      await User.deleteMany({ email: 'student@strict2.edu' });
+      
+      const res = await request(app)
+        .post('/api/v1/auth/register')
+        .send({
+          email: 'student@strict2.edu',
+          password: 'SecurePass123!',
+          fullName: 'University Student',
+          universityId: strictUniversity._id.toString(),
+        })
+        .expect(201);
+
+      assert(res.body.success === true, 'Response should indicate success');
+      assert(res.body.data.user.email === 'student@strict2.edu', 'Email should match');
+      
+      // Cleanup
+      await User.deleteMany({ email: 'student@strict2.edu' });
+      await University.findByIdAndDelete(strictUniversity._id);
     });
   }
 

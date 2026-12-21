@@ -29,6 +29,7 @@ import request from 'supertest';
 import app from '../../app.js';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
+import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
 import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
 
@@ -47,8 +48,21 @@ let testUniversityId;
     await mongoose.connect(databaseUri);
     console.log('✓ Connected to MongoDB');
 
-    // Setup: Create test university ID
-    testUniversityId = new mongoose.Types.ObjectId();
+    // Setup: Create test university with allowPersonalEmails=true
+    await University.deleteMany({ emailDomain: 'university.edu' });
+    const testUniversity = await University.create({
+      name: 'Test University',
+      shortName: 'TU',
+      emailDomain: 'university.edu',
+      country: 'Test Country',
+      requestExpiryDays: 90,
+      isActive: true,
+      settings: {
+        allowPersonalEmails: true, // Allow Gmail, Yahoo, etc.
+        requireEmailVerification: true,
+      },
+    });
+    testUniversityId = testUniversity._id;
 
     // Run tests
     await test1_Login_RateLimitAfter5Requests();
@@ -75,6 +89,8 @@ let testUniversityId;
     console.error('Fatal error:', err);
     process.exitCode = 1;
   } finally {
+    // Cleanup: Delete test university
+    await University.deleteMany({ emailDomain: 'university.edu' });
     await mongoose.connection.close();
   }
 
@@ -152,7 +168,7 @@ let testUniversityId;
   async function test2_Login_AllowsRequestsBelowLimit() {
     await runTest('Test 2: POST /auth/login allows requests below limit', async () => {
       // Note: This test verifies that requests below the limit get normal responses
-      // We use a different endpoint (register) to avoid interference from test 1
+      // We use registration with unique emails to test below-limit behavior
       
       // Clean up from any previous tests
       await User.deleteMany({ email: /^belowlimit\d+@university\.edu$/ });
@@ -168,11 +184,10 @@ let testUniversityId;
             universityId: testUniversityId.toString(),
           });
 
-        // Should get normal success response, not rate limit
-        assert(res.status === 201 || res.status === 400, 'Should return normal status (201 or 400 for duplicate)');
-        if (res.status === 400) {
-          assert(res.body.error.code !== 'RATE_LIMIT_EXCEEDED', 'Should not be rate limited');
-        }
+        // Should get successful registration, not rate limit
+        assert(res.status === 201, `Request ${i+1} should succeed with 201 status`);
+        assert(res.body.success === true, 'Response should indicate success');
+        assert(res.body.error === undefined || res.body.error.code !== 'RATE_LIMIT_EXCEEDED', 'Should not be rate limited');
       }
 
       // Cleanup
