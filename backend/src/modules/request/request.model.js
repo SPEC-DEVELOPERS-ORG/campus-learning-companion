@@ -89,8 +89,11 @@ const RequestSchema = new mongoose.Schema(
   }
 );
 
-// Popularity sorting within a university.
+// Popularity sorting within a university (status-filtered and default listing).
 RequestSchema.index({ universityId: 1, status: 1, voteCount: -1 });
+RequestSchema.index({ universityId: 1, isRemoved: 1, voteCount: -1, _id: 1 });
+// Recency sorting within a university.
+RequestSchema.index({ universityId: 1, isRemoved: 1, createdAt: -1, _id: 1 });
 // Scheduled expiry job support (expired requests become closed; never TTL-deleted).
 RequestSchema.index({ status: 1, expiresAt: 1 });
 

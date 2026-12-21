@@ -6,6 +6,9 @@ const objectIdSchema = z
   .trim()
   .regex(/^[a-fA-F0-9]{24}$/, 'Invalid ObjectId format');
 
+export const MAX_REQUEST_PAGE = 1000;
+export const MAX_SIMILAR_QUERY_LENGTH = 200;
+
 export const requestValidation = {
   idParam: z.object({
     params: z
@@ -22,7 +25,7 @@ export const requestValidation = {
           .number()
           .int()
           .min(1)
-          .refine((val) => Number.isSafeInteger(val), 'page must be a safe positive integer')
+          .max(MAX_REQUEST_PAGE, `page must be an integer between 1 and ${MAX_REQUEST_PAGE}`)
           .default(1),
         limit: z.coerce.number().int().min(1).max(100).default(10),
         courseId: objectIdSchema.optional(),
@@ -31,17 +34,20 @@ export const requestValidation = {
         sortBy: z.enum(['voteCount', 'createdAt']).default('voteCount'),
         order: z.enum(['asc', 'desc']).default('desc'),
       })
-      .strict()
-      .refine((data) => Number.isSafeInteger((data.page - 1) * data.limit), {
-        message: 'Pagination offset exceeds safe integer bounds',
-        path: ['page'],
-      }),
+      .strict(),
   }),
 
   checkSimilar: z.object({
     query: z
       .object({
-        q: z.string().trim().min(1, 'Search query q is required'),
+        q: z
+          .string()
+          .trim()
+          .min(1, 'Search query q is required')
+          .max(
+            MAX_SIMILAR_QUERY_LENGTH,
+            `Search query q must be ${MAX_SIMILAR_QUERY_LENGTH} characters or less`
+          ),
         courseId: objectIdSchema.optional(),
         wantedType: z.enum(WANTED_RESOURCE_TYPES).optional(),
       })

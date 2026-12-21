@@ -12,8 +12,29 @@ import { logger } from '../../shared/utils/logger.js';
 const DEFAULT_REQUEST_EXPIRY_DAYS = 90;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const ALLOWED_SORT_FIELDS = ['voteCount', 'createdAt'];
+const MAX_REQUEST_PAGE = 1000;
+const MAX_SIMILAR_QUERY_LENGTH = 200;
+const REQUEST_READ_QUERY_MAX_TIME_MS = 5000;
 const SIMILAR_RESULTS_LIMIT = 5;
 const SIMILAR_REQUEST_STATUSES = ['open', 'fulfilled'];
+
+function hasRequestVoteUniqueIndex(indexes) {
+  if (!Array.isArray(indexes)) {
+    return false;
+  }
+  return indexes.some((index) => {
+    if (!index || index.unique !== true || !index.key || typeof index.key !== 'object') {
+      return false;
+    }
+    const keyFields = Object.keys(index.key);
+    return (
+      keyFields.length === 2 &&
+      index.key.requestId === 1 &&
+      index.key.userId === 1 &&
+      !index.partialFilterExpression
+    );
+  });
+}
 
 const TRANSACTION_UNSUPPORTED_CODE_NAMES = new Set([
   'TransactionNotSupported',
@@ -83,6 +104,38 @@ function isMongoDatabaseError(err) {
       err.message || ''
     )
   );
+}
+
+function isQueryTimeoutError(err) {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  return err.code === 50 || err.codeName === 'MaxTimeMSExpired';
+}
+
+function applyMaxTimeMS(query, maxTimeMS = REQUEST_READ_QUERY_MAX_TIME_MS) {
+  return query && typeof query.maxTimeMS === 'function' ? query.maxTimeMS(maxTimeMS) : query;
+}
+
+function mapReadQueryError(err) {
+  if (err instanceof AppError) {
+    return err;
+  }
+  if (isQueryTimeoutError(err)) {
+    return new AppError(
+      'Request query timed out. Please narrow your filters or retry.',
+      503,
+      'QUERY_TIMEOUT'
+    );
+  }
+  if (isMongoDatabaseError(err)) {
+    return new AppError(
+      'Database operation could not be completed. Please retry.',
+      503,
+      'DATABASE_UNAVAILABLE'
+    );
+  }
+  return err;
 }
 
 function mapVoteTransactionError(err, duplicateCode, duplicateMessage) {
@@ -273,6 +326,55 @@ export function createRequestService(deps = {}) {
   const notifyFulfilled =
     typeof deps.notifyFulfilled === 'function' ? deps.notifyFulfilled : null;
 
+  let verifiedRequestVoteIndex = false;
+  let requestVoteIndexVerificationPromise = null;
+
+  async function assertRequestVoteIndexReady() {
+    if (verifiedRequestVoteIndex) {
+      return;
+    }
+
+    if (!requestVoteIndexVerificationPromise) {
+      requestVoteIndexVerificationPromise = (async () => {
+        const hasCollectionIndexes =
+          models.RequestVote?.collection &&
+          typeof models.RequestVote.collection.indexes === 'function';
+        if (!hasCollectionIndexes) {
+          throw new AppError(
+            'Request vote uniqueness index cannot be verified',
+            503,
+            'REQUEST_VOTE_INDEX_NOT_READY'
+          );
+        }
+
+        let indexes;
+        try {
+          indexes = await models.RequestVote.collection.indexes();
+        } catch {
+          throw new AppError(
+            'Request vote uniqueness index could not be verified. Ensure RequestVote indexes are built before voting.',
+            503,
+            'REQUEST_VOTE_INDEX_NOT_READY'
+          );
+        }
+
+        if (!hasRequestVoteUniqueIndex(indexes)) {
+          throw new AppError(
+            'Request vote uniqueness index is not active. Ensure RequestVote indexes are built before voting.',
+            503,
+            'REQUEST_VOTE_INDEX_NOT_READY'
+          );
+        }
+
+        verifiedRequestVoteIndex = true;
+      })().finally(() => {
+        requestVoteIndexVerificationPromise = null;
+      });
+    }
+
+    return requestVoteIndexVerificationPromise;
+  }
+
   return {
     async createRequest(payload, userContext) {
       const { userId: requesterId, universityId } = assertUserContext(userContext);
@@ -321,7 +423,7 @@ export function createRequestService(deps = {}) {
 
     async listRequests(query = {}, universityId) {
       const safeQuery = query || {};
-      const page = parsePaginationInt(safeQuery.page, 1, 'page');
+      const page = parsePaginationInt(safeQuery.page, 1, 'page', MAX_REQUEST_PAGE);
       const limit = parsePaginationInt(safeQuery.limit, 10, 'limit', 100);
       const sortField = ALLOWED_SORT_FIELDS.includes(safeQuery.sortBy)
         ? safeQuery.sortBy
@@ -347,15 +449,20 @@ export function createRequestService(deps = {}) {
         filter.wantedType = safeQuery.wantedType;
       }
 
-      const [items, total] = await Promise.all([
-        models.Request.find(filter).sort({ [sortField]: sortDir, _id: 1 }).skip(skip).limit(limit),
-        models.Request.countDocuments(filter),
-      ]);
+      try {
+        const listQuery = applyMaxTimeMS(
+          models.Request.find(filter).sort({ [sortField]: sortDir, _id: 1 }).skip(skip).limit(limit)
+        );
+        const countQuery = applyMaxTimeMS(models.Request.countDocuments(filter));
+        const [items, total] = await Promise.all([listQuery, countQuery]);
 
-      return {
-        items,
-        meta: buildPaginationMeta(page, limit, total),
-      };
+        return {
+          items,
+          meta: buildPaginationMeta(page, limit, total),
+        };
+      } catch (err) {
+        throw mapReadQueryError(err);
+      }
     },
 
     async findSimilarRequests(query = {}, userContext) {
@@ -364,6 +471,13 @@ export function createRequestService(deps = {}) {
       const searchText = typeof safeQuery.q === 'string' ? safeQuery.q.trim() : '';
       if (!searchText) {
         throw new AppError('Search query q is required', HTTP_STATUS.BAD_REQUEST, 'VALIDATION_ERROR');
+      }
+      if (searchText.length > MAX_SIMILAR_QUERY_LENGTH) {
+        throw new AppError(
+          `Search query q must be ${MAX_SIMILAR_QUERY_LENGTH} characters or less`,
+          HTTP_STATUS.BAD_REQUEST,
+          'VALIDATION_ERROR'
+        );
       }
 
       const searchRegex = new RegExp(escapeRegex(searchText), 'i');
@@ -380,9 +494,11 @@ export function createRequestService(deps = {}) {
         filter.wantedType = safeQuery.wantedType;
       }
 
-      const similarRequestsPromise = models.Request.find(filter)
-        .sort({ voteCount: -1, createdAt: -1 })
-        .limit(SIMILAR_RESULTS_LIMIT);
+      const similarRequestsPromise = applyMaxTimeMS(
+        models.Request.find(filter)
+          .sort({ voteCount: -1, createdAt: -1 })
+          .limit(SIMILAR_RESULTS_LIMIT)
+      );
 
       // Library integration is optional until Module 3 exposes an approved-resource
       // search adapter; map Request `video_link` to Library `video` at this boundary.
@@ -406,15 +522,19 @@ export function createRequestService(deps = {}) {
           ).then((items) => (Array.isArray(items) ? items.slice(0, SIMILAR_RESULTS_LIMIT) : []))
         : Promise.resolve([]);
 
-      const [similarRequests, existingResources] = await Promise.all([
-        similarRequestsPromise,
-        existingResourcesPromise,
-      ]);
+      try {
+        const [similarRequests, existingResources] = await Promise.all([
+          similarRequestsPromise,
+          existingResourcesPromise,
+        ]);
 
-      return {
-        similarRequests,
-        existingResources,
-      };
+        return {
+          similarRequests,
+          existingResources,
+        };
+      } catch (err) {
+        throw mapReadQueryError(err);
+      }
     },
 
     async getRequestById(id, universityId) {
@@ -473,6 +593,7 @@ export function createRequestService(deps = {}) {
 
     async voteRequest(id, userContext) {
       const { userId, universityId } = assertUserContext(userContext);
+      await assertRequestVoteIndexReady();
 
       try {
         return await runInTransaction(models.Request, async (session) => {

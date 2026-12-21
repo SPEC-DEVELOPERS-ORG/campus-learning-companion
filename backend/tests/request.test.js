@@ -147,11 +147,29 @@ describe('Module 5 — Request Center Foundation (Unit Tests)', () => {
 
   it('defines the required Request indexes and no TTL index', () => {
     const indexes = Request.schema.indexes();
-    assert.equal(indexes.length, 2);
+    assert.equal(indexes.length, 4);
 
     assert.ok(
       indexes.some(
         ([fields]) => fields.universityId === 1 && fields.status === 1 && fields.voteCount === -1
+      )
+    );
+    assert.ok(
+      indexes.some(
+        ([fields]) =>
+          fields.universityId === 1 &&
+          fields.isRemoved === 1 &&
+          fields.voteCount === -1 &&
+          fields._id === 1
+      )
+    );
+    assert.ok(
+      indexes.some(
+        ([fields]) =>
+          fields.universityId === 1 &&
+          fields.isRemoved === 1 &&
+          fields.createdAt === -1 &&
+          fields._id === 1
       )
     );
     assert.ok(indexes.some(([fields]) => fields.status === 1 && fields.expiresAt === 1));
@@ -241,9 +259,12 @@ describe('Module 5 — Request Center Foundation (Unit Tests)', () => {
     assert.equal(filtered.data.query.sortBy, 'createdAt');
     assert.equal(filtered.data.query.order, 'asc');
 
+    assert.equal(requestValidation.listRequests.safeParse({ query: { page: 1000 } }).success, true);
+
     for (const query of [
       { page: 0 },
       { page: 'abc' },
+      { page: 1001 },
       { page: 1e308 },
       { page: '1e308' },
       { page: Number.MAX_SAFE_INTEGER, limit: 10 },
@@ -277,10 +298,16 @@ describe('Module 5 — Request Center Foundation (Unit Tests)', () => {
     assert.equal(filtered.data.query.courseId, COURSE_A);
     assert.equal(filtered.data.query.wantedType, 'notes');
 
+    assert.equal(
+      requestValidation.checkSimilar.safeParse({ query: { q: 'a'.repeat(200) } }).success,
+      true
+    );
+
     for (const query of [
       {},
       { q: '' },
       { q: '   ' },
+      { q: 'a'.repeat(201) },
       { q: 'notes', courseId: 'invalid' },
       { q: 'notes', wantedType: 'video' },
       { q: 'notes', universityId: UNIV_B },
@@ -516,6 +543,14 @@ function createMemoryModel(initialDocs = [], { uniqueFields = [], peerStores = [
     store,
     operations,
     sessions,
+    collection: {
+      async indexes() {
+        return uniqueFields.map((fields) => ({
+          key: Object.fromEntries(fields.map((field) => [field, 1])),
+          unique: true,
+        }));
+      },
+    },
     async create(input, options = {}) {
       const isArray = Array.isArray(input);
       const docs = isArray ? input : [input];
@@ -578,16 +613,31 @@ function createMemoryModel(initialDocs = [], { uniqueFields = [], peerStores = [
         limit(n) {
           limitCount = n;
           operations.push({ op: 'limit', limit: n });
-          return Promise.resolve(runQuery());
+          return this;
+        },
+        maxTimeMS(ms) {
+          operations.push({ op: 'maxTimeMS', maxTimeMS: ms });
+          return this;
         },
         then(onFulfilled, onRejected) {
           return Promise.resolve(runQuery()).then(onFulfilled, onRejected);
         },
       };
     },
-    async countDocuments(filter = {}) {
+    countDocuments(filter = {}) {
       operations.push({ op: 'countDocuments', filter: cloneRecord(filter) });
-      return store.filter((d) => matchesMemoryFilter(d, filter)).length;
+      return {
+        maxTimeMS(ms) {
+          operations.push({ op: 'maxTimeMS', maxTimeMS: ms });
+          return this;
+        },
+        then(onFulfilled, onRejected) {
+          return Promise.resolve(store.filter((d) => matchesMemoryFilter(d, filter)).length).then(
+            onFulfilled,
+            onRejected
+          );
+        },
+      };
     },
     async findOne(filter = {}, _projection, options = {}) {
       operations.push({
@@ -1031,7 +1081,11 @@ describe('Module 5 — Request Center Service (Unit Tests)', () => {
     it('rejects invalid pagination parameters with 400 VALIDATION_ERROR', async () => {
       const { service, RequestModel } = createServiceHarness();
 
-      for (const badPage of [0, -1, 1.5, 'abc', null, '', 1e308, '1e308']) {
+      const maxPageRes = await service.listRequests({ page: 1000 }, UNIV_A);
+      assert.equal(maxPageRes.meta.page, 1000);
+      RequestModel.operations.length = 0;
+
+      for (const badPage of [0, -1, 1.5, 'abc', null, '', 1001, 1e308, '1e308']) {
         await assert.rejects(
           () => service.listRequests({ page: badPage }, UNIV_A),
           (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
@@ -1050,6 +1104,189 @@ describe('Module 5 — Request Center Service (Unit Tests)', () => {
           (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
         );
       }
+    });
+
+    it('enforces similarity query length limit of 200 characters while preserving tenant isolation', async () => {
+      const { service } = createServiceHarness({
+        requests: [
+          {
+            _id: REQUEST_1,
+            universityId: UNIV_A,
+            courseId: COURSE_A,
+            title: 'a'.repeat(200),
+            status: 'open',
+            isRemoved: false,
+          },
+          {
+            _id: '675f00000000000000000399',
+            universityId: UNIV_B,
+            courseId: '675f00000000000000000299',
+            title: 'a'.repeat(200),
+            status: 'open',
+            isRemoved: false,
+          },
+        ],
+      });
+
+      const ok = await service.findSimilarRequests(
+        { q: 'a'.repeat(200) },
+        { userId: USER_1, universityId: UNIV_A }
+      );
+      assert.equal(ok.similarRequests.length, 1);
+      assert.equal(ok.similarRequests[0]._id, REQUEST_1);
+
+      await assert.rejects(
+        () =>
+          service.findSimilarRequests(
+            { q: 'a'.repeat(201) },
+            { userId: USER_1, universityId: UNIV_A }
+          ),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+    });
+
+    it('applies consistent maxTimeMS to list, count, and similarity queries and maps timeout errors safely', async () => {
+      const { service, RequestModel } = createServiceHarness({
+        requests: [
+          {
+            _id: REQUEST_1,
+            universityId: UNIV_A,
+            courseId: COURSE_A,
+            title: 'Algorithms Notes',
+            status: 'open',
+            isRemoved: false,
+          },
+        ],
+      });
+
+      await service.listRequests({}, UNIV_A);
+      const listMaxTimeOps = RequestModel.operations.filter((op) => op.op === 'maxTimeMS');
+      assert.equal(listMaxTimeOps.length, 2);
+      assert.deepEqual(
+        listMaxTimeOps.map((op) => op.maxTimeMS),
+        [5000, 5000]
+      );
+
+      RequestModel.operations.length = 0;
+      await service.findSimilarRequests({ q: 'Algorithms' }, { userId: USER_1, universityId: UNIV_A });
+      const similarMaxTimeOps = RequestModel.operations.filter((op) => op.op === 'maxTimeMS');
+      assert.equal(similarMaxTimeOps.length, 1);
+      assert.equal(similarMaxTimeOps[0].maxTimeMS, 5000);
+
+      const timeoutErr = Object.assign(new Error('operation exceeded time limit on internal shard'), {
+        code: 50,
+        codeName: 'MaxTimeMSExpired',
+      });
+      const timeoutRequestModel = {
+        find() {
+          return {
+            sort() { return this; },
+            skip() { return this; },
+            limit() { return this; },
+            maxTimeMS() {
+              return Promise.reject(timeoutErr);
+            },
+          };
+        },
+        countDocuments() {
+          return {
+            maxTimeMS() {
+              return Promise.resolve(0);
+            },
+          };
+        },
+      };
+      const timeoutService = createRequestService({
+        Request: timeoutRequestModel,
+        RequestVote: createMemoryModel([], { uniqueFields: [['requestId', 'userId']] }),
+        Course: createMemoryModel([{ _id: COURSE_A, universityId: UNIV_A }]),
+        University: createMemoryModel([{ _id: UNIV_A, requestExpiryDays: 90 }]),
+      });
+
+      await assert.rejects(
+        () => timeoutService.listRequests({}, UNIV_A),
+        (err) =>
+          err.statusCode === 503 &&
+          err.code === 'QUERY_TIMEOUT' &&
+          !err.message.includes('internal shard')
+      );
+
+      await assert.rejects(
+        () => timeoutService.findSimilarRequests({ q: 'Algo' }, { userId: USER_1, universityId: UNIV_A }),
+        (err) =>
+          err.statusCode === 503 &&
+          err.code === 'QUERY_TIMEOUT' &&
+          !err.message.includes('internal shard')
+      );
+    });
+
+    it('verifies RequestVote unique index readiness, caches it, handles concurrency, and fails closed when unverified', async () => {
+      const baseRequest = {
+        _id: REQUEST_1,
+        universityId: UNIV_A,
+        courseId: COURSE_A,
+        title: 'Index Ready Test',
+        status: 'open',
+        voteCount: 0,
+        isRemoved: false,
+      };
+
+      // 1. Missing index -> 503 REQUEST_VOTE_INDEX_NOT_READY and no transaction started
+      const absentHarness = createServiceHarness({ requests: [baseRequest] });
+      absentHarness.RequestVoteModel.collection = { indexes: async () => [] };
+      await assert.rejects(
+        () => absentHarness.service.voteRequest(REQUEST_1, { userId: USER_1, universityId: UNIV_A }),
+        (err) => err.statusCode === 503 && err.code === 'REQUEST_VOTE_INDEX_NOT_READY'
+      );
+      assert.equal(absentHarness.RequestModel.sessions.length, 0);
+
+      // 2. Inspection failure -> 503 REQUEST_VOTE_INDEX_NOT_READY
+      const errHarness = createServiceHarness({ requests: [baseRequest] });
+      errHarness.RequestVoteModel.collection = {
+        indexes: async () => {
+          throw new Error('topology error');
+        },
+      };
+      await assert.rejects(
+        () => errHarness.service.voteRequest(REQUEST_1, { userId: USER_1, universityId: UNIV_A }),
+        (err) => err.statusCode === 503 && err.code === 'REQUEST_VOTE_INDEX_NOT_READY'
+      );
+
+      // 3. Missing collection.indexes method -> fails closed (never treated as ready)
+      const noMethodHarness = createServiceHarness({ requests: [baseRequest] });
+      delete noMethodHarness.RequestVoteModel.collection;
+      await assert.rejects(
+        () =>
+          noMethodHarness.service.voteRequest(REQUEST_1, { userId: USER_1, universityId: UNIV_A }),
+        (err) => err.statusCode === 503 && err.code === 'REQUEST_VOTE_INDEX_NOT_READY'
+      );
+
+      // 4. Present index -> verifies once, caches across calls, and deduplicates concurrent verification
+      let indexCallCount = 0;
+      const readyHarness = createServiceHarness({ requests: [baseRequest] });
+      readyHarness.RequestVoteModel.collection = {
+        async indexes() {
+          indexCallCount += 1;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return [{ key: { requestId: 1, userId: 1 }, unique: true }];
+        },
+      };
+
+      const [vote1, vote2] = await Promise.all([
+        readyHarness.service.voteRequest(REQUEST_1, { userId: USER_1, universityId: UNIV_A }),
+        readyHarness.service.voteRequest(REQUEST_1, { userId: USER_2, universityId: UNIV_A }),
+      ]);
+      assert.equal(indexCallCount, 1);
+      assert.equal(vote1.voteCount, 1);
+      assert.equal(vote2.voteCount, 2);
+
+      // Subsequent vote uses cached readiness without calling indexes() again
+      const vote3 = await readyHarness.service.voteRequest(REQUEST_1, {
+        userId: '675f00000000000000000099',
+        universityId: UNIV_A,
+      });
+      assert.equal(indexCallCount, 1);
+      assert.equal(vote3.voteCount, 3);
     });
   });
 
