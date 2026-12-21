@@ -1603,8 +1603,9 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
         ),
       (err) =>
         err.statusCode === 503 &&
-        err.code === 'DATABASE_UNAVAILABLE' &&
-        !/mongodb|secret|cluster/i.test(err.message)
+        err.code === 'TERM_CREATE_OUTCOME_UNKNOWN' &&
+        /reconcil/i.test(err.message) &&
+        !/please retry|mongodb|secret|cluster/i.test(err.message)
     );
 
     const duplicateModel = createMemoryModel();
@@ -2782,5 +2783,165 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     );
     assert.equal(createdCurrent.isCurrent, true);
     assert.equal(indexCheckCalls, 3);
+  });
+
+  it('serializes current-term writes behind Term.init and does not cache a failed index build', async () => {
+    const validIndex = {
+      key: { universityId: 1, isCurrent: 1 },
+      unique: true,
+      partialFilterExpression: { isCurrent: true },
+    };
+
+    let releaseInit;
+    let initCalls = 0;
+    let indexCheckCalls = 0;
+    const pendingModel = createMemoryModel();
+    pendingModel.collection = {
+      async indexes() {
+        indexCheckCalls += 1;
+        return [validIndex];
+      },
+    };
+    pendingModel.init = async () => {
+      initCalls += 1;
+      if (initCalls === 1) {
+        await new Promise((resolve) => {
+          releaseInit = resolve;
+        });
+      }
+    };
+    const pendingService = createAcademicService({ Term: pendingModel });
+
+    let settled = false;
+    const pendingCreate = pendingService
+      .createTerm(
+        {
+          label: 'Pending Index Term',
+          startDate: new Date('2027-02-01'),
+          endDate: new Date('2027-06-01'),
+          isCurrent: true,
+        },
+        UNIV_A
+      )
+      .finally(() => {
+        settled = true;
+      });
+
+    for (let i = 0; i < 20 && !releaseInit; i += 1) {
+      await Promise.resolve();
+    }
+    assert.ok(releaseInit, 'expected Term.init to have been called');
+    assert.equal(settled, false);
+    assert.equal(initCalls, 1);
+    assert.equal(indexCheckCalls, 0);
+    assert.equal(pendingModel.sessions.length, 0);
+
+    releaseInit();
+    const created = await pendingCreate;
+    assert.equal(created.isCurrent, true);
+    assert.equal(indexCheckCalls, 1);
+    assert.equal(pendingModel.sessions.length, 1);
+
+    await pendingService.createTerm(
+      {
+        label: 'Cached Index Term',
+        startDate: new Date('2027-07-01'),
+        endDate: new Date('2027-11-01'),
+        isCurrent: true,
+      },
+      UNIV_A
+    );
+    assert.equal(initCalls, 1);
+    assert.equal(indexCheckCalls, 1);
+
+    let failedInitCalls = 0;
+    let failedIndexCheckCalls = 0;
+    const failingModel = createMemoryModel();
+    failingModel.collection = {
+      async indexes() {
+        failedIndexCheckCalls += 1;
+        return [validIndex];
+      },
+    };
+    failingModel.init = async () => {
+      failedInitCalls += 1;
+      if (failedInitCalls === 1) {
+        throw new Error('raw build failure secret');
+      }
+    };
+    const failingService = createAcademicService({ Term: failingModel });
+
+    await assert.rejects(
+      () =>
+        failingService.createTerm(
+          {
+            label: 'Failed Index Term',
+            startDate: new Date('2027-02-01'),
+            endDate: new Date('2027-06-01'),
+            isCurrent: true,
+          },
+          UNIV_A
+        ),
+      (err) =>
+        err.statusCode === 503 &&
+        err.code === 'CURRENT_TERM_INDEX_NOT_READY' &&
+        !/secret/i.test(err.message)
+    );
+    assert.equal(failedInitCalls, 1);
+    assert.equal(failedIndexCheckCalls, 0);
+    assert.equal(failingModel.sessions.length, 0);
+
+    const recovered = await failingService.createTerm(
+      {
+        label: 'Recovered Index Term',
+        startDate: new Date('2027-02-01'),
+        endDate: new Date('2027-06-01'),
+        isCurrent: true,
+      },
+      UNIV_A
+    );
+    assert.equal(recovered.isCurrent, true);
+    assert.equal(failedInitCalls, 2);
+    assert.equal(failedIndexCheckCalls, 1);
+  });
+
+  it('rejects current-term indexes that enforce narrower uniqueness than universityId + isCurrent', async () => {
+    const narrowerIndexes = [
+      {
+        key: { universityId: 1, isCurrent: 1, label: 1 },
+        unique: true,
+        partialFilterExpression: { isCurrent: true },
+      },
+      {
+        key: { universityId: 1, isCurrent: 1 },
+        unique: true,
+        partialFilterExpression: { isCurrent: true, label: 'Fall' },
+      },
+    ];
+
+    for (const index of narrowerIndexes) {
+      const termModel = createMemoryModel();
+      termModel.collection = {
+        async indexes() {
+          return [{ key: { _id: 1 } }, index];
+        },
+      };
+      const service = createAcademicService({ Term: termModel });
+
+      await assert.rejects(
+        () =>
+          service.createTerm(
+            {
+              label: 'Current Term',
+              startDate: new Date('2027-02-01'),
+              endDate: new Date('2027-06-01'),
+              isCurrent: true,
+            },
+            UNIV_A
+          ),
+        (err) => err.statusCode === 503 && err.code === 'CURRENT_TERM_INDEX_NOT_READY'
+      );
+      assert.equal(termModel.sessions.length, 0);
+    }
   });
 });

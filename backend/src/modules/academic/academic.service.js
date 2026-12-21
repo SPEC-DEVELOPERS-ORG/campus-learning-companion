@@ -84,7 +84,12 @@ function isUnknownTransactionCommitResult(err) {
   return hasMongoLabel(err, 'UnknownTransactionCommitResult');
 }
 
-function mapTermWriteError(err, duplicateCode, duplicateMessage) {
+function mapTermWriteError(
+  err,
+  duplicateCode,
+  duplicateMessage,
+  { directInsert = false } = {}
+) {
   if (err instanceof AppError) {
     return err;
   }
@@ -149,6 +154,13 @@ function mapTermWriteError(err, duplicateCode, duplicateMessage) {
   }
 
   if (isMongoDatabaseError(err)) {
+    if (directInsert) {
+      return new AppError(
+        'Database write outcome is unknown. Reconcile persisted terms before retrying.',
+        503,
+        'TERM_CREATE_OUTCOME_UNKNOWN'
+      );
+    }
     return new AppError(
       'Database operation could not be completed. Please retry.',
       503,
@@ -277,16 +289,20 @@ function hasCurrentTermUniqueIndex(indexes) {
   if (!Array.isArray(indexes)) {
     return false;
   }
-  return indexes.some(
-    (index) =>
-      index &&
-      index.unique === true &&
-      index.key &&
+  return indexes.some((index) => {
+    if (!index || index.unique !== true || !index.key || !index.partialFilterExpression) {
+      return false;
+    }
+    const keyFields = Object.keys(index.key);
+    const filterFields = Object.keys(index.partialFilterExpression);
+    return (
+      keyFields.length === 2 &&
       index.key.universityId === 1 &&
       index.key.isCurrent === 1 &&
-      index.partialFilterExpression &&
+      filterFields.length === 1 &&
       index.partialFilterExpression.isCurrent === true
-  );
+    );
+  });
 }
 
 /**
@@ -311,6 +327,17 @@ export function createAcademicService(deps = {}) {
     if (!hasCollectionIndexes) {
       // In-memory unit test doubles without a MongoDB collection skip index inspection.
       return;
+    }
+    if (typeof models.Term.init === 'function') {
+      try {
+        await models.Term.init();
+      } catch {
+        throw new AppError(
+          'Current-term uniqueness index build failed. Rebuild Term indexes before switching current terms.',
+          503,
+          'CURRENT_TERM_INDEX_NOT_READY'
+        );
+      }
     }
     let indexes;
     try {
@@ -647,7 +674,8 @@ export function createAcademicService(deps = {}) {
         throw mapTermWriteError(
           err,
           'CURRENT_TERM_CONFLICT',
-          'Another term is already marked as current for this university'
+          'Another term is already marked as current for this university',
+          { directInsert: !payload.isCurrent }
         );
       }
     },
