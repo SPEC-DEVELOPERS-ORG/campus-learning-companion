@@ -465,6 +465,12 @@ function matchesMemoryFilter(doc, filter = {}) {
       if ('$gte' in val) {
         return typeof doc[key] === 'number' && doc[key] >= val.$gte;
       }
+      if ('$lte' in val) {
+        if (val.$lte instanceof Date) {
+          return doc[key] instanceof Date && doc[key].getTime() <= val.$lte.getTime();
+        }
+        return typeof doc[key] === 'number' && doc[key] <= val.$lte;
+      }
       if ('$ne' in val) {
         return String(doc[key]) !== String(val.$ne);
       }
@@ -615,6 +621,27 @@ function createMemoryModel(initialDocs = [], { uniqueFields = [], peerStores = [
       }
       const [removed] = store.splice(idx, 1);
       return cloneRecord(removed);
+    },
+    async updateMany(filter = {}, update = {}, options = {}) {
+      operations.push({
+        op: 'updateMany',
+        filter: cloneRecord(filter),
+        update: cloneRecord(update),
+        session: options?.session || null,
+      });
+      let matchedCount = 0;
+      let modifiedCount = 0;
+      for (const doc of store) {
+        if (matchesMemoryFilter(doc, filter)) {
+          matchedCount += 1;
+          const before = JSON.stringify(doc);
+          applyMemoryUpdate(doc, update);
+          if (JSON.stringify(doc) !== before) {
+            modifiedCount += 1;
+          }
+        }
+      }
+      return { acknowledged: true, matchedCount, modifiedCount };
     },
     async startSession() {
       const ownSnapshot = store.map(cloneRecord);
@@ -3381,5 +3408,186 @@ describe('Module 5 — Request Center Library Adapter (Stage 3D Tests)', () => {
       { userId: USER_1, role: 'student', universityId: UNIV_A }
     );
     assert.equal(customCalled, true);
+  });
+});
+
+describe('Module 5 — Request Center Expiration (Stage 3E Tests)', () => {
+  const NOW = new Date('2026-12-21T12:00:00.000Z');
+  const PAST = new Date('2026-12-20T12:00:00.000Z');
+  const FUTURE = new Date('2026-12-22T12:00:00.000Z');
+
+  it('closes expired and exact-boundary open requests while preserving future, fulfilled, already-closed, and removed requests', async () => {
+    const { service, RequestModel } = createServiceHarness({
+      requests: [
+        {
+          _id: REQUEST_1,
+          universityId: UNIV_A,
+          courseId: COURSE_A,
+          requesterId: USER_1,
+          title: 'Expired Open',
+          wantedType: 'exam',
+          status: 'open',
+          expiresAt: PAST,
+          isRemoved: false,
+        },
+        {
+          _id: '675f00000000000000000302',
+          universityId: UNIV_A,
+          courseId: COURSE_A,
+          requesterId: USER_1,
+          title: 'Boundary Open',
+          wantedType: 'notes',
+          status: 'open',
+          expiresAt: new Date(NOW.getTime()),
+          isRemoved: false,
+        },
+        {
+          _id: '675f00000000000000000303',
+          universityId: UNIV_A,
+          courseId: COURSE_A,
+          requesterId: USER_1,
+          title: 'Future Open',
+          wantedType: 'notes',
+          status: 'open',
+          expiresAt: FUTURE,
+          isRemoved: false,
+        },
+        {
+          _id: '675f00000000000000000304',
+          universityId: UNIV_A,
+          courseId: COURSE_A,
+          requesterId: USER_1,
+          title: 'Fulfilled Past',
+          wantedType: 'notes',
+          status: 'fulfilled',
+          fulfilledResourceId: RESOURCE_1,
+          expiresAt: PAST,
+          isRemoved: false,
+        },
+        {
+          _id: '675f00000000000000000305',
+          universityId: UNIV_A,
+          courseId: COURSE_A,
+          requesterId: USER_1,
+          title: 'Already Closed',
+          wantedType: 'notes',
+          status: 'closed',
+          expiresAt: PAST,
+          isRemoved: false,
+        },
+        {
+          _id: '675f00000000000000000306',
+          universityId: UNIV_A,
+          courseId: COURSE_A,
+          requesterId: USER_1,
+          title: 'Removed Past',
+          wantedType: 'notes',
+          status: 'open',
+          expiresAt: PAST,
+          isRemoved: true,
+        },
+      ],
+    });
+
+    const firstRun = await service.expireRequests({ now: NOW });
+    assert.deepEqual(firstRun, { closedCount: 2 });
+
+    assert.equal(RequestModel.store[0].status, 'closed');
+    assert.equal(RequestModel.store[1].status, 'closed');
+    assert.equal(RequestModel.store[2].status, 'open');
+    assert.equal(RequestModel.store[3].status, 'fulfilled');
+    assert.equal(RequestModel.store[4].status, 'closed');
+    assert.equal(RequestModel.store[5].status, 'open');
+
+    const updateOp = RequestModel.operations.find((op) => op.op === 'updateMany');
+    assert.deepEqual(updateOp.filter, {
+      status: 'open',
+      isRemoved: false,
+      expiresAt: { $lte: NOW },
+    });
+    assert.deepEqual(updateOp.update, { $set: { status: 'closed' } });
+
+    // Idempotent repeat returns closedCount: 0
+    const secondRun = await service.expireRequests({ now: NOW });
+    assert.deepEqual(secondRun, { closedCount: 0 });
+  });
+
+  it('supports global multi-university expiration by default and single-university scoping when universityId is supplied', async () => {
+    const initial = [
+      {
+        _id: REQUEST_1,
+        universityId: UNIV_A,
+        courseId: COURSE_A,
+        requesterId: USER_1,
+        title: 'Univ A Expired',
+        wantedType: 'exam',
+        status: 'open',
+        expiresAt: PAST,
+        isRemoved: false,
+      },
+      {
+        _id: '675f00000000000000000302',
+        universityId: UNIV_B,
+        courseId: COURSE_A,
+        requesterId: USER_2,
+        title: 'Univ B Expired',
+        wantedType: 'exam',
+        status: 'open',
+        expiresAt: PAST,
+        isRemoved: false,
+      },
+    ];
+
+    const scoped = createServiceHarness({ requests: initial });
+    const scopedResult = await scoped.service.expireRequests({
+      now: NOW,
+      universityId: UNIV_A.toUpperCase(),
+    });
+    assert.deepEqual(scopedResult, { closedCount: 1 });
+    assert.equal(scoped.RequestModel.store[0].status, 'closed');
+    assert.equal(scoped.RequestModel.store[1].status, 'open');
+
+    const globalHarness = createServiceHarness({ requests: initial });
+    const globalResult = await globalHarness.service.expireRequests({ now: NOW });
+    assert.deepEqual(globalResult, { closedCount: 2 });
+    assert.equal(globalHarness.RequestModel.store[0].status, 'closed');
+    assert.equal(globalHarness.RequestModel.store[1].status, 'closed');
+  });
+
+  it('rejects invalid now and invalid universityId with 400 VALIDATION_ERROR and maps/propagates updateMany errors', async () => {
+    const { service, RequestModel } = createServiceHarness();
+
+    for (const badNow of [null, '2026-12-21T00:00:00.000Z', 12345, new Date('invalid')]) {
+      await assert.rejects(
+        () => service.expireRequests({ now: badNow }),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+    }
+
+    for (const badUniv of ['', '   ', null, 'not-an-object-id']) {
+      await assert.rejects(
+        () => service.expireRequests({ now: NOW, universityId: badUniv }),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+    }
+
+    RequestModel.updateMany = async () => {
+      throw Object.assign(new Error('Connection timed out'), {
+        name: 'MongooseServerSelectionError',
+      });
+    };
+    await assert.rejects(
+      () => service.expireRequests({ now: NOW }),
+      (err) => err.statusCode === 503 && err.code === 'DATABASE_UNAVAILABLE'
+    );
+
+    const unexpected = new TypeError('Unexpected bug');
+    RequestModel.updateMany = async () => {
+      throw unexpected;
+    };
+    await assert.rejects(
+      () => service.expireRequests({ now: NOW }),
+      (err) => err === unexpected
+    );
   });
 });

@@ -762,6 +762,55 @@ export function createRequestService(deps = {}) {
 
       return fulfilledResult;
     },
+
+    async expireRequests({ now = new Date(), universityId } = {}) {
+      if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
+        throw new AppError(
+          'now must be a valid Date instance',
+          HTTP_STATUS.BAD_REQUEST,
+          'VALIDATION_ERROR'
+        );
+      }
+
+      const filter = {
+        status: 'open',
+        isRemoved: false,
+        expiresAt: { $lte: now },
+      };
+
+      if (universityId !== undefined) {
+        const normalizedUniversityId = normalizeObjectId(universityId);
+        if (!/^[a-fA-F0-9]{24}$/.test(normalizedUniversityId)) {
+          throw new AppError(
+            'Invalid universityId format',
+            HTTP_STATUS.BAD_REQUEST,
+            'VALIDATION_ERROR'
+          );
+        }
+        filter.universityId = normalizedUniversityId;
+      }
+
+      try {
+        const result = await models.Request.updateMany(filter, {
+          $set: { status: 'closed' },
+        });
+        return {
+          closedCount: result?.modifiedCount ?? 0,
+        };
+      } catch (err) {
+        if (err instanceof AppError) {
+          throw err;
+        }
+        if (isMongoDatabaseError(err)) {
+          throw new AppError(
+            'Database operation could not be completed. Please retry.',
+            503,
+            'DATABASE_UNAVAILABLE'
+          );
+        }
+        throw err;
+      }
+    },
   };
 }
 
