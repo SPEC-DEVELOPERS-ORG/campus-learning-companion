@@ -1222,14 +1222,82 @@ describe('Library service business rules and isolation', () => {
     assert.equal(storageAdapter.files.has(String(gUncertain)), true);
     assert.equal(storageAdapter.files.has(String(gUncertainMissing)), true);
 
-    // Past ambiguity window with no committed Resource, reconciliation deletes confirmed orphans.
+    // Even when grace windows are zero, reconciliation MUST NOT delete binaries whose
+    // ownership remains uncertain solely because time elapsed.
     const lateRecon = await service.reconcileLibraryStorage({
       graceWindowMs: 0,
       ambiguousGraceWindowMs: 0,
     });
-    assert.equal(lateRecon.orphansCleared, 2);
-    assert.equal(storageAdapter.files.has(String(gUncertain)), false);
-    assert.equal(storageAdapter.files.has(String(gUncertainMissing)), false);
+    assert.equal(lateRecon.orphansCleared, 0);
+    assert.equal(lateRecon.preservedUncertain, 2);
+    assert.equal(storageAdapter.files.has(String(gUncertain)), true);
+    assert.equal(storageAdapter.files.has(String(gUncertainMissing)), true);
+
+    // Competing unique-index winner TOCTOU protection: even if another upload wins
+    // (universityId, fileHash), that competing resource may be rejected afterward,
+    // freeing the index key so the delayed uncertain insert can still commit.
+    const gWinner = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gWinner, '%PDF-1.7\nwinner-upload');
+    Resource.create = origCreate;
+    const winnerRes = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Unique Hash Winner' },
+      file: {
+        gridFsId: gWinner,
+        fileHash: 'm'.repeat(64),
+        filename: 'winner.pdf',
+        mimeType: 'application/pdf',
+        size: 21,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    // Confirmed unowned orphan (never entered ambiguous insert) still cleans up normally,
+    // while gUncertainMissing MUST remain preserved despite gWinner holding the hash.
+    const gNormalOrphan = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gNormalOrphan, '%PDF-1.7\nnormal-orphan', 'application/pdf', {
+      uploadDate: new Date(Date.now() - 10 * 60 * 1000),
+    });
+
+    const winnerActiveRecon = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 20,
+    });
+    assert.equal(winnerActiveRecon.orphansCleared, 1);
+    assert.equal(winnerActiveRecon.preservedUncertain, 2);
+    assert.equal(storageAdapter.files.has(String(gNormalOrphan)), false);
+    assert.equal(storageAdapter.files.has(String(gUncertainMissing)), true);
+    assert.equal(storageAdapter.files.has(String(gWinner)), true);
+    assert.equal(storageAdapter.files.has(String(gUncertain)), true);
+
+    // Moderator rejects competing winner, freeing (UNIV_A, 'm'.repeat(64)),
+    // and then the original delayed Resource insertion for gUncertainMissing commits.
+    await service.rejectResourceForModeration({
+      resourceId: winnerRes.id,
+      universityId: UNIV_A,
+    });
+    assert.equal(storageAdapter.files.has(String(gWinner)), false);
+
+    await origCreate({
+      universityId: UNIV_A,
+      courseId: COURSE_A1,
+      uploaderId: STUDENT_A,
+      type: 'notes',
+      title: 'Delayed Commit After Competing Rejection',
+      fileHash: 'm'.repeat(64),
+      gridFsId: gUncertainMissing,
+      fileName: 'missing.pdf',
+      mimeType: 'application/pdf',
+      fileSize: 16,
+      status: 'pending',
+    });
+
+    const afterDelayedCommitRecon = await service.reconcileLibraryStorage({
+      graceWindowMs: 0,
+    });
+    assert.equal(afterDelayedCommitRecon.orphansCleared, 0);
+    assert.equal(afterDelayedCommitRecon.preservedUncertain, 1);
+    assert.equal(storageAdapter.files.has(String(gUncertainMissing)), true);
+    assert.equal(storageAdapter.files.has(String(gUncertain)), true);
 
     // Case D: Deterministic Mongoose ValidationError (never written to MongoDB) deletes immediately.
     const validationErr = new Error('Schema failed');
