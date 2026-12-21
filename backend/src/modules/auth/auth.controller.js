@@ -27,6 +27,19 @@ function asyncHandler(fn) {
 }
 
 /**
+ * POST /auth/check-email
+ * Check if email exists and return associated universities.
+ * Used for simplified authentication flow.
+ */
+export const checkEmail = asyncHandler(async (req, res) => {
+  const { email } = req.body;
+
+  const result = await authService.checkEmail(email);
+
+  return sendSuccess(res, result);
+});
+
+/**
  * POST /auth/register
  * Register a new user account.
  */
@@ -247,6 +260,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
 });
 
 export const authController = {
+  checkEmail,
   register,
   verifyEmail,
   resendVerificationEmail,

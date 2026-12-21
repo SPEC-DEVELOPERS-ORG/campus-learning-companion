@@ -19,6 +19,13 @@ const router = Router();
  * PUBLIC ROUTES (no authentication required)
  */
 
+// POST /auth/check-email - Check if email exists and get universities
+router.post(
+  '/check-email',
+  validate(authValidation.checkEmail),
+  authController.checkEmail
+);
+
 // POST /auth/register - Register new user
 router.post(
   '/register',

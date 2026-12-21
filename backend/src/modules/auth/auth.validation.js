@@ -36,6 +36,12 @@ const tokenSchema = z
   .min(1, 'Token is required');
 
 export const authValidation = {
+  checkEmail: z.object({
+    body: z.object({
+      email: emailSchema,
+    }),
+  }),
+
   register: z.object({
     body: z.object({
       email: emailSchema,

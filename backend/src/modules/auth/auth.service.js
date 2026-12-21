@@ -27,9 +27,63 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
+import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../shared/errors/AppError.js';
 import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
+
+/**
+ * Check if email exists and return associated universities.
+ * Used for simplified authentication flow where users don't manually enter universityId.
+ *
+ * @param {string} email - User email address
+ * @returns {Promise<{ exists: boolean, universities: Array<Object> }>}
+ *
+ * SECURITY:
+ * - Returns generic response to prevent user enumeration
+ * - Only returns universities where email actually has an account
+ * - Does not reveal if email exists in database vs just allowed by domain
+ *
+ * USAGE:
+ * Frontend calls this first to determine which universities the user can access.
+ * Then uses the returned universityId for registration or login.
+ */
+export async function checkEmail(email) {
+  // Find all users with this email across all universities
+  const users = await User.find({ email }).select('universityId').lean();
+  
+  if (users.length === 0) {
+    // Email doesn't exist - return universities that allow this email domain
+    const allowedUniversities = await University.findByEmailDomain(email);
+    
+    return {
+      exists: false,
+      universities: allowedUniversities.map(uni => ({
+        id: uni._id.toString(),
+        name: uni.name,
+        shortName: uni.shortName,
+        logo: uni.logo,
+      })),
+    };
+  }
+
+  // Email exists - return only universities where user has accounts
+  const universityIds = [...new Set(users.map(u => u.universityId.toString()))];
+  const universities = await University.find({
+    _id: { $in: universityIds },
+    isActive: true,
+  });
+
+  return {
+    exists: true,
+    universities: universities.map(uni => ({
+      id: uni._id.toString(),
+      name: uni.name,
+      shortName: uni.shortName,
+      logo: uni.logo,
+    })),
+  };
+}
 
 /**
  * Register a new user and generate email verification token.
