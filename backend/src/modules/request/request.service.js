@@ -219,7 +219,7 @@ function parsePaginationInt(value, defaultValue, fieldName, max = Infinity) {
     return defaultValue;
   }
   const num = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
-  if (typeof num !== 'number' || !Number.isInteger(num) || num < 1 || num > max) {
+  if (typeof num !== 'number' || !Number.isSafeInteger(num) || num < 1 || num > max) {
     const message =
       max === Infinity
         ? `${fieldName} must be a positive integer`
@@ -288,15 +288,21 @@ export function createRequestService(deps = {}) {
         throw new AppError('University not found', HTTP_STATUS.NOT_FOUND, 'UNIVERSITY_NOT_FOUND');
       }
 
+      const nowMs = Date.now();
       const configuredExpiryDays = university.requestExpiryDays;
-      const expiryDays =
+      let expiresAt = new Date(nowMs + DEFAULT_REQUEST_EXPIRY_DAYS * MS_PER_DAY);
+
+      if (
         typeof configuredExpiryDays === 'number' &&
         Number.isInteger(configuredExpiryDays) &&
         configuredExpiryDays > 0
-          ? configuredExpiryDays
-          : DEFAULT_REQUEST_EXPIRY_DAYS;
-
-      const expiresAt = new Date(Date.now() + expiryDays * MS_PER_DAY);
+      ) {
+        const candidateTimestamp = nowMs + configuredExpiryDays * MS_PER_DAY;
+        const candidateDate = new Date(candidateTimestamp);
+        if (Number.isFinite(candidateTimestamp) && !Number.isNaN(candidateDate.getTime())) {
+          expiresAt = candidateDate;
+        }
+      }
 
       return models.Request.create({
         universityId,
@@ -322,6 +328,13 @@ export function createRequestService(deps = {}) {
         : 'voteCount';
       const sortDir = safeQuery.order === 'asc' ? 1 : -1;
       const skip = (page - 1) * limit;
+      if (!Number.isSafeInteger(skip)) {
+        throw new AppError(
+          'Pagination offset exceeds safe integer bounds',
+          HTTP_STATUS.BAD_REQUEST,
+          'VALIDATION_ERROR'
+        );
+      }
 
       const filter = { universityId, isRemoved: false };
       if (safeQuery.courseId) {
@@ -335,7 +348,7 @@ export function createRequestService(deps = {}) {
       }
 
       const [items, total] = await Promise.all([
-        models.Request.find(filter).sort({ [sortField]: sortDir }).skip(skip).limit(limit),
+        models.Request.find(filter).sort({ [sortField]: sortDir, _id: 1 }).skip(skip).limit(limit),
         models.Request.countDocuments(filter),
       ]);
 

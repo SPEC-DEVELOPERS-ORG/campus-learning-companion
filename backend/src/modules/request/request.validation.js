@@ -18,7 +18,12 @@ export const requestValidation = {
   listRequests: z.object({
     query: z
       .object({
-        page: z.coerce.number().int().min(1).default(1),
+        page: z.coerce
+          .number()
+          .int()
+          .min(1)
+          .refine((val) => Number.isSafeInteger(val), 'page must be a safe positive integer')
+          .default(1),
         limit: z.coerce.number().int().min(1).max(100).default(10),
         courseId: objectIdSchema.optional(),
         status: z.enum(REQUEST_STATUSES).optional(),
@@ -26,7 +31,11 @@ export const requestValidation = {
         sortBy: z.enum(['voteCount', 'createdAt']).default('voteCount'),
         order: z.enum(['asc', 'desc']).default('desc'),
       })
-      .strict(),
+      .strict()
+      .refine((data) => Number.isSafeInteger((data.page - 1) * data.limit), {
+        message: 'Pagination offset exceeds safe integer bounds',
+        path: ['page'],
+      }),
   }),
 
   checkSimilar: z.object({

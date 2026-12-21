@@ -244,6 +244,9 @@ describe('Module 5 — Request Center Foundation (Unit Tests)', () => {
     for (const query of [
       { page: 0 },
       { page: 'abc' },
+      { page: 1e308 },
+      { page: '1e308' },
+      { page: Number.MAX_SAFE_INTEGER, limit: 10 },
       { limit: 0 },
       { limit: 101 },
       { courseId: 'not-an-object-id' },
@@ -794,6 +797,27 @@ describe('Module 5 — Request Center Service (Unit Tests)', () => {
       }
     });
 
+    it('falls back to 90 days when requestExpiryDays overflows Date (e.g., 100000001)', async () => {
+      const dayMs = 24 * 60 * 60 * 1000;
+      const { service } = createServiceHarness({
+        universities: [{ _id: UNIV_A, name: 'JU', requestExpiryDays: 100000001 }],
+      });
+
+      const before = Date.now();
+      const created = await service.createRequest(
+        { courseId: COURSE_A, title: 'Overflow Expiry', wantedType: 'notes' },
+        { userId: USER_1, universityId: UNIV_A }
+      );
+      const after = Date.now();
+
+      assert.ok(created.expiresAt instanceof Date);
+      assert.equal(Number.isNaN(created.expiresAt.getTime()), false);
+      assert.ok(
+        created.expiresAt.getTime() >= before + 90 * dayMs &&
+          created.expiresAt.getTime() <= after + 90 * dayMs
+      );
+    });
+
     it('ignores client-supplied server-controlled fields and enforces trusted userContext', async () => {
       const { service } = createServiceHarness();
 
@@ -916,7 +940,7 @@ describe('Module 5 — Request Center Service (Unit Tests)', () => {
       const findOp = RequestModel.operations.find((op) => op.op === 'find');
       assert.deepEqual(findOp.filter, { universityId: UNIV_A, isRemoved: false });
       const sortOp = RequestModel.operations.find((op) => op.op === 'sort');
-      assert.deepEqual(sortOp.sort, { voteCount: -1 });
+      assert.deepEqual(sortOp.sort, { voteCount: -1, _id: 1 });
 
       const filtered = await service.listRequests(
         {
@@ -937,18 +961,88 @@ describe('Module 5 — Request Center Service (Unit Tests)', () => {
       RequestModel.operations.length = 0;
       await service.listRequests({ sortBy: 'title', order: 'desc' }, UNIV_A);
       const fallbackSort = RequestModel.operations.find((op) => op.op === 'sort');
-      assert.deepEqual(fallbackSort.sort, { voteCount: -1 });
+      assert.deepEqual(fallbackSort.sort, { voteCount: -1, _id: 1 });
+    });
+
+    it('orders requests deterministically by _id ascending when primary sort values tie across pages', async () => {
+      const id1 = '650000000000000000000001';
+      const id2 = '650000000000000000000002';
+      const id3 = '650000000000000000000003';
+      const sameDate = new Date('2026-01-10T00:00:00Z');
+
+      const { service, RequestModel } = createServiceHarness({
+        requests: [
+          {
+            _id: id3,
+            universityId: UNIV_A,
+            courseId: COURSE_A,
+            title: 'Third',
+            voteCount: 0,
+            isRemoved: false,
+            createdAt: sameDate,
+          },
+          {
+            _id: id1,
+            universityId: UNIV_A,
+            courseId: COURSE_A,
+            title: 'First',
+            voteCount: 0,
+            isRemoved: false,
+            createdAt: sameDate,
+          },
+          {
+            _id: id2,
+            universityId: UNIV_A,
+            courseId: COURSE_A,
+            title: 'Second',
+            voteCount: 0,
+            isRemoved: false,
+            createdAt: sameDate,
+          },
+        ],
+      });
+
+      const page1 = await service.listRequests(
+        { sortBy: 'voteCount', order: 'desc', page: 1, limit: 2 },
+        UNIV_A
+      );
+      const page2 = await service.listRequests(
+        { sortBy: 'voteCount', order: 'desc', page: 2, limit: 2 },
+        UNIV_A
+      );
+      assert.deepEqual(
+        [...page1.items, ...page2.items].map((r) => r.title),
+        ['First', 'Second', 'Third']
+      );
+
+      RequestModel.operations.length = 0;
+      const createdAtPage = await service.listRequests(
+        { sortBy: 'createdAt', order: 'desc', page: 1, limit: 3 },
+        UNIV_A
+      );
+      assert.deepEqual(
+        createdAtPage.items.map((r) => r.title),
+        ['First', 'Second', 'Third']
+      );
+      const sortOp = RequestModel.operations.find((op) => op.op === 'sort');
+      assert.deepEqual(sortOp.sort, { createdAt: -1, _id: 1 });
     });
 
     it('rejects invalid pagination parameters with 400 VALIDATION_ERROR', async () => {
-      const { service } = createServiceHarness();
+      const { service, RequestModel } = createServiceHarness();
 
-      for (const badPage of [0, -1, 1.5, 'abc', null, '']) {
+      for (const badPage of [0, -1, 1.5, 'abc', null, '', 1e308, '1e308']) {
         await assert.rejects(
           () => service.listRequests({ page: badPage }, UNIV_A),
           (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
         );
       }
+
+      await assert.rejects(
+        () => service.listRequests({ page: Number.MAX_SAFE_INTEGER, limit: 10 }, UNIV_A),
+        (err) => err.statusCode === 400 && err.code === 'VALIDATION_ERROR'
+      );
+      assert.equal(RequestModel.operations.length, 0);
 
       for (const badLimit of [0, -1, 1.5, 'abc', null, '', 101]) {
         await assert.rejects(
