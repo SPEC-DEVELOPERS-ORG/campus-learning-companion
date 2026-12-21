@@ -11,6 +11,7 @@ import {
   resendVerificationRateLimiter,
   forgotPasswordRateLimiter,
   resetPasswordRateLimiter,
+  checkEmailRateLimiter,
 } from '../../shared/middleware/rateLimit.middleware.js';
 
 const router = Router();
@@ -22,6 +23,7 @@ const router = Router();
 // POST /auth/check-email - Check if email exists and get universities
 router.post(
   '/check-email',
+  checkEmailRateLimiter,
   validate(authValidation.checkEmail),
   authController.checkEmail
 );

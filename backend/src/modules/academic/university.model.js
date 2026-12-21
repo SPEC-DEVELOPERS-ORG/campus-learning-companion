@@ -204,7 +204,18 @@ universitySchema.statics.findByEmailDomain = async function(email) {
   }
 
   // Check if this is a personal email domain (not university-specific)
-  const personalEmailDomains = ['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com'];
+  const personalEmailDomains = [
+    'gmail.com',
+    'yahoo.com',
+    'outlook.com',
+    'hotmail.com',
+    'icloud.com',
+    'protonmail.com',
+    'zoho.com',
+    'mail.com',
+    'yandex.com',
+    'aol.com',
+  ];
   const isPersonalEmail = personalEmailDomains.includes(emailDomainFromAddress);
 
   if (isPersonalEmail) {

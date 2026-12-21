@@ -7,7 +7,26 @@ dotenv.config();
 
 async function seed() {
   try {
-    await mongoose.connect(process.env.MONGODB_URI);
+    // SAFETY: Prevent production data destruction
+    if (process.env.NODE_ENV !== 'development') {
+      console.error('❌ Seed script can only run in NODE_ENV=development');
+      process.exit(1);
+    }
+
+    const dbUri = process.env.MONGODB_URI;
+    if (!dbUri) {
+      console.error('❌ MONGODB_URI not configured');
+      process.exit(1);
+    }
+
+    // SAFETY: Verify database name contains 'dev' or 'test'
+    const dbName = new URL(dbUri).pathname.slice(1);
+    if (!dbName.includes('dev') && !dbName.includes('test')) {
+      console.error(`❌ Database name "${dbName}" does not contain "dev" or "test". Refusing to seed.`);
+      process.exit(1);
+    }
+
+    await mongoose.connect(dbUri);
     console.log('✅ Connected to MongoDB');
 
     // Clear existing data (dev only!)

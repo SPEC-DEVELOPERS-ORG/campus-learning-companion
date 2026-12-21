@@ -25,6 +25,7 @@ import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
+import { University } from '../academic/university.model.js';
 import * as authService from './auth.service.js';
 import { env } from '../../config/env.js';
 import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
@@ -44,8 +45,21 @@ let testUniversityId;
     await mongoose.connect(databaseUri);
     console.log('✓ Connected to MongoDB');
 
-    // Setup: Create test university ID
-    testUniversityId = new mongoose.Types.ObjectId();
+    // Setup: Create test university with allowPersonalEmails=true
+    await University.deleteMany({ emailDomain: 'university.edu' });
+    const testUniversity = await University.create({
+      name: 'Test University',
+      shortName: 'TU',
+      emailDomain: 'university.edu',
+      country: 'Test Country',
+      requestExpiryDays: 90,
+      isActive: true,
+      settings: {
+        allowPersonalEmails: true, // Allow Gmail, etc.
+        requireEmailVerification: true,
+      },
+    });
+    testUniversityId = testUniversity._id;
 
     // Run tests
     await test1_Register_CreatesUser_AndReturnsVerificationToken();
@@ -79,6 +93,8 @@ let testUniversityId;
     console.error('Fatal error:', err);
     process.exitCode = 1;
   } finally {
+    // Cleanup: Delete test university
+    await University.deleteMany({ emailDomain: 'university.edu' });
     await mongoose.connection.close();
   }
 

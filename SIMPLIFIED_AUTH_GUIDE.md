@@ -40,15 +40,15 @@ Check if an email exists and get associated universities.
     "universities": [
       {
         "id": "674a8f9e1234567890abcdef",
-        "name": "Stanford University",
-        "shortName": "Stanford",
-        "logo": "https://example.com/stanford-logo.png"
+        "name": "Jimma University",
+        "shortName": "JU",
+        "logo": null
       },
       {
         "id": "674a8f9e1234567890abcdeg",
-        "name": "MIT",
-        "shortName": "MIT",
-        "logo": "https://example.com/mit-logo.png"
+        "name": "Addis Ababa University",
+        "shortName": "AAU",
+        "logo": null
       }
     ]
   }
@@ -64,9 +64,9 @@ Check if an email exists and get associated universities.
     "universities": [
       {
         "id": "674a8f9e1234567890abcdef",
-        "name": "Stanford University",
-        "shortName": "Stanford",
-        "logo": "https://example.com/stanford-logo.png"
+        "name": "Jimma University",
+        "shortName": "JU",
+        "logo": null
       }
     ]
   }
@@ -87,7 +87,8 @@ const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
   body: JSON.stringify({ email: userEmail })
 });
 
-const { exists, universities } = await checkEmailResponse.json();
+const checkEmailData = await checkEmailResponse.json();
+const { exists, universities } = checkEmailData.data;
 
 if (exists) {
   // Email already registered - redirect to login
@@ -134,7 +135,8 @@ const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
   body: JSON.stringify({ email: userEmail })
 });
 
-const { exists, universities } = await checkEmailResponse.json();
+const checkEmailData = await checkEmailResponse.json();
+const { exists, universities } = checkEmailData.data;
 
 if (!exists || universities.length === 0) {
   showError('Email not found. Please register first.');
@@ -172,7 +174,8 @@ const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
   body: JSON.stringify({ email: userEmail })
 });
 
-const { exists, universities } = await checkEmailResponse.json();
+const checkEmailData = await checkEmailResponse.json();
+const { exists, universities } = checkEmailData.data;
 
 if (!exists || universities.length === 0) {
   // Still show generic success (security: prevent enumeration)
@@ -259,29 +262,31 @@ function UniversitySelector({ universities, onSelect }) {
 // Run this once to seed universities
 db.universities.insertMany([
   {
-    name: "Stanford University",
-    shortName: "Stanford",
-    emailDomains: ["stanford.edu"],
-    country: "USA",
-    website: "https://www.stanford.edu",
-    isActive: true,
-    settings: {
-      allowPersonalEmails: false,
-      requireEmailVerification: true,
-      allowedRoles: ["student", "instructor"]
-    }
-  },
-  {
-    name: "Massachusetts Institute of Technology",
-    shortName: "MIT",
-    emailDomains: ["mit.edu"],
-    country: "USA",
-    website: "https://www.mit.edu",
+    name: "Jimma University",
+    shortName: "JU",
+    emailDomain: "ju.edu.et", // Canonical field (singular)
+    country: "Ethiopia",
+    website: "https://www.ju.edu.et",
+    requestExpiryDays: 90,
     isActive: true,
     settings: {
       allowPersonalEmails: true, // Allows Gmail, Yahoo, etc.
       requireEmailVerification: true,
-      allowedRoles: ["student", "instructor", "researcher"]
+      allowedRoles: ["student", "moderator"]
+    }
+  },
+  {
+    name: "Addis Ababa University",
+    shortName: "AAU",
+    emailDomain: "aau.edu.et", // Canonical field (singular)
+    country: "Ethiopia",
+    website: "https://www.aau.edu.et",
+    requestExpiryDays: 90,
+    isActive: true,
+    settings: {
+      allowPersonalEmails: false, // Requires university email
+      requireEmailVerification: true,
+      allowedRoles: ["student", "moderator"]
     }
   }
 ]);

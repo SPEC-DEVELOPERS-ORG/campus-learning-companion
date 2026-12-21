@@ -218,3 +218,25 @@ export const resetPasswordRateLimiter = rateLimit({
     });
   },
 });
+
+/**
+ * Rate limiter for email checking.
+ * Prevents user enumeration attacks by limiting /check-email endpoint.
+ * 10 requests per 15 minutes per IP/email.
+ */
+export const checkEmailRateLimiter = rateLimit({
+  ...getRateLimitConfig('CHECK_EMAIL', 10, 15),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: false,
+  keyGenerator: isTestMode ? testKeyGenerator : undefined,
+  handler: (req, res) => {
+    res.status(429).json({
+      success: false,
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        message: 'Too many email check requests. Please try again later.',
+      },
+    });
+  },
+});

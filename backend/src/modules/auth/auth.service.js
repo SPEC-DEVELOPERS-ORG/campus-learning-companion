@@ -94,9 +94,10 @@ export async function checkEmail(email) {
  * @param {string} data.fullName - User full name
  * @param {string} data.universityId - University ObjectId
  * @returns {Promise<{ user: Object, verificationToken: string }>}
- * @throws {AppError} 400 - If email already exists
+ * @throws {AppError} 400 - If email already exists or not allowed by university policy
  *
  * SECURITY:
+ * - Enforces university email policy (allowPersonalEmails setting)
  * - Password hashed with Argon2id before storage
  * - Email verification token stored as SHA-256 hash
  * - Return raw token to caller (for email sending)
@@ -109,6 +110,24 @@ export async function register({ email, password, fullName, universityId }) {
       'User with this email already exists in this university',
       HTTP_STATUS.BAD_REQUEST,
       'USER_ALREADY_EXISTS'
+    );
+  }
+
+  // Verify university exists and email is allowed by university policy
+  const university = await University.findById(universityId);
+  if (!university) {
+    throw new AppError(
+      'University not found',
+      HTTP_STATUS.BAD_REQUEST,
+      'UNIVERSITY_NOT_FOUND'
+    );
+  }
+
+  if (!university.isEmailAllowed(email)) {
+    throw new AppError(
+      `This university requires a ${university.emailDomain} email address`,
+      HTTP_STATUS.BAD_REQUEST,
+      'EMAIL_NOT_ALLOWED'
     );
   }
 
@@ -153,14 +172,31 @@ export async function register({ email, password, fullName, universityId }) {
  * - Token hash comparison (constant-time via MongoDB query)
  * - Token expiry enforcement
  * - Token cleared after successful verification
+ * - Atomic update prevents race conditions (e.g., multiple simultaneous verifications)
  */
 export async function verifyEmail(token) {
   const tokenHash = User.hashToken(token);
 
-  const user = await User.findOne({
-    emailVerificationToken: tokenHash,
-    emailVerificationExpires: { $gt: new Date() },
-  }).select('+emailVerificationToken +emailVerificationExpires');
+  // Atomically verify email and clear token
+  // Prevents race conditions where multiple requests could verify simultaneously
+  const user = await User.findOneAndUpdate(
+    {
+      emailVerificationToken: tokenHash,
+      emailVerificationExpires: { $gt: new Date() },
+      emailVerified: false, // Only verify once
+    },
+    {
+      $set: { emailVerified: true },
+      $unset: { 
+        emailVerificationToken: 1,
+        emailVerificationExpires: 1
+      }
+    },
+    {
+      new: true, // Return updated document
+      runValidators: false // Skip validators for performance
+    }
+  );
 
   if (!user) {
     throw new AppError(
@@ -169,12 +205,6 @@ export async function verifyEmail(token) {
       'INVALID_VERIFICATION_TOKEN'
     );
   }
-
-  // Mark email as verified and clear token
-  user.emailVerified = true;
-  user.emailVerificationToken = null;
-  user.emailVerificationExpires = null;
-  await user.save();
 
   return {
     id: user._id,
