@@ -1,7 +1,35 @@
-// Placeholder for Zod request validation middleware.
+import { AppError } from '../errors/AppError.js';
+import { HTTP_STATUS } from '../constants/statusCodes.js';
 
-export function validate(_schema) {
-  return (_req, _res, next) => {
-    next();
+/**
+ * Zod request validation middleware.
+ * Accepts a Zod schema shaped as { body?, query?, params? } and validates
+ * each present segment, attaching parsed values to req.validated.
+ *
+ * @param {import('zod').ZodTypeAny} schema
+ */
+export function validate(schema) {
+  return (req, _res, next) => {
+    const result = schema.safeParse({
+      body: req.body,
+      query: req.query,
+      params: req.params,
+    });
+
+    if (!result.success) {
+      const firstIssue = result.error.issues[0];
+      const fieldPath = firstIssue?.path?.join('.') || 'request';
+      const detail = firstIssue?.message || 'Invalid request input';
+      return next(
+        new AppError(
+          `Validation failed at ${fieldPath}: ${detail}`,
+          HTTP_STATUS.BAD_REQUEST,
+          'VALIDATION_ERROR'
+        )
+      );
+    }
+
+    req.validated = result.data;
+    return next();
   };
 }
