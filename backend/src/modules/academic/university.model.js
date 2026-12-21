@@ -1,43 +1,69 @@
 import mongoose from 'mongoose';
+import { ROLES } from '../../shared/constants/roles.js';
 
 /**
  * University schema for multi-tenancy support.
  *
- * Purpose:
- * - Store university information and configuration
- * - Support multi-tenant architecture
- * - Enable university-scoped user authentication
- * - Provide university metadata for the application
+ * CANONICAL CONTRACT (Phase 1 - Wezir):
+ * - name: String, required, trimmed
+ * - emailDomain: String, required, lowercase, trimmed, unique
+ * - requestExpiryDays: Number, default 90, min 1 (Request Center)
+ * - isActive: Boolean, default true
+ * - timestamps: true
+ * - collection: 'universities'
+ *
+ * AUTHENTICATION EXTENSIONS:
+ * - shortName, country, website, logo: Optional metadata
+ * - settings.allowPersonalEmails: Allow Gmail, Yahoo, etc. (default true)
+ * - settings.requireEmailVerification: Email verification requirement (default true)
  *
  * @module University
  */
 
 const universitySchema = new mongoose.Schema(
   {
+    // ========================================================================
+    // CANONICAL FIELDS (Phase 1 - Required by Academic & Request Center)
+    // ========================================================================
+
     name: {
       type: String,
       required: [true, 'University name is required'],
       trim: true,
-      unique: true,
       minlength: [2, 'University name must be at least 2 characters'],
       maxlength: [200, 'University name cannot exceed 200 characters'],
     },
+
+    emailDomain: {
+      type: String,
+      required: [true, 'Email domain is required'],
+      lowercase: true,
+      trim: true,
+      match: [
+        /^[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*\.[a-zA-Z]{2,}$/,
+        'Invalid email domain format (e.g., ju.edu.et)',
+      ],
+    },
+
+    requestExpiryDays: {
+      type: Number,
+      default: 90,
+      min: [1, 'Request expiry days must be at least 1'],
+    },
+
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
+
+    // ========================================================================
+    // OPTIONAL AUTHENTICATION EXTENSIONS
+    // ========================================================================
 
     shortName: {
       type: String,
       trim: true,
       maxlength: [50, 'Short name cannot exceed 50 characters'],
-    },
-
-    emailDomains: {
-      type: [String],
-      default: [],
-      validate: {
-        validator: function(domains) {
-          return domains.every(domain => /^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]\.[a-zA-Z]{2,}$/.test(domain));
-        },
-        message: 'Invalid email domain format',
-      },
     },
 
     country: {
@@ -60,15 +86,10 @@ const universitySchema = new mongoose.Schema(
       trim: true,
     },
 
-    isActive: {
-      type: Boolean,
-      default: true,
-    },
-
     settings: {
       allowPersonalEmails: {
         type: Boolean,
-        default: false, // By default, only university emails allowed
+        default: true, // Allow Gmail, Yahoo, etc. by default
       },
       requireEmailVerification: {
         type: Boolean,
@@ -76,12 +97,17 @@ const universitySchema = new mongoose.Schema(
       },
       allowedRoles: {
         type: [String],
-        default: ['student', 'instructor'],
+        enum: {
+          values: Object.values(ROLES),
+          message: '{VALUE} is not a valid role',
+        },
+        default: [ROLES.STUDENT, ROLES.MODERATOR],
       },
     },
   },
   {
     timestamps: true,
+    collection: 'universities',
     toJSON: {
       transform: function(doc, ret) {
         ret.id = ret._id;
@@ -96,6 +122,11 @@ const universitySchema = new mongoose.Schema(
 // ============================================================================
 // INDEXES
 // ============================================================================
+
+/**
+ * Canonical unique index on emailDomain (Phase 1 contract).
+ */
+universitySchema.index({ emailDomain: 1 }, { unique: true });
 
 /**
  * Index for university name lookups.
@@ -132,22 +163,23 @@ universitySchema.methods.getPublicInfo = function() {
 };
 
 /**
- * Check if an email domain is allowed for this university.
+ * Check if an email is allowed for this university.
+ * 
+ * Personal emails (Gmail, Yahoo, etc.) are allowed when:
+ * - settings.allowPersonalEmails is true
+ * 
+ * University emails are matched against the canonical emailDomain field.
+ * 
  * @param {string} email - Email address to check
- * @returns {boolean} True if email domain is allowed
+ * @returns {boolean} True if email is allowed
  */
 universitySchema.methods.isEmailAllowed = function(email) {
   if (this.settings.allowPersonalEmails) {
     return true;
   }
 
-  if (this.emailDomains.length === 0) {
-    // If no domains specified, allow all
-    return true;
-  }
-
-  const emailDomain = email.split('@')[1]?.toLowerCase();
-  return this.emailDomains.some(domain => domain.toLowerCase() === emailDomain);
+  const emailDomainFromAddress = email.split('@')[1]?.toLowerCase();
+  return emailDomainFromAddress === this.emailDomain;
 };
 
 // ============================================================================
@@ -155,28 +187,38 @@ universitySchema.methods.isEmailAllowed = function(email) {
 // ============================================================================
 
 /**
- * Find universities by email domain.
+ * Find universities by email address.
+ * 
+ * This supports personal email registration flow:
+ * - Personal emails (Gmail, etc.): Return all universities with allowPersonalEmails=true
+ * - University emails: Return universities with matching emailDomain
+ * 
  * @param {string} email - Email address
  * @returns {Promise<Array>} Universities that allow this email
  */
 universitySchema.statics.findByEmailDomain = async function(email) {
-  const emailDomain = email.split('@')[1]?.toLowerCase();
+  const emailDomainFromAddress = email.split('@')[1]?.toLowerCase();
   
-  if (!emailDomain) {
+  if (!emailDomainFromAddress) {
     return [];
   }
 
-  // Find universities that:
-  // 1. Allow personal emails, OR
-  // 2. Have this specific domain in their emailDomains list, OR
-  // 3. Have no emailDomains restriction (empty array)
+  // Check if this is a personal email domain (not university-specific)
+  const personalEmailDomains = ['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com'];
+  const isPersonalEmail = personalEmailDomains.includes(emailDomainFromAddress);
+
+  if (isPersonalEmail) {
+    // Return all universities that allow personal emails
+    return await this.find({
+      isActive: true,
+      'settings.allowPersonalEmails': true,
+    });
+  }
+
+  // University email - return universities with matching emailDomain
   return await this.find({
     isActive: true,
-    $or: [
-      { 'settings.allowPersonalEmails': true },
-      { emailDomains: emailDomain },
-      { emailDomains: { $size: 0 } },
-    ],
+    emailDomain: emailDomainFromAddress,
   });
 };
 

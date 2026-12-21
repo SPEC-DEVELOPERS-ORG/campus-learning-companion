@@ -5,7 +5,12 @@
  * production-looking configurations and accepts valid test configurations.
  * 
  * RUN: NODE_ENV=test node backend/src/shared/utils/testDatabaseGuard.test.js
+ * 
+ * Note: This test file sets NODE_ENV=test internally to test default parameter behavior.
  */
+
+// Set NODE_ENV=test for this test file to test default parameter behavior
+process.env.NODE_ENV = 'test';
 
 import { validateTestDatabase, getTestDatabaseUri, verifyGuardWorks } from './testDatabaseGuard.js';
 
