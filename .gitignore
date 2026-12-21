@@ -8,6 +8,7 @@ node_modules/
 
 # Build outputs
 dist/
+dist-ssr/
 build/
 coverage/
 
@@ -21,7 +22,8 @@ pnpm-debug.log*
 # OS & IDE
 .DS_Store
 Thumbs.db
-.vscode/
+.vscode/*
+!.vscode/extensions.json
 .idea/
 
 # Runtime / temporary

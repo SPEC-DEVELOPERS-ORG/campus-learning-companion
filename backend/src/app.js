@@ -6,6 +6,7 @@ import { corsOptions } from './config/cors.js';
 import { requestIdMiddleware } from './shared/middleware/requestId.middleware.js';
 import { errorHandler } from './shared/errors/errorHandler.js';
 import aiRouter from './modules/ai/ai.routes.js';
+import academicRoutes from './modules/academic/academic.routes.js';
 
 const app = express();
 
@@ -27,10 +28,14 @@ app.get('/health', (req, res) => {
   });
 });
 
-// AI Assistant routes (POST /api/v1/ai/ask)
+// AI Assistant routes (POST /api/v1/ai/ask, POST /api/v1/ai/ask/stream)
 app.use('/api/v1/ai', aiRouter);
 
-// Remaining module routes (/api/v1/auth, /academic, /library, /moderation, /requests, /buildlab)
+// Module 2 (Academic Structure) routes — mounted after /api/v1/ai so its
+// router-level auth/scope middleware does not intercept AI routes.
+app.use('/api/v1', academicRoutes);
+
+// Remaining module routes (/api/v1/auth, /library, /moderation, /requests, /buildlab)
 // will be mounted here once implemented.
 
 app.use(errorHandler);
