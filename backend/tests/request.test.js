@@ -1220,6 +1220,93 @@ describe('Module 5 — Request Center Service (Unit Tests)', () => {
       );
     });
 
+    it('caps pagination meta.totalPages at 1000 while preserving actual meta.total', async () => {
+      const largeCountModel = {
+        find() {
+          return {
+            sort() { return this; },
+            skip() { return this; },
+            limit() { return this; },
+            maxTimeMS() {
+              return Promise.resolve([]);
+            },
+          };
+        },
+        countDocuments() {
+          return {
+            maxTimeMS() {
+              return Promise.resolve(10001);
+            },
+          };
+        },
+      };
+
+      const largeService = createRequestService({
+        Request: largeCountModel,
+        RequestVote: createMemoryModel([], { uniqueFields: [['requestId', 'userId']] }),
+        Course: createMemoryModel([{ _id: COURSE_A, universityId: UNIV_A }]),
+        University: createMemoryModel([{ _id: UNIV_A, requestExpiryDays: 90 }]),
+      });
+
+      const res = await largeService.listRequests({ page: 1, limit: 10 }, UNIV_A);
+      assert.equal(res.meta.total, 10001);
+      assert.equal(res.meta.totalPages, 1000);
+    });
+
+    it('maps synchronous Library adapter timeout/connectivity throws in findSimilarRequests and preserves unexpected errors', async () => {
+      const baseHarness = (adapterErr) =>
+        createServiceHarness({
+          requests: [
+            {
+              _id: REQUEST_1,
+              universityId: UNIV_A,
+              courseId: COURSE_A,
+              title: 'Algorithms Notes',
+              status: 'open',
+              isRemoved: false,
+            },
+          ],
+          findApprovedResources() {
+            throw adapterErr;
+          },
+        });
+
+      const syncTimeoutErr = Object.assign(new Error('adapter timed out'), {
+        code: 50,
+        codeName: 'MaxTimeMSExpired',
+      });
+      await assert.rejects(
+        () =>
+          baseHarness(syncTimeoutErr).service.findSimilarRequests(
+            { q: 'Algorithms' },
+            { userId: USER_1, universityId: UNIV_A }
+          ),
+        (err) => err.statusCode === 503 && err.code === 'QUERY_TIMEOUT'
+      );
+
+      const syncConnErr = Object.assign(new Error('topology disconnected'), {
+        name: 'MongoNetworkError',
+      });
+      await assert.rejects(
+        () =>
+          baseHarness(syncConnErr).service.findSimilarRequests(
+            { q: 'Algorithms' },
+            { userId: USER_1, universityId: UNIV_A }
+          ),
+        (err) => err.statusCode === 503 && err.code === 'DATABASE_UNAVAILABLE'
+      );
+
+      const unexpectedErr = new Error('unexpected adapter bug');
+      await assert.rejects(
+        () =>
+          baseHarness(unexpectedErr).service.findSimilarRequests(
+            { q: 'Algorithms' },
+            { userId: USER_1, universityId: UNIV_A }
+          ),
+        (err) => err === unexpectedErr
+      );
+    });
+
     it('verifies RequestVote unique index readiness, caches it, handles concurrency, and fails closed when unverified', async () => {
       const baseRequest = {
         _id: REQUEST_1,
@@ -1260,6 +1347,27 @@ describe('Module 5 — Request Center Service (Unit Tests)', () => {
           noMethodHarness.service.voteRequest(REQUEST_1, { userId: USER_1, universityId: UNIV_A }),
         (err) => err.statusCode === 503 && err.code === 'REQUEST_VOTE_INDEX_NOT_READY'
       );
+
+      // 3b. In-progress index descriptor (buildUUID present) -> fails closed without caching
+      const buildingHarness = createServiceHarness({ requests: [baseRequest] });
+      let buildingCalls = 0;
+      buildingHarness.RequestVoteModel.collection = {
+        indexes: async () => {
+          buildingCalls += 1;
+          return [{ key: { requestId: 1, userId: 1 }, unique: true, buildUUID: 'build-123' }];
+        },
+      };
+      await assert.rejects(
+        () =>
+          buildingHarness.service.voteRequest(REQUEST_1, { userId: USER_1, universityId: UNIV_A }),
+        (err) => err.statusCode === 503 && err.code === 'REQUEST_VOTE_INDEX_NOT_READY'
+      );
+      await assert.rejects(
+        () =>
+          buildingHarness.service.voteRequest(REQUEST_1, { userId: USER_1, universityId: UNIV_A }),
+        (err) => err.statusCode === 503 && err.code === 'REQUEST_VOTE_INDEX_NOT_READY'
+      );
+      assert.equal(buildingCalls, 2);
 
       // 4. Present index -> verifies once, caches across calls, and deduplicates concurrent verification
       let indexCallCount = 0;

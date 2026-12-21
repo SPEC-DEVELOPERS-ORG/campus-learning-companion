@@ -31,7 +31,8 @@ function hasRequestVoteUniqueIndex(indexes) {
       keyFields.length === 2 &&
       index.key.requestId === 1 &&
       index.key.userId === 1 &&
-      !index.partialFilterExpression
+      !index.partialFilterExpression &&
+      !index.buildUUID
     );
   });
 }
@@ -456,9 +457,13 @@ export function createRequestService(deps = {}) {
         const countQuery = applyMaxTimeMS(models.Request.countDocuments(filter));
         const [items, total] = await Promise.all([listQuery, countQuery]);
 
+        const meta = buildPaginationMeta(page, limit, total);
         return {
           items,
-          meta: buildPaginationMeta(page, limit, total),
+          meta: {
+            ...meta,
+            totalPages: Math.min(meta.totalPages, MAX_REQUEST_PAGE),
+          },
         };
       } catch (err) {
         throw mapReadQueryError(err);
@@ -494,35 +499,35 @@ export function createRequestService(deps = {}) {
         filter.wantedType = safeQuery.wantedType;
       }
 
-      const similarRequestsPromise = applyMaxTimeMS(
-        models.Request.find(filter)
-          .sort({ voteCount: -1, createdAt: -1 })
-          .limit(SIMILAR_RESULTS_LIMIT)
-      );
-
-      // Library integration is optional until Module 3 exposes an approved-resource
-      // search adapter; map Request `video_link` to Library `video` at this boundary.
-      const existingResourcesPromise = findApprovedResources
-        ? Promise.resolve(
-            findApprovedResources({
-              universityId,
-              q: searchText,
-              courseId: safeQuery.courseId,
-              type: safeQuery.wantedType
-                ? mapWantedTypeToLibraryType(safeQuery.wantedType)
-                : undefined,
-              limit: SIMILAR_RESULTS_LIMIT,
-              sort: { createdAt: -1 },
-              actor: {
-                userId: String(userId),
-                role: userContext?.role,
-                universityId: String(universityId),
-              },
-            })
-          ).then((items) => (Array.isArray(items) ? items.slice(0, SIMILAR_RESULTS_LIMIT) : []))
-        : Promise.resolve([]);
-
       try {
+        const similarRequestsPromise = applyMaxTimeMS(
+          models.Request.find(filter)
+            .sort({ voteCount: -1, createdAt: -1 })
+            .limit(SIMILAR_RESULTS_LIMIT)
+        );
+
+        // Library integration is optional until Module 3 exposes an approved-resource
+        // search adapter; map Request `video_link` to Library `video` at this boundary.
+        const existingResourcesPromise = findApprovedResources
+          ? Promise.resolve(
+              findApprovedResources({
+                universityId,
+                q: searchText,
+                courseId: safeQuery.courseId,
+                type: safeQuery.wantedType
+                  ? mapWantedTypeToLibraryType(safeQuery.wantedType)
+                  : undefined,
+                limit: SIMILAR_RESULTS_LIMIT,
+                sort: { createdAt: -1 },
+                actor: {
+                  userId: String(userId),
+                  role: userContext?.role,
+                  universityId: String(universityId),
+                },
+              })
+            ).then((items) => (Array.isArray(items) ? items.slice(0, SIMILAR_RESULTS_LIMIT) : []))
+          : Promise.resolve([]);
+
         const [similarRequests, existingResources] = await Promise.all([
           similarRequestsPromise,
           existingResourcesPromise,
