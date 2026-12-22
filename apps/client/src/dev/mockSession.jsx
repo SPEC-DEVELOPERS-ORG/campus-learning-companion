@@ -60,17 +60,22 @@ export function getDevMockAuth() {
 /**
  * Removes `?demo=1` from the address bar once the session has been seeded.
  * Rendering only: it does not authenticate anyone.
+ *
+ * Children are withheld until cleanup completes: child effects (such as
+ * <Navigate> on /home or PublicOnlyRoute on /login) run before parent
+ * effects, so rendering them on the initial ?demo=1 location would let their
+ * redirect be overwritten by this cleanup's router-aware replace.
  */
 export function DevMockSession({ children }) {
   const navigate = useNavigate();
   const location = useLocation();
+  const needsCleanup =
+    isDevMockAuthEnabled && hasDemoSession(new URLSearchParams(location.search));
 
   useEffect(() => {
-    if (!isDevMockAuthEnabled) return;
+    if (!needsCleanup) return;
 
     const params = new URLSearchParams(location.search);
-    if (!hasDemoSession(params)) return;
-
     params.delete(MOCK_SESSION_QUERY_PARAM);
     const search = params.toString();
     // Router-aware replace keeps React Router's location in sync and
@@ -83,7 +88,9 @@ export function DevMockSession({ children }) {
       },
       { replace: true },
     );
-  }, [navigate, location]);
+  }, [navigate, location, needsCleanup]);
+
+  if (needsCleanup) return null;
 
   return children;
 }

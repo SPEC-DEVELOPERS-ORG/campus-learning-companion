@@ -1,6 +1,8 @@
-import { BrowserRouter } from 'react-router-dom';
-import { render, waitFor } from '@testing-library/react';
+import { BrowserRouter, MemoryRouter, useLocation, useRoutes } from 'react-router-dom';
+import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { appRoutes } from '../app/router.jsx';
+import { AUTH_STATUS, AuthProvider } from '../shared/auth/AuthContext.jsx';
 import { DEV_MOCK_USER, DevMockSession, getDevMockAuth } from './mockSession.jsx';
 
 function renderMockSession() {
@@ -67,5 +69,55 @@ describe('dev mock session', () => {
     renderMockSession();
 
     expect(window.location.search).toBe('?demo=0');
+  });
+
+  function renderRedirectRoute(url) {
+    const locations = [];
+    function LocationRecorder() {
+      const location = useLocation();
+      locations.push(location);
+      return null;
+    }
+    function RoutedApp() {
+      return <DevMockSession>{useRoutes(appRoutes)}</DevMockSession>;
+    }
+
+    render(
+      <MemoryRouter initialEntries={[url]}>
+        <AuthProvider
+          initialAuth={{ status: AUTH_STATUS.AUTHENTICATED, user: DEV_MOCK_USER, error: null }}
+        >
+          <LocationRecorder />
+          <RoutedApp />
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+
+    return locations;
+  }
+
+  it('does not let demo cleanup override the /home redirect', async () => {
+    const locations = renderRedirectRoute('/home?demo=1&courseId=course_se310#details');
+
+    await waitFor(() => expect(locations.at(-1).pathname).toBe('/'));
+    expect(locations.at(-1).search).toBe('');
+    expect(locations.at(-1).hash).toBe('');
+  });
+
+  it('does not let demo cleanup override the /login authenticated redirect', async () => {
+    const locations = renderRedirectRoute('/login?demo=1&next=requests#top');
+
+    await waitFor(() => expect(locations.at(-1).pathname).toBe('/'));
+    expect(locations.at(-1).search).toBe('');
+    expect(locations.at(-1).hash).toBe('');
+  });
+
+  it('renders children immediately and navigates normally without the demo param', async () => {
+    const locations = renderRedirectRoute('/?courseId=course_se310#section');
+
+    expect(locations.at(-1).pathname).toBe('/');
+    expect(locations.at(-1).search).toBe('?courseId=course_se310');
+    expect(locations.at(-1).hash).toBe('#section');
+    expect(await screen.findByRole('heading', { name: 'Student Resource Hub' })).toBeInTheDocument();
   });
 });
