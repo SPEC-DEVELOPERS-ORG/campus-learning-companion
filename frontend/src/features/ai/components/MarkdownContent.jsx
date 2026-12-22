@@ -557,6 +557,8 @@ export function MarkdownContent({ content }) {
     }
 
     if (/^\s*\d+[.)]\s+/.test(line)) {
+      const startMatch = line.match(/^\s*(\d+)[.)]\s+/);
+      const start = startMatch ? Number.parseInt(startMatch[1], 10) : 1;
       const items = [];
 
       while (index < lines.length && /^\s*\d+[.)]\s+/.test(lines[index])) {
@@ -565,7 +567,7 @@ export function MarkdownContent({ content }) {
       }
 
       blocks.push(
-        <ol key={blockKey}>
+        <ol key={blockKey} start={start > 1 ? start : undefined}>
           {items.map((item, itemIndex) => (
             <li key={itemIndex}>{renderInline(item, `${blockKey}-${itemIndex}`)}</li>
           ))}

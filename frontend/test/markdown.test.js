@@ -422,3 +422,10 @@ test('multiword fenced-code info strings use the first token as language and clo
   );
   assert.match(html, /<p>After code\.<\/p>/);
 });
+
+test('ordered lists preserve start attribute when beginning above 1', () => {
+  const html = render('1. First\n2. Second\n\n```js\nconst x = 1;\n```\n\n3. Third\n4. Fourth');
+
+  assert.match(html, /<ol><li>First<\/li><li>Second<\/li><\/ol>/);
+  assert.match(html, /<ol start="3"><li>Third<\/li><li>Fourth<\/li><\/ol>/);
+});

@@ -625,6 +625,7 @@ test('fetch succeeds but JSON parsing takes longer than the remaining overall ti
 
 test('timer is cleared after successful completion', async () => {
   const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
   let clearTimeoutCalls = 0;
@@ -647,6 +648,7 @@ test('timer is cleared after successful completion', async () => {
     assert.equal(answer, 'OK');
     assert.equal(clearTimeoutCalls, 1);
   } finally {
+    globalThis.fetch = originalFetch;
     globalThis.setTimeout = originalSetTimeout;
     globalThis.clearTimeout = originalClearTimeout;
     restoreEnv(savedEnv);
@@ -655,6 +657,7 @@ test('timer is cleared after successful completion', async () => {
 
 test('timer is cleared after network failure', async () => {
   const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
   let clearTimeoutCalls = 0;
@@ -685,6 +688,7 @@ test('timer is cleared after network failure', async () => {
 
     assert.equal(clearTimeoutCalls, 1);
   } finally {
+    globalThis.fetch = originalFetch;
     globalThis.setTimeout = originalSetTimeout;
     globalThis.clearTimeout = originalClearTimeout;
     restoreEnv(savedEnv);

@@ -390,3 +390,40 @@ test('stream releases the reader lock on normal completion without cancelling', 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('request and stream map response.text() failures to NETWORK_ERROR and REQUEST_ABORTED', async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async text() {
+        throw new TypeError('connection dropped');
+      },
+    });
+    await expectApiError(apiClient.post('/ai/ask', { question: 'q' }), 'NETWORK_ERROR');
+
+    const abortError = new Error('aborted');
+    abortError.name = 'AbortError';
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 500,
+      async text() {
+        throw abortError;
+      },
+    });
+    await expectApiError(apiClient.stream(PATH, { question: 'q' }), 'REQUEST_ABORTED');
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async text() {
+        return '{not-json';
+      },
+    });
+    await expectApiError(apiClient.post('/ai/ask', { question: 'q' }), 'INVALID_RESPONSE', 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

@@ -281,13 +281,14 @@ test('unmounting during a stream aborts it and blocks later hook events', async 
     );
 
     const messagesBeforeUnmount = harness.current.messages.map((message) => ({ ...message }));
+    const stateUpdateCallsAtUnmount = harness.stateUpdateCalls;
 
     harness.unmount();
 
     assert.equal(streamSignal?.aborted, true);
     await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(harness.stateUpdateCalls, stateUpdateCallsAtUnmount);
 
-    const stateUpdateCallsAtUnmount = harness.stateUpdateCalls;
     assert.ok(streamOnEvent);
 
     streamOnEvent({ event: 'token', data: { text: ' LATE AFTER UNMOUNT' } });

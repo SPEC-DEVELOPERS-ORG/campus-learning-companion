@@ -14,8 +14,18 @@ export class ApiError extends Error {
   }
 }
 
-async function parseJson(response) {
-  const text = await response.text();
+async function parseJson(response, { signal } = {}) {
+  let text;
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') {
+      throw new ApiError('The request was cancelled.', { code: 'REQUEST_ABORTED' });
+    }
+    throw new ApiError('Unable to reach the AI service. Please check your connection.', {
+      code: 'NETWORK_ERROR',
+    });
+  }
 
   if (!text) {
     return null;
@@ -72,7 +82,7 @@ export const apiClient = {
       });
     }
 
-    const payload = await parseJson(response);
+    const payload = await parseJson(response, { signal });
 
     if (!response.ok) {
       const apiError = payload && typeof payload === 'object' ? payload.error : null;
@@ -145,7 +155,7 @@ export const apiClient = {
     }
 
     if (!response.ok) {
-      const payload = await parseJson(response);
+      const payload = await parseJson(response, { signal });
       const apiError = payload && typeof payload === 'object' ? payload.error : null;
       const code = typeof apiError?.code === 'string' ? apiError.code : 'API_ERROR';
       const message =
