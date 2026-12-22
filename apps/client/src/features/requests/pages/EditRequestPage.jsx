@@ -30,9 +30,12 @@ export function EditRequestPage({ service = requestService }) {
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const mountedRef = useRef(true);
-  // Synchronized during render so stale saves cannot act after a route change.
-  const currentIdRef = useRef(id);
-  currentIdRef.current = id;
+  // Incremented synchronously on every route-ID transition so stale saves
+  // cannot act even after navigating A -> B -> A.
+  const visitRef = useRef({ id, token: 0 });
+  if (visitRef.current.id !== id) {
+    visitRef.current = { id, token: visitRef.current.token + 1 };
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -60,6 +63,9 @@ export function EditRequestPage({ service = requestService }) {
     let active = true;
     setLoading(true);
     setLoadError(null);
+    setErrors({});
+    setFormError('');
+    setSubmitting(false);
 
     service
       .getRequest(id)
@@ -109,6 +115,7 @@ export function EditRequestPage({ service = requestService }) {
     }
 
     const savedId = request.id;
+    const savedVisitToken = visitRef.current.token;
     setSubmitting(true);
     setFormError('');
     try {
@@ -117,16 +124,16 @@ export function EditRequestPage({ service = requestService }) {
         { title: values.title, description: values.description },
         currentUser,
       );
-      if (!mountedRef.current || currentIdRef.current !== savedId) return;
+      if (!mountedRef.current || visitRef.current.token !== savedVisitToken) return;
       navigate(`/requests/${savedId}`);
     } catch (err) {
-      if (mountedRef.current && currentIdRef.current === savedId) {
+      if (mountedRef.current && visitRef.current.token === savedVisitToken) {
         setFormError(getErrorMessage(err, 'Could not update the request.'));
       }
     } finally {
-      // Keep clearing the pending state so a form re-used for another route is
-      // never left disabled, even if the save belonged to a previous request.
-      if (mountedRef.current) setSubmitting(false);
+      if (mountedRef.current && visitRef.current.token === savedVisitToken) {
+        setSubmitting(false);
+      }
     }
   };
 

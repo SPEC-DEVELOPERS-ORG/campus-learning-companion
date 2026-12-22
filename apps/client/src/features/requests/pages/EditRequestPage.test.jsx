@@ -199,18 +199,23 @@ describe('EditRequestPage guard', () => {
   });
 
   function renderRouteSwitchHarness(service) {
-    function RouteSwitchButton() {
+    function RouteSwitchButtons() {
       const navigate = useNavigate();
       return (
-        <button type="button" onClick={() => navigate('/requests/req_B/edit')}>
-          Switch to B
-        </button>
+        <>
+          <button type="button" onClick={() => navigate('/requests/req_A/edit')}>
+            Switch to A
+          </button>
+          <button type="button" onClick={() => navigate('/requests/req_B/edit')}>
+            Switch to B
+          </button>
+        </>
       );
     }
 
     return render(
       <MemoryRouter initialEntries={['/requests/req_A/edit']}>
-        <RouteSwitchButton />
+        <RouteSwitchButtons />
         <Routes>
           <Route path="/requests/:id/edit" element={<EditRequestPage service={service} />} />
           <Route path="/requests/:id" element={<div>Request detail page</div>} />
@@ -273,6 +278,136 @@ describe('EditRequestPage guard', () => {
 
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByLabelText(/Request title/i)).toHaveValue('Request B title');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+
+  it('clears validation errors when navigating to another request', async () => {
+    const user = userEvent.setup();
+    const service = makeRouteSwitchService(Promise.resolve());
+
+    renderRouteSwitchHarness(service);
+
+    const titleA = await screen.findByLabelText(/Request title/i);
+    await user.clear(titleA);
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('Title is required.')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Switch to B' }));
+    const titleB = await screen.findByLabelText(/Request title/i);
+    expect(titleB).toHaveValue('Request B title');
+    expect(screen.queryByText('Title is required.')).not.toBeInTheDocument();
+    expect(titleB).not.toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('ignores a stale save from an earlier visit after navigating A -> B -> A', async () => {
+    const user = userEvent.setup();
+    const pending = deferred();
+    const service = makeRouteSwitchService(pending.promise);
+
+    renderRouteSwitchHarness(service);
+
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await user.click(screen.getByRole('button', { name: 'Switch to B' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request B title');
+    await user.click(screen.getByRole('button', { name: 'Switch to A' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+
+    await act(async () => {
+      pending.resolve(makeRequest({ id: 'req_A', title: 'Updated A title' }));
+    });
+
+    expect(screen.queryByText('Request detail page')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Request title/i)).toHaveValue('Request A title');
+  });
+
+  it('ignores a stale save error from an earlier visit after navigating A -> B -> A', async () => {
+    const user = userEvent.setup();
+    const pending = deferred();
+    const service = makeRouteSwitchService(pending.promise);
+
+    renderRouteSwitchHarness(service);
+
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await user.click(screen.getByRole('button', { name: 'Switch to B' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request B title');
+    await user.click(screen.getByRole('button', { name: 'Switch to A' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+
+    await act(async () => {
+      pending.reject(new Error('Error saving earlier A visit'));
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Request title/i)).toHaveValue('Request A title');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+
+  it('keeps the revisited A save pending when an earlier visit save resolves', async () => {
+    const user = userEvent.setup();
+    const firstSave = deferred();
+    const secondSave = deferred();
+    const updateRequest = vi
+      .fn()
+      .mockReturnValueOnce(firstSave.promise)
+      .mockReturnValueOnce(secondSave.promise);
+    const service = {
+      listCourses: async () => ({
+        data: [{ id: 'course_se310', code: 'SE310', title: 'Database Systems' }],
+      }),
+      getRequest: async (id) =>
+        makeRequest({ id, title: id === 'req_A' ? 'Request A title' : 'Request B title' }),
+      updateRequest,
+    };
+
+    renderRouteSwitchHarness(service);
+
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await user.click(screen.getByRole('button', { name: 'Switch to B' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request B title');
+    await user.click(screen.getByRole('button', { name: 'Switch to A' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled();
+    expect(updateRequest).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      firstSave.resolve(makeRequest({ id: 'req_A', title: 'Stale A update' }));
+    });
+
+    expect(screen.queryByText('Request detail page')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled();
+
+    await act(async () => {
+      secondSave.resolve(makeRequest({ id: 'req_A', title: 'Current A update' }));
+    });
+
+    expect(await screen.findByText('Request detail page')).toBeInTheDocument();
+  });
+
+  it('clears a previous formError from a failed save when navigating to another request', async () => {
+    const user = userEvent.setup();
+    const service = {
+      listCourses: async () => ({
+        data: [{ id: 'course_se310', code: 'SE310', title: 'Database Systems' }],
+      }),
+      getRequest: async (id) =>
+        makeRequest({ id, title: id === 'req_A' ? 'Request A title' : 'Request B title' }),
+      updateRequest: vi.fn().mockRejectedValueOnce(new Error('Failed saving request A')),
+    };
+
+    renderRouteSwitchHarness(service);
+
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Failed saving request A');
+
+    await user.click(screen.getByRole('button', { name: 'Switch to B' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request B title');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
   });
 });
