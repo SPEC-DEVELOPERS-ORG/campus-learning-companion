@@ -274,6 +274,76 @@ async function runTests() {
       'Invalid email format returns empty array'
     );
 
+    // Test 20a: Unlisted personal email provider returns universities with allowPersonalEmails=true
+    const universitiesForFastmail = await University.findByEmailDomain('test@fastmail.com');
+    assert(
+      universitiesForFastmail.length === expectedCount &&
+      universitiesForFastmail.every(u => u.settings.allowPersonalEmails === true),
+      `Unlisted personal email (fastmail.com) returns same universities as Gmail (expected ${expectedCount}, got ${universitiesForFastmail.length})`
+    );
+
+    // Test 20b: Another unlisted personal provider
+    const universitiesForTutanota = await University.findByEmailDomain('user@tutanota.com');
+    assert(
+      universitiesForTutanota.length === expectedCount &&
+      universitiesForTutanota.every(u => u.settings.allowPersonalEmails === true),
+      `Unlisted personal email (tutanota.com) returns same universities as Gmail (expected ${expectedCount}, got ${universitiesForTutanota.length})`
+    );
+
+    // Test 20c: University with allowPersonalEmails=false not included for personal emails
+    const universitiesForPersonalEmailAtMIT = await University.findByEmailDomain('test@gmail.com');
+    assert(
+      !universitiesForPersonalEmailAtMIT.some(u => u.emailDomain === 'mit.edu'),
+      'University with allowPersonalEmails=false not returned for personal email'
+    );
+
+    // Test 20d: Inactive universities not returned
+    // Create inactive university for testing
+    const inactiveUni = await University.create({
+      name: 'Inactive University',
+      emailDomain: 'inactive.edu',
+      isActive: false,
+      settings: { allowPersonalEmails: true },
+    });
+    const universitiesForInactive = await University.findByEmailDomain('test@inactive.edu');
+    assert(
+      universitiesForInactive.length === 0,
+      'Inactive university not returned even with matching domain'
+    );
+    const universitiesForPersonalAtInactive = await University.findByEmailDomain('test@gmail.com');
+    assert(
+      !universitiesForPersonalAtInactive.some(u => u._id.equals(inactiveUni._id)),
+      'Inactive university not returned for personal emails even with allowPersonalEmails=true'
+    );
+
+    // Test 20e: Exact university domain match takes precedence
+    const universitiesForStanford = await University.findByEmailDomain('test@stanford.edu');
+    assert(
+      universitiesForStanford.length === 1 &&
+      universitiesForStanford[0].emailDomain === 'stanford.edu',
+      'Exact university domain match returns only that university'
+    );
+
+    // Test 20f: Empty result when no eligible universities
+    // MIT has allowPersonalEmails=false and is the only MIT domain
+    // Create a unique non-university domain that no university uses
+    const universitiesForUnknownPersonal = await University.findByEmailDomain('test@unknownprovider123.com');
+    // Should return universities with allowPersonalEmails=true (not empty)
+    assert(
+      universitiesForUnknownPersonal.length === expectedCount,
+      'Unknown personal email domain returns universities with allowPersonalEmails=true'
+    );
+
+    // Test 20g: Anti-enumeration - same result for all unlisted personal providers
+    const universitiesForProton = await University.findByEmailDomain('test@proton.me');
+    const universitiesForCustom = await University.findByEmailDomain('test@mycustom.email');
+    assert(
+      universitiesForProton.length === universitiesForCustom.length &&
+      universitiesForProton.length === universitiesForFastmail.length &&
+      universitiesForProton.length === universitiesForGmail.length,
+      'All personal email providers return same university list (anti-enumeration)'
+    );
+
     // ========================================================================
     // INSTANCE METHODS
     // ========================================================================

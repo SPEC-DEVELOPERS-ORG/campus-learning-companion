@@ -190,9 +190,12 @@ universitySchema.methods.isEmailAllowed = function(email) {
  * Find universities by email address.
  * 
  * This supports personal email registration flow:
- * - Personal emails (Gmail, etc.): Return all universities with allowPersonalEmails=true
- * - University emails: Return universities with matching emailDomain
+ * - University emails: Return universities with exact emailDomain match
+ * - Non-university emails: Return all universities with allowPersonalEmails=true
  * 
+ * This ensures discovery is consistent with registration's isEmailAllowed() logic,
+ * which accepts ANY email when allowPersonalEmails=true (not just known providers).
+ *
  * @param {string} email - Email address
  * @returns {Promise<Array>} Universities that allow this email
  */
@@ -203,33 +206,23 @@ universitySchema.statics.findByEmailDomain = async function(email) {
     return [];
   }
 
-  // Check if this is a personal email domain (not university-specific)
-  const personalEmailDomains = [
-    'gmail.com',
-    'yahoo.com',
-    'outlook.com',
-    'hotmail.com',
-    'icloud.com',
-    'protonmail.com',
-    'zoho.com',
-    'mail.com',
-    'yandex.com',
-    'aol.com',
-  ];
-  const isPersonalEmail = personalEmailDomains.includes(emailDomainFromAddress);
-
-  if (isPersonalEmail) {
-    // Return all universities that allow personal emails
-    return await this.find({
-      isActive: true,
-      'settings.allowPersonalEmails': true,
-    });
-  }
-
-  // University email - return universities with matching emailDomain
-  return await this.find({
+  // First check for exact university domain match
+  const domainMatch = await this.find({
     isActive: true,
     emailDomain: emailDomainFromAddress,
+  });
+
+  if (domainMatch.length > 0) {
+    // University email - return exact match only
+    return domainMatch;
+  }
+
+  // Not a university email - return all universities that allow personal emails
+  // This matches registration behavior: when allowPersonalEmails=true,
+  // isEmailAllowed() returns true for ANY email, not just known providers
+  return await this.find({
+    isActive: true,
+    'settings.allowPersonalEmails': true,
   });
 };
 
