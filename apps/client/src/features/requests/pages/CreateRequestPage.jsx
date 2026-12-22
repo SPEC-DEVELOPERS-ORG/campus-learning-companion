@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../../shared/auth/AuthContext.jsx';
 import { StatusBanner } from '../../../shared/components/StatusBanner.jsx';
@@ -12,22 +12,36 @@ import '../../../shared/components/form.css';
 import './requests.css';
 
 const SIMILAR_DEBOUNCE_MS = 350;
+// UI heuristic only: the backend requires a non-empty q, not a 3-character one.
 const SIMILAR_MIN_TITLE_LENGTH = 3;
 
 const initialValues = { title: '', description: '', courseId: '', wantedType: '' };
+
+const EMPTY_SIMILAR = {
+  loading: false,
+  similarRequests: [],
+  existingResources: [],
+  error: null,
+};
 
 export function CreateRequestPage({ service = requestService }) {
   const navigate = useNavigate();
   const { user } = useAuth();
   const currentUser = resolveCurrentUser(user);
-  const viewerId = currentUser?.id || null;
 
   const [values, setValues] = useState(initialValues);
   const [errors, setErrors] = useState({});
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [courses, setCourses] = useState([]);
-  const [similar, setSimilar] = useState({ loading: false, items: [], error: null });
+  const [similar, setSimilar] = useState(EMPTY_SIMILAR);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -48,24 +62,34 @@ export function CreateRequestPage({ service = requestService }) {
     const q = values.title.trim();
 
     if (q.length < SIMILAR_MIN_TITLE_LENGTH) {
-      setSimilar({ loading: false, items: [], error: null });
+      setSimilar(EMPTY_SIMILAR);
       return undefined;
     }
 
+    // `active` is the staleness guard: when the inputs change, this effect's
+    // cleanup marks the previous response as stale so it cannot overwrite the
+    // newer search results.
     let active = true;
     setSimilar((previous) => ({ ...previous, loading: true, error: null }));
 
     const timer = setTimeout(() => {
       service
-        .getSimilarRequests({ q, courseId: values.courseId, viewerId })
-        .then(({ data }) => {
-          if (active) setSimilar({ loading: false, items: data, error: null });
+        .getSimilarRequests({
+          q,
+          courseId: values.courseId,
+          wantedType: values.wantedType,
+        })
+        .then(({ similarRequests, existingResources }) => {
+          if (active) {
+            setSimilar({ loading: false, similarRequests, existingResources, error: null });
+          }
         })
         .catch(() => {
           if (active) {
             setSimilar({
               loading: false,
-              items: [],
+              similarRequests: [],
+              existingResources: [],
               error: 'Could not load similar requests.',
             });
           }
@@ -76,7 +100,7 @@ export function CreateRequestPage({ service = requestService }) {
       active = false;
       clearTimeout(timer);
     };
-  }, [service, values.title, values.courseId, viewerId]);
+  }, [service, values.title, values.courseId, values.wantedType]);
 
   const courseById = useMemo(
     () => Object.fromEntries(courses.map((course) => [course.id, course])),
@@ -110,11 +134,14 @@ export function CreateRequestPage({ service = requestService }) {
     setFormError('');
     try {
       const created = await service.createRequest(values, currentUser);
+      if (!mountedRef.current) return;
       navigate(`/requests/${created.id}`);
     } catch (err) {
-      setFormError(getErrorMessage(err, 'Could not create the request.'));
+      if (mountedRef.current) {
+        setFormError(getErrorMessage(err, 'Could not create the request.'));
+      }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -149,12 +176,15 @@ export function CreateRequestPage({ service = requestService }) {
           typeOptions={WANTED_TYPES}
           formError={formError}
         >
-          <SimilarRequests
-            items={similar.items}
-            loading={similar.loading}
-            error={similar.error}
-            courseLabelFor={courseLabelFor}
-          />
+          {values.title.trim().length >= SIMILAR_MIN_TITLE_LENGTH ? (
+            <SimilarRequests
+              similarRequests={similar.similarRequests}
+              existingResources={similar.existingResources}
+              loading={similar.loading}
+              error={similar.error}
+              courseLabelFor={courseLabelFor}
+            />
+          ) : null}
         </RequestForm>
       </section>
     </div>

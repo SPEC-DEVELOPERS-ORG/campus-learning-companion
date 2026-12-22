@@ -27,6 +27,7 @@ export function RequestsListPage({ service = requestService }) {
   const [error, setError] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [courses, setCourses] = useState([]);
+  const [filterResetKey, setFilterResetKey] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -83,7 +84,12 @@ export function RequestsListPage({ service = requestService }) {
   };
 
   const hasActiveFilters = Boolean(search || courseId || status);
-  const clearFilters = () => setSearchParams(new URLSearchParams());
+  // Also resets the local search draft in RequestFilters when invoked from the
+  // empty-state button (where the applied `search` prop may already be empty).
+  const clearFilters = () => {
+    setFilterResetKey((key) => key + 1);
+    setSearchParams(new URLSearchParams());
+  };
 
   return (
     <div className="request-page">
@@ -101,6 +107,7 @@ export function RequestsListPage({ service = requestService }) {
       </header>
 
       <RequestFilters
+        key={filterResetKey}
         search={search}
         courseId={courseId}
         status={status}

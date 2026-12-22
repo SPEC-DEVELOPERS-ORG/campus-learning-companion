@@ -27,9 +27,9 @@ function makeRequest(overrides = {}) {
   };
 }
 
-function renderListPage(service) {
+function renderListPage(service, initialEntries = ['/requests']) {
   render(
-    <MemoryRouter initialEntries={['/requests']}>
+    <MemoryRouter initialEntries={initialEntries}>
       <Routes>
         <Route path="/requests" element={<RequestsListPage service={service} />} />
         <Route path="/requests/create" element={<div>Create request page</div>} />
@@ -165,5 +165,60 @@ describe('RequestsListPage', () => {
 
     expect(await screen.findByText('Recovered request')).toBeInTheDocument();
     expect(listRequests).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears an unsubmitted search draft when the empty-state Clear filters action is used', async () => {
+    const user = userEvent.setup();
+    const service = createRequestService({
+      seed: [
+        makeRequest({ id: 'req_a', title: 'Database notes', courseId: 'course_se310', status: 'open' }),
+      ],
+      latencyMs: 0,
+    });
+
+    // Apply a status filter that yields no results (empty state shows Clear filters action),
+    // but do NOT apply any search. Then type an unsubmitted draft and clear via empty-state action.
+    renderListPage(service);
+    await screen.findByText('Database notes');
+
+    await user.selectOptions(screen.getByLabelText('Status'), 'closed');
+    expect(await screen.findByText('No requests found')).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText(/Search requests by title/i);
+    await user.type(searchInput, 'draft-not-applied');
+    expect(searchInput).toHaveValue('draft-not-applied');
+
+    // There are two "Clear filters" controls (filters bar + empty-state action).
+    // Trigger the empty-state action specifically.
+    const clearButtons = screen.getAllByRole('button', { name: 'Clear filters' });
+    await user.click(clearButtons[clearButtons.length - 1]);
+
+    await screen.findByText('Database notes');
+    expect(screen.getByLabelText(/Search requests by title/i)).toHaveValue('');
+  });
+
+  it('preserves an unsubmitted search draft when course or status filters change', async () => {
+    const user = userEvent.setup();
+    const service = createRequestService({
+      seed: [
+        makeRequest({ id: 'req_a', title: 'Database notes', courseId: 'course_se310' }),
+        makeRequest({ id: 'req_b', title: 'Python exercises', courseId: 'course_cs101' }),
+      ],
+      latencyMs: 0,
+    });
+
+    renderListPage(service);
+    await screen.findByText('Database notes');
+
+    const searchInput = screen.getByLabelText(/Search requests by title/i);
+    await user.type(searchInput, 'draft text');
+
+    // Changing course/status should not wipe the unsubmitted draft.
+    await user.selectOptions(screen.getByLabelText('Course'), 'course_cs101');
+    expect(await screen.findByText('Python exercises')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Search requests by title/i)).toHaveValue('draft text');
+
+    await user.selectOptions(screen.getByLabelText('Status'), 'open');
+    expect(screen.getByLabelText(/Search requests by title/i)).toHaveValue('draft text');
   });
 });

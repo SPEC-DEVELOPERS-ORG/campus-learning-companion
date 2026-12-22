@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRequestService } from './requestService.js';
+import { resetAuthConfig } from '../../../shared/api/apiClient.js';
+import { clearAccessToken, setAccessToken } from '../../../shared/auth/tokenStore.js';
 
 const owner = { id: 'user_owner', fullName: 'Owner Student' };
 const other = { id: 'user_other', fullName: 'Other Student' };
@@ -94,20 +96,111 @@ describe('requestService listing', () => {
     });
   });
 
-  it('suggests similar requests by title and course', async () => {
-    const service = makeService([
-      makeRequest({ id: 'req_a', title: 'Database normalization slides', courseId: 'course_se310' }),
-      makeRequest({
-        id: 'req_b',
-        title: 'Database textbook',
-        courseId: 'course_se310',
-        voterIds: ['user_other'],
-      }),
-      makeRequest({ id: 'req_c', title: 'Python exercises', courseId: 'course_cs101' }),
-    ]);
+});
 
-    const { data } = await service.getSimilarRequests({ q: 'database', courseId: 'course_se310' });
-    expect(data.map((item) => item.id)).toEqual(['req_b', 'req_a']);
+describe('requestService similar requests API', () => {
+  afterEach(() => {
+    clearAccessToken();
+    resetAuthConfig();
+    vi.restoreAllMocks();
+  });
+
+  function mockSimilarResponse(data) {
+    return vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ success: true, data }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+  }
+
+  it('calls the authenticated endpoint with trimmed q and optional filters', async () => {
+    setAccessToken('access-1');
+    const fetchMock = mockSimilarResponse({ similarRequests: [], existingResources: [] });
+
+    await makeService([]).getSimilarRequests({
+      q: '  database notes  ',
+      courseId: 'course_se310',
+      wantedType: 'notes',
+    });
+
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(url).toBe(
+      '/api/v1/requests/similar?q=database+notes&courseId=course_se310&wantedType=notes',
+    );
+    expect(options.headers.get('Authorization')).toBe('Bearer access-1');
+    expect(url).not.toMatch(/universityId|viewerId|limit/);
+  });
+
+  it('omits optional filters when they are empty', async () => {
+    const fetchMock = mockSimilarResponse({ similarRequests: [], existingResources: [] });
+
+    await makeService([]).getSimilarRequests({ q: 'database' });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/requests/similar?q=database');
+  });
+
+  it('requires a non-empty q and does not call the API', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    const service = makeService([]);
+
+    await expect(service.getSimilarRequests({ q: '   ' })).resolves.toEqual({
+      similarRequests: [],
+      existingResources: [],
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('returns both categories, using _id for requests and id for resources', async () => {
+    mockSimilarResponse({
+      similarRequests: [{ _id: 'req_1', title: 'Similar request', status: 'open' }],
+      existingResources: [{ id: 'res_1', title: 'Existing resource', type: 'video' }],
+    });
+
+    const result = await makeService([]).getSimilarRequests({ q: 'database' });
+
+    expect(result.similarRequests[0]).toMatchObject({ id: 'req_1', title: 'Similar request' });
+    expect(result.existingResources[0]).toMatchObject({ id: 'res_1', title: 'Existing resource' });
+  });
+
+  it('caps both categories at five results', async () => {
+    mockSimilarResponse({
+      similarRequests: Array.from({ length: 7 }, (_, index) => ({ _id: `req_${index}` })),
+      existingResources: Array.from({ length: 7 }, (_, index) => ({ id: `res_${index}` })),
+    });
+
+    const { similarRequests, existingResources } = await makeService([]).getSimilarRequests({
+      q: 'database',
+    });
+
+    expect(similarRequests).toHaveLength(5);
+    expect(existingResources).toHaveLength(5);
+  });
+
+  it('handles empty results', async () => {
+    mockSimilarResponse({});
+
+    await expect(makeService([]).getSimilarRequests({ q: 'database' })).resolves.toEqual({
+      similarRequests: [],
+      existingResources: [],
+    });
+  });
+
+  it('propagates API errors', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: 'q is required' },
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    await expect(makeService([]).getSimilarRequests({ q: 'database' })).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+    });
   });
 });
 
@@ -192,6 +285,84 @@ describe('requestService request ids', () => {
 
     expect(created.id).not.toBe('req_new_1');
   });
+
+  it('generates unique ids across independent service instances when randomUUID is unavailable', async () => {
+    // Force the getRandomValues fallback path while keeping crypto.getRandomValues available.
+    const originalRandomUUID = globalThis.crypto?.randomUUID;
+    try {
+      delete globalThis.crypto.randomUUID;
+
+      const first = createRequestService({ seed: [], latencyMs: 0 });
+      const second = createRequestService({ seed: [], latencyMs: 0 });
+
+      const created = await Promise.all([
+        first.createRequest(payload, owner),
+        first.createRequest(payload, owner),
+        second.createRequest(payload, owner),
+        second.createRequest(payload, owner),
+      ]);
+
+      const ids = created.map((request) => request.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      ids.forEach((id) => expect(id).toMatch(/^req_/));
+    } finally {
+      if (originalRandomUUID) {
+        globalThis.crypto.randomUUID = originalRandomUUID;
+      }
+    }
+  });
+
+  it('does not reuse the last created id when a new service instance starts', async () => {
+    const originalRandomUUID = globalThis.crypto?.randomUUID;
+    try {
+      delete globalThis.crypto.randomUUID;
+
+      const first = createRequestService({ seed: [], latencyMs: 0 });
+      const createdFirst = await first.createRequest(payload, owner);
+      const lastId = createdFirst.id;
+
+      const second = createRequestService({ seed: [], latencyMs: 0 });
+      const createdSecond = await second.createRequest(payload, owner);
+
+      expect(createdSecond.id).not.toBe(lastId);
+    } finally {
+      if (originalRandomUUID) {
+        globalThis.crypto.randomUUID = originalRandomUUID;
+      }
+    }
+  });
+
+  it('generates unique ids when both randomUUID and getRandomValues are unavailable', async () => {
+    // Force the last-resort Math.random + per-instance counter path.
+    const originalRandomUUID = globalThis.crypto?.randomUUID;
+    const getRandomValuesSpy = vi
+      .spyOn(globalThis.crypto, 'getRandomValues')
+      .mockImplementation(() => {
+        throw new Error('getRandomValues unavailable');
+      });
+    try {
+      delete globalThis.crypto.randomUUID;
+
+      const first = createRequestService({ seed: [], latencyMs: 0 });
+      const second = createRequestService({ seed: [], latencyMs: 0 });
+
+      const created = await Promise.all([
+        first.createRequest(payload, owner),
+        first.createRequest(payload, owner),
+        second.createRequest(payload, owner),
+        second.createRequest(payload, owner),
+      ]);
+
+      const ids = created.map((request) => request.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      ids.forEach((id) => expect(id).toMatch(/^req_/));
+    } finally {
+      if (originalRandomUUID) {
+        globalThis.crypto.randomUUID = originalRandomUUID;
+      }
+      getRandomValuesSpy.mockRestore();
+    }
+  });
 });
 
 describe('requestService view isolation', () => {
@@ -275,6 +446,27 @@ describe('requestService voting', () => {
       code: 'NOT_VOTED',
       status: 409,
     });
+  });
+
+  it('rejects a concurrent duplicate vote from the same user', async () => {
+    // Use a real (non-zero) latency so both calls pass the initial check before
+    // either writes, simulating a race between two in-flight requests.
+    const service = createRequestService({ seed: [makeRequest()], latencyMs: 20 });
+
+    const [first, second] = await Promise.allSettled([
+      service.vote('req_test_1', owner),
+      service.vote('req_test_1', owner),
+    ]);
+
+    const fulfilled = [first, second].filter((result) => result.status === 'fulfilled');
+    const rejected = [first, second].filter((result) => result.status === 'rejected');
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toMatchObject({ code: 'ALREADY_VOTED', status: 409 });
+
+    const final = await service.getRequest('req_test_1');
+    expect(final.voteCount).toBe(1);
   });
 
   it('requires an authenticated user', async () => {

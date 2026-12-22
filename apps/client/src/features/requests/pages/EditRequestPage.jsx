@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../../../shared/auth/AuthContext.jsx';
 import { EmptyState } from '../../../shared/components/EmptyState.jsx';
@@ -29,6 +29,13 @@ export function EditRequestPage({ service = requestService }) {
   const [errors, setErrors] = useState({});
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -105,11 +112,14 @@ export function EditRequestPage({ service = requestService }) {
         { title: values.title, description: values.description },
         currentUser,
       );
+      if (!mountedRef.current) return;
       navigate(`/requests/${request.id}`);
     } catch (err) {
-      setFormError(getErrorMessage(err, 'Could not update the request.'));
+      if (mountedRef.current) {
+        setFormError(getErrorMessage(err, 'Could not update the request.'));
+      }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 

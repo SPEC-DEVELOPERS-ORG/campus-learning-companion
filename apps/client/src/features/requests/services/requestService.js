@@ -22,6 +22,7 @@
  * and status rules in the service (not only in the UI).
  */
 
+import { api } from '../../../shared/api/apiClient.js';
 import { AppError } from '../../../shared/utils/errors.js';
 import { createSeedRequests, MOCK_COURSES } from '../data/mockRequests.js';
 import { REQUEST_LIMITS, REQUEST_STATUS, WANTED_TYPES } from '../requestConstants.js';
@@ -71,26 +72,55 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
     requester: { ...request.requester },
     voterIds: [...request.voterIds],
   }));
-  let createdCount = 0;
 
   /**
-   * Collision-resistant id for a new request. A per-instance counter alone
-   * repeats ids across independent services (and after a reload), so prefer
-   * `crypto.randomUUID()` and keep a bounded retry against existing ids.
+   * Collision-resistant id for a new request.
+   *
+   * Prefers `crypto.randomUUID()` (globally unique, no shared state). When
+   * unavailable, falls back to `crypto.getRandomValues()` for random bytes —
+   * also no shared state, so no cross-tab race conditions. Only as a last
+   * resort does it use a per-instance counter with `Math.random()` and
+   * `Date.now()`; that counter is intentionally per-instance and does not
+   * try to synchronize across tabs or reloads.
+   *
+   * A bounded retry loop guards against the extremely unlikely event of a
+   * randomly generated id colliding with an existing one.
    */
+  let createdCount = 0;
+
+  const randomBytesHex = (length = 6) => {
+    try {
+      const bytes = Array.from(
+        globalThis.crypto.getRandomValues(new Uint8Array(length)),
+      );
+      return bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      return null;
+    }
+  };
+
   const createRequestId = () => {
     for (let attempt = 0; attempt < 10; attempt += 1) {
-      const uniquePart =
-        typeof globalThis.crypto?.randomUUID === 'function'
-          ? globalThis.crypto.randomUUID()
+      let uniquePart;
+      if (typeof globalThis.crypto?.randomUUID === 'function') {
+        uniquePart = globalThis.crypto.randomUUID();
+      } else {
+        const bytes = randomBytesHex();
+        uniquePart = bytes
+          ? `${Date.now().toString(36)}_${bytes}`
           : `${Date.now().toString(36)}_${(createdCount += 1)}_${Math.random()
               .toString(36)
               .slice(2, 10)}`;
+      }
       const id = `req_new_${uniquePart}`;
       if (!requests.some((request) => request.id === id)) return id;
     }
-    createdCount += 1;
-    return `req_new_fallback_${Date.now().toString(36)}_${createdCount}`;
+    const bytes = randomBytesHex();
+    return bytes
+      ? `req_new_fallback_${Date.now().toString(36)}_${bytes}`
+      : `req_new_fallback_${Date.now().toString(36)}_${Math.random()
+          .toString(36)
+          .slice(2, 10)}`;
   };
 
   const wait = () =>
@@ -200,32 +230,43 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
     return toView(findRequest(id), viewerId);
   }
 
-  /** GET /requests/similar?q=...&courseId=... */
-  async function getSimilarRequests({ q = '', courseId = '', limit = 5, viewerId = null } = {}) {
-    await wait();
+  /**
+   * GET /requests/similar?q=...&courseId=...&wantedType=...
+   *
+   * Real API integration. The authenticated API client attaches the Bearer
+   * access token, and `universityId` is never sent. Matching, filtering and
+   * sorting are backend responsibilities; this only sends the confirmed query
+   * parameters and normalizes the response.
+   *
+   * Raw response: { success, data: { similarRequests, existingResources } }
+   * - similarRequests items are keyed by `_id` (normalized to `id` for the UI)
+   * - existingResources items are keyed by `id`
+   */
+  async function getSimilarRequests({ q = '', courseId = '', wantedType = '' } = {}) {
+    const term = String(q || '').trim();
+    if (!term) return { similarRequests: [], existingResources: [] };
 
-    const term = String(q || '').trim().toLowerCase();
-    if (!term && !courseId) return { data: [] };
+    const params = new URLSearchParams({ q: term });
+    if (courseId) params.set('courseId', String(courseId));
+    if (wantedType) {
+      const apiType = wantedType === 'video' ? 'video_link' : String(wantedType);
+      params.set('wantedType', apiType);
+    }
 
-    const tokens = term.split(/\s+/).filter((token) => token.length > 2);
+    const response = await api.get(`/requests/similar?${params.toString()}`);
+    const data = response?.data ?? {};
 
-    const scored = requests
-      .map((request) => {
-        const title = request.title.toLowerCase();
-        let score = 0;
-        if (courseId && request.courseId === courseId) score += 2;
-        if (term && title.includes(term)) score += 3;
-        tokens.forEach((token) => {
-          if (title.includes(token)) score += 1;
-        });
-        return { request, score };
-      })
-      .filter(({ score }) => score > 0)
-      .sort((a, b) => b.score - a.score || b.request.voterIds.length - a.request.voterIds.length)
-      .slice(0, limit)
-      .map(({ request }) => toView(request, viewerId));
+    const similarRequests = Array.isArray(data.similarRequests)
+      ? data.similarRequests
+          .slice(0, REQUEST_LIMITS.SIMILAR_RESULTS_LIMIT)
+          .map((request) => ({ ...request, id: request._id || request.id }))
+      : [];
 
-    return { data: scored };
+    const existingResources = Array.isArray(data.existingResources)
+      ? data.existingResources.slice(0, REQUEST_LIMITS.SIMILAR_RESULTS_LIMIT)
+      : [];
+
+    return { similarRequests, existingResources };
   }
 
   /** POST /requests */
@@ -309,6 +350,13 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
     }
 
     await wait();
+    // Re-check after the await: another concurrent call may have already added this voter.
+    if (request.voterIds.includes(user.id)) {
+      throw new AppError('You have already voted for this request.', {
+        code: 'ALREADY_VOTED',
+        status: 409,
+      });
+    }
     request.voterIds.push(user.id);
     touch(request);
     return toView(request, user.id);

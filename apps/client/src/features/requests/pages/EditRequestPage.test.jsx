@@ -1,5 +1,6 @@
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { render, screen } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { act, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { EditRequestPage } from './EditRequestPage.jsx';
 import { createRequestService } from '../services/requestService.js';
@@ -23,6 +24,12 @@ function makeRequest(overrides = {}) {
     updatedAt: '2026-12-01T10:00:00.000Z',
     ...overrides,
   };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
 }
 
 function renderEditPage(seed, requestId) {
@@ -57,5 +64,74 @@ describe('EditRequestPage guard', () => {
 
     expect(await screen.findByText(/no longer open/i)).toBeInTheDocument();
     expect(screen.queryByLabelText(/Request title/i)).not.toBeInTheDocument();
+  });
+
+  it('redirects to the detail page after a successful save when still mounted', async () => {
+    const user = userEvent.setup();
+    const service = createRequestService({ seed: [makeRequest()], latencyMs: 0 });
+
+    render(
+      <MemoryRouter initialEntries={['/requests/req_test_1/edit']}>
+        <Routes>
+          <Route path="/requests/:id/edit" element={<EditRequestPage service={service} />} />
+          <Route path="/requests/:id" element={<div>Request detail page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const title = await screen.findByLabelText(/Request title/i);
+    await user.clear(title);
+    await user.type(title, 'Updated database notes');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    expect(await screen.findByText('Request detail page')).toBeInTheDocument();
+  });
+
+  it('does not redirect after unmount when save resolves late', async () => {
+    const user = userEvent.setup();
+    const pending = deferred();
+    const service = {
+      listCourses: async () => ({ data: [{ id: 'course_se310', code: 'SE310', title: 'Database Systems' }] }),
+      getRequest: async () => makeRequest(),
+      updateRequest: vi.fn().mockReturnValue(pending.promise),
+    };
+
+    // Render with an extra leave button so we can navigate away while submitting.
+    function EditRouteWithLeave() {
+      const navigate = useNavigate();
+      return (
+        <div>
+          <EditRequestPage service={service} />
+          <button type="button" onClick={() => navigate('/other')}>
+            Leave page
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/requests/req_test_1/edit']}>
+        <Routes>
+          <Route path="/requests/:id/edit" element={<EditRouteWithLeave />} />
+          <Route path="/requests/:id" element={<div>Request detail page</div>} />
+          <Route path="/other" element={<div>Other page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await screen.findByLabelText(/Request title/i);
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    // Navigate away before the update resolves.
+    await user.click(screen.getByRole('button', { name: 'Leave page' }));
+    expect(await screen.findByText('Other page')).toBeInTheDocument();
+
+    await act(async () => {
+      pending.resolve(makeRequest({ title: 'Updated database notes' }));
+    });
+
+    // Should remain on the other page; no redirect to the detail page.
+    expect(screen.getByText('Other page')).toBeInTheDocument();
+    expect(screen.queryByText('Request detail page')).not.toBeInTheDocument();
   });
 });

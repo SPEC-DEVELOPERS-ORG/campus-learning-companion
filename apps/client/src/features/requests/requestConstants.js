@@ -34,6 +34,7 @@ export const REQUEST_LIMITS = Object.freeze({
   DESCRIPTION_MIN: 10,
   DESCRIPTION_MAX: 1000,
   PAGE_SIZE: 6,
+  SIMILAR_RESULTS_LIMIT: 5,
 });
 
 export function getWantedTypeLabel(value) {
