@@ -342,15 +342,8 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
     const user = requireUser(currentUser);
     const request = findRequest(id);
 
-    if (request.voterIds.includes(user.id)) {
-      throw new AppError('You have already voted for this request.', {
-        code: 'ALREADY_VOTED',
-        status: 409,
-      });
-    }
-
     await wait();
-    // Re-check after the await: another concurrent call may have already added this voter.
+    // Check after the await so concurrent calls cannot append the same voter twice.
     if (request.voterIds.includes(user.id)) {
       throw new AppError('You have already voted for this request.', {
         code: 'ALREADY_VOTED',
@@ -367,14 +360,14 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
     const user = requireUser(currentUser);
     const request = findRequest(id);
 
+    await wait();
+    // Check after the await so concurrent unvotes reject the second call with NOT_VOTED.
     if (!request.voterIds.includes(user.id)) {
       throw new AppError('You have not voted for this request.', {
         code: 'NOT_VOTED',
         status: 409,
       });
     }
-
-    await wait();
     request.voterIds = request.voterIds.filter((voterId) => voterId !== user.id);
     touch(request);
     return toView(request, user.id);

@@ -286,11 +286,32 @@ describe('requestService request ids', () => {
     expect(created.id).not.toBe('req_new_1');
   });
 
+  function disableRandomUUID() {
+    const crypto = globalThis.crypto;
+    const originalDescriptor = Object.getOwnPropertyDescriptor(crypto, 'randomUUID');
+    // Shadow randomUUID because jsdom defines it on Crypto.prototype, so `delete` is a no-op.
+    Object.defineProperty(crypto, 'randomUUID', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    return () => {
+      if (originalDescriptor) {
+        Object.defineProperty(crypto, 'randomUUID', originalDescriptor);
+      } else {
+        delete crypto.randomUUID;
+      }
+    };
+  }
+
   it('generates unique ids across independent service instances when randomUUID is unavailable', async () => {
     // Force the getRandomValues fallback path while keeping crypto.getRandomValues available.
-    const originalRandomUUID = globalThis.crypto?.randomUUID;
+    let restoreRandomUUID;
+    let getRandomValuesSpy;
     try {
-      delete globalThis.crypto.randomUUID;
+      restoreRandomUUID = disableRandomUUID();
+      getRandomValuesSpy = vi.spyOn(globalThis.crypto, 'getRandomValues');
+      expect(globalThis.crypto.randomUUID).toBeUndefined();
 
       const first = createRequestService({ seed: [], latencyMs: 0 });
       const second = createRequestService({ seed: [], latencyMs: 0 });
@@ -302,20 +323,23 @@ describe('requestService request ids', () => {
         second.createRequest(payload, owner),
       ]);
 
+      expect(getRandomValuesSpy).toHaveBeenCalledTimes(4);
       const ids = created.map((request) => request.id);
       expect(new Set(ids).size).toBe(ids.length);
-      ids.forEach((id) => expect(id).toMatch(/^req_/));
+      ids.forEach((id) => expect(id).toMatch(/^req_new_[0-9a-z]+_[0-9a-f]{12}$/));
     } finally {
-      if (originalRandomUUID) {
-        globalThis.crypto.randomUUID = originalRandomUUID;
-      }
+      getRandomValuesSpy?.mockRestore();
+      restoreRandomUUID?.();
     }
   });
 
   it('does not reuse the last created id when a new service instance starts', async () => {
-    const originalRandomUUID = globalThis.crypto?.randomUUID;
+    let restoreRandomUUID;
+    let getRandomValuesSpy;
     try {
-      delete globalThis.crypto.randomUUID;
+      restoreRandomUUID = disableRandomUUID();
+      getRandomValuesSpy = vi.spyOn(globalThis.crypto, 'getRandomValues');
+      expect(globalThis.crypto.randomUUID).toBeUndefined();
 
       const first = createRequestService({ seed: [], latencyMs: 0 });
       const createdFirst = await first.createRequest(payload, owner);
@@ -324,24 +348,28 @@ describe('requestService request ids', () => {
       const second = createRequestService({ seed: [], latencyMs: 0 });
       const createdSecond = await second.createRequest(payload, owner);
 
+      expect(getRandomValuesSpy).toHaveBeenCalledTimes(2);
       expect(createdSecond.id).not.toBe(lastId);
+      expect(createdFirst.id).toMatch(/^req_new_[0-9a-z]+_[0-9a-f]{12}$/);
+      expect(createdSecond.id).toMatch(/^req_new_[0-9a-z]+_[0-9a-f]{12}$/);
     } finally {
-      if (originalRandomUUID) {
-        globalThis.crypto.randomUUID = originalRandomUUID;
-      }
+      getRandomValuesSpy?.mockRestore();
+      restoreRandomUUID?.();
     }
   });
 
   it('generates unique ids when both randomUUID and getRandomValues are unavailable', async () => {
     // Force the last-resort Math.random + per-instance counter path.
-    const originalRandomUUID = globalThis.crypto?.randomUUID;
-    const getRandomValuesSpy = vi
-      .spyOn(globalThis.crypto, 'getRandomValues')
-      .mockImplementation(() => {
-        throw new Error('getRandomValues unavailable');
-      });
+    let restoreRandomUUID;
+    let getRandomValuesSpy;
     try {
-      delete globalThis.crypto.randomUUID;
+      restoreRandomUUID = disableRandomUUID();
+      getRandomValuesSpy = vi
+        .spyOn(globalThis.crypto, 'getRandomValues')
+        .mockImplementation(() => {
+          throw new Error('getRandomValues unavailable');
+        });
+      expect(globalThis.crypto.randomUUID).toBeUndefined();
 
       const first = createRequestService({ seed: [], latencyMs: 0 });
       const second = createRequestService({ seed: [], latencyMs: 0 });
@@ -353,14 +381,13 @@ describe('requestService request ids', () => {
         second.createRequest(payload, owner),
       ]);
 
+      expect(getRandomValuesSpy).toHaveBeenCalledTimes(4);
       const ids = created.map((request) => request.id);
       expect(new Set(ids).size).toBe(ids.length);
-      ids.forEach((id) => expect(id).toMatch(/^req_/));
+      ids.forEach((id) => expect(id).toMatch(/^req_new_[0-9a-z]+_\d+_[0-9a-z]+$/));
     } finally {
-      if (originalRandomUUID) {
-        globalThis.crypto.randomUUID = originalRandomUUID;
-      }
-      getRandomValuesSpy.mockRestore();
+      getRandomValuesSpy?.mockRestore();
+      restoreRandomUUID?.();
     }
   });
 });
@@ -449,8 +476,8 @@ describe('requestService voting', () => {
   });
 
   it('rejects a concurrent duplicate vote from the same user', async () => {
-    // Use a real (non-zero) latency so both calls pass the initial check before
-    // either writes, simulating a race between two in-flight requests.
+    // Use a real (non-zero) latency so both calls overlap in flight; the post-wait
+    // membership check ensures only one succeeds and the second rejects.
     const service = createRequestService({ seed: [makeRequest()], latencyMs: 20 });
 
     const [first, second] = await Promise.allSettled([
@@ -467,6 +494,28 @@ describe('requestService voting', () => {
 
     const final = await service.getRequest('req_test_1');
     expect(final.voteCount).toBe(1);
+  });
+
+  it('rejects a concurrent duplicate unvote from the same user', async () => {
+    const service = createRequestService({
+      seed: [makeRequest({ voterIds: [owner.id] })],
+      latencyMs: 20,
+    });
+
+    const [first, second] = await Promise.allSettled([
+      service.unvote('req_test_1', owner),
+      service.unvote('req_test_1', owner),
+    ]);
+
+    const fulfilled = [first, second].filter((result) => result.status === 'fulfilled');
+    const rejected = [first, second].filter((result) => result.status === 'rejected');
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toMatchObject({ code: 'NOT_VOTED', status: 409 });
+
+    const final = await service.getRequest('req_test_1');
+    expect(final.voteCount).toBe(0);
   });
 
   it('requires an authenticated user', async () => {
