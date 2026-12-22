@@ -97,6 +97,15 @@ for (const scenario of SCENARIOS) {
   });
 }
 
+test('mock mode does not match courses_to_projects inside unrelated words', async () => {
+  const answer = await generateMockAnswer({
+    question: 'Nexora, help with discourse analysis for my project.',
+  });
+
+  assert.match(answer, /Simulated mock response/i);
+  assert.doesNotMatch(answer, /connects academic courses with practical projects in two ways/i);
+});
+
 test('mock mode keeps deterministic MOCK_ANSWER for general academic questions', async () => {
   const answer = await generateMockAnswer({ question: 'Explain binary search trees.' });
   assert.equal(answer, MOCK_ANSWER);

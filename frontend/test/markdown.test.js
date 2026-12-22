@@ -430,6 +430,11 @@ test('multiword fenced-code info strings use the first token as language and clo
   assert.match(html, /<p>After code\.<\/p>/);
 });
 
+test('does not throw on unmatched delimiter runs', () => {
+  const html = render('***'.repeat(2000) + 'hello');
+  assert.match(html, /hello/);
+});
+
 test('ordered lists preserve start attribute when beginning above 1', () => {
   const html = render('1. First\n2. Second\n\n```js\nconst x = 1;\n```\n\n3. Third\n4. Fourth');
 

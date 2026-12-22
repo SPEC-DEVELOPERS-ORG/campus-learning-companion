@@ -159,10 +159,10 @@ function assertSecureBaseUrl() {
  * Calls the NVIDIA-hosted Nemotron chat-completions endpoint with a single
  * user message and returns the answer string.
  *
- * @param {{ question: string }} options
+ * @param {{ question: string, signal?: AbortSignal }} options
  * @returns {Promise<string>}
  */
-export async function generateAnswer({ question } = {}) {
+export async function generateAnswer({ question, signal } = {}) {
   const apiKey = typeof env.aiApiKey === 'string' ? env.aiApiKey.trim() : '';
 
   if (!apiKey) {
@@ -174,7 +174,32 @@ export async function generateAnswer({ question } = {}) {
   const controller = new AbortController();
   const timeoutError = createTimeoutError();
   let didTimeout = false;
+  let didAbort = false;
   let timerId;
+
+  let rejectAbort;
+  const abortPromise = new Promise((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  abortPromise.catch(() => {});
+
+  const onExternalAbort = () => {
+    if (didTimeout) {
+      return;
+    }
+    didAbort = true;
+    controller.abort();
+    rejectAbort(createAbortError());
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onExternalAbort();
+    } else {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
   const overallTimeout = new Promise((_resolve, reject) => {
     timerId = setTimeout(() => {
       didTimeout = true;
@@ -203,6 +228,7 @@ export async function generateAnswer({ question } = {}) {
         signal: controller.signal,
       }),
       overallTimeout,
+      abortPromise,
     ]);
 
     let payload;
@@ -259,6 +285,10 @@ export async function generateAnswer({ question } = {}) {
       throw timeoutError;
     }
 
+    if (didAbort || error?.name === 'AbortError') {
+      throw createAbortError();
+    }
+
     if (isProviderError(error)) {
       throw error;
     }
@@ -266,6 +296,9 @@ export async function generateAnswer({ question } = {}) {
     throw createProviderError('The NVIDIA API request failed.', 'NvidiaNetworkError');
   } finally {
     clearTimeout(timerId);
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -455,6 +488,12 @@ export async function* generateAnswerStream({ question, signal } = {}) {
       parser.push(decodeChunk(value, { stream: true }));
 
       while (pendingTokens.length > 0) {
+        if (didTimeout) {
+          throw timeoutError;
+        }
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
         yield pendingTokens.shift();
       }
     }
@@ -466,12 +505,25 @@ export async function* generateAnswerStream({ question, signal } = {}) {
     }
     parser.flush();
     while (pendingTokens.length > 0) {
+      if (didTimeout) {
+        throw timeoutError;
+      }
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
       yield pendingTokens.shift();
     }
 
     // Policy: [DONE] is preferred. A clean EOF is accepted only when content
     // was received and no timeout/cancellation/read error occurred (those
     // paths throw in catch). Empty or interrupted streams are rejected.
+    if (didTimeout) {
+      throw timeoutError;
+    }
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
     if (!sawDone && !streamDone) {
       throw createProviderError(
         'The NVIDIA API stream ended unexpectedly.',

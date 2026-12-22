@@ -164,12 +164,43 @@ const KNOWLEDGE_TOPICS = [
             return false;
           }
           const afterPlatform = q.slice(platformIndex);
+          const hasWord = (haystack, word, startIndex = 0) => {
+            const needle = String(word).toLowerCase();
+            let index = startIndex;
+
+            while (index <= haystack.length - needle.length) {
+              const found = haystack.indexOf(needle, index);
+              if (found === -1) {
+                return -1;
+              }
+
+              const before = found === 0 ? '' : haystack[found - 1];
+              const afterIndex = found + needle.length;
+              const after = afterIndex >= haystack.length ? '' : haystack[afterIndex];
+              const beforeOk = before === '' || !/[a-z0-9]/i.test(before);
+              // Allow common English plural endings after the keyword (e.g. "projects")
+              // while still rejecting inner-word matches like "discourse".
+              const afterOk =
+                after === '' ||
+                !/[a-z0-9]/i.test(after) ||
+                (after.toLowerCase() === 's' &&
+                  (afterIndex + 1 >= haystack.length ||
+                    !/[a-z0-9]/i.test(haystack[afterIndex + 1])));
+              if (beforeOk && afterOk) {
+                return found;
+              }
+
+              index = found + 1;
+            }
+
+            return -1;
+          };
           const hasOrdered = (first, second) => {
-            const firstIndex = afterPlatform.indexOf(first);
+            const firstIndex = hasWord(afterPlatform, first);
             if (firstIndex === -1) {
               return false;
             }
-            const secondIndex = afterPlatform.indexOf(second, firstIndex + first.length);
+            const secondIndex = hasWord(afterPlatform, second, firstIndex + first.length);
             return secondIndex !== -1;
           };
           return (

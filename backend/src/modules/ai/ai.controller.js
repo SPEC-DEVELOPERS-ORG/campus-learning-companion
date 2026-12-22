@@ -132,13 +132,55 @@ function writeSseEvent(res, event, data, { signal, drainTimeoutMs = SSE_DRAIN_TI
  * Handles POST /api/v1/ai/ask at the HTTP boundary.
  */
 export async function ask(req, res, next) {
+  let question;
   try {
-    const question = validateAskQuestion(req.body);
-    const result = await aiService.ask({ question, requestId: req.requestId });
+    question = validateAskQuestion(req.body);
+  } catch (error) {
+    return next(error);
+  }
+
+  const controller = new AbortController();
+  const abortForDisconnect = () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  const onClientClose = () => abortForDisconnect();
+  const onClientError = () => abortForDisconnect();
+  res.once('close', onClientClose);
+  res.once('error', onClientError);
+  if (typeof req?.once === 'function') {
+    req.once('aborted', abortForDisconnect);
+  }
+
+  try {
+    if (req?.aborted === true || res.destroyed || res.writableEnded) {
+      abortForDisconnect();
+      return undefined;
+    }
+
+    const result = await aiService.ask({
+      question,
+      requestId: req.requestId,
+      signal: controller.signal,
+    });
+
+    if (controller.signal.aborted) {
+      return undefined;
+    }
 
     return sendSuccess(res, result);
   } catch (error) {
+    if (error?.name === 'AbortError' || controller.signal.aborted) {
+      return undefined;
+    }
     return next(error);
+  } finally {
+    res.off('close', onClientClose);
+    res.off('error', onClientError);
+    if (typeof req?.off === 'function') {
+      req.off('aborted', abortForDisconnect);
+    }
   }
 }
 

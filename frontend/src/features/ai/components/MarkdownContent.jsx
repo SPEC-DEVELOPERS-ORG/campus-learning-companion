@@ -134,7 +134,7 @@ function tokenizeInline(text, allowLinks) {
       if (plainStart < i) {
         tokens.push({ value: text.slice(plainStart, i), link: null });
       }
-      tokens.push({ value: match[0], link: null });
+      tokens.push({ value: match[0], link: null, markup: true });
       i += match[0].length;
       plainStart = i;
       continue;
@@ -212,6 +212,9 @@ function renderInline(text, keyPrefix, { allowLinks = true } = {}) {
     }
 
     const part = token.value;
+    if (!token.markup) {
+      return <Fragment key={key}>{part}</Fragment>;
+    }
 
     if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) {
       return <code key={key}>{part.slice(1, -1)}</code>;
@@ -220,14 +223,19 @@ function renderInline(text, keyPrefix, { allowLinks = true } = {}) {
     if (
       part.length > 4 &&
       ((part.startsWith('**') && part.endsWith('**')) ||
-        (part.startsWith('__') && part.endsWith('__')))
+        (part.startsWith('__') && part.endsWith('__'))) &&
+      part[2] !== part[1] &&
+      part[part.length - 3] !== part[part.length - 2]
     ) {
       return <strong key={key}>{renderInline(part.slice(2, -2), key, { allowLinks })}</strong>;
     }
 
     if (
       part.length > 2 &&
-      ((part.startsWith('*') && part.endsWith('*')) || (part.startsWith('_') && part.endsWith('_')))
+      ((part.startsWith('*') && part.endsWith('*')) ||
+        (part.startsWith('_') && part.endsWith('_'))) &&
+      part[1] !== part[0] &&
+      part[part.length - 2] !== part[part.length - 1]
     ) {
       return <em key={key}>{renderInline(part.slice(1, -1), key, { allowLinks })}</em>;
     }

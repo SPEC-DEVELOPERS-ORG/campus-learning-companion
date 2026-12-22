@@ -15,17 +15,17 @@ function createProviderError() {
 /**
  * Provider-independent orchestration for answering a validated question.
  *
- * @param {{ question: string, requestId?: string }} options
+ * @param {{ question: string, requestId?: string, signal?: AbortSignal }} options
  * @returns {Promise<{ answer: string }>}
  */
-export async function ask({ question, requestId } = {}) {
+export async function ask({ question, requestId, signal } = {}) {
   let providerName = env.aiProvider;
 
   try {
     const provider = resolveAiProvider();
     providerName = provider.name || providerName;
 
-    const answer = await provider.generateAnswer({ question });
+    const answer = await provider.generateAnswer({ question, signal });
 
     if (typeof answer !== 'string' || !answer.trim()) {
       throw new Error('AI provider returned an invalid answer.');
@@ -33,6 +33,10 @@ export async function ask({ question, requestId } = {}) {
 
     return { answer };
   } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw error;
+    }
+
     logger.warn('AI provider request failed', {
       requestId,
       provider: providerName,

@@ -8,7 +8,7 @@
     "dev": "vite --port 5173",
     "build": "vite build",
     "preview": "vite preview --port 5173",
-    "test": "node --import ./test/registerLoader.js --test test/*.test.js"
+    "test": "node --import ./test/registerLoader.js --test test"
   },
   "dependencies": {
     "react": "^19.0.0",
