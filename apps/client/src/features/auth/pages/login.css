@@ -214,6 +214,28 @@
   color: #dce7ff;
 }
 
+.login-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: var(--space-5);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: rgba(226, 236, 255, 0.86);
+  text-decoration: none;
+}
+
+.login-back-link:hover {
+  color: #ffffff;
+  text-decoration: underline;
+}
+
+.login-back-link:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
 /* ---------- Right login section / card ---------- */
 .login-panel {
   display: flex;
@@ -534,6 +556,10 @@
     width: 32px;
     height: 32px;
     border-radius: 9px;
+  }
+
+  .login-back-link {
+    margin-top: var(--space-3);
   }
 
   .login-card {

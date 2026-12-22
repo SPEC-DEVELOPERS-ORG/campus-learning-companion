@@ -190,6 +190,10 @@ export function LoginPage() {
                 <span>Connected university services.</span>
               </li>
             </ul>
+
+            <Link to="/" className="login-back-link">
+              ← Back to home
+            </Link>
           </div>
         </section>
 
