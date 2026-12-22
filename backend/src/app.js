@@ -7,6 +7,7 @@ import { requestIdMiddleware } from './shared/middleware/requestId.middleware.js
 import { errorHandler } from './shared/errors/errorHandler.js';
 import authRoutes from './modules/auth/auth.routes.js';
 import academicRoutes from './modules/academic/academic.routes.js';
+import requestRoutes from './modules/request/request.routes.js';
 
 const app = express();
 
@@ -34,7 +35,10 @@ app.use('/api/v1/auth', authRoutes);
 // Module 2 (Academic Structure) routes
 app.use('/api/v1', academicRoutes);
 
-// Additional module routes (/library, /moderation, /requests, /ai, /buildlab)
+// Module 5 (Request Center) routes
+app.use('/api/v1/requests', requestRoutes);
+
+// Additional module routes (/library, /moderation, /ai, /buildlab)
 // will be mounted here as they are implemented.
 
 app.use(errorHandler);
