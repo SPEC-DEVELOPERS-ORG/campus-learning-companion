@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { env } from '../src/config/env.js';
 import { AppError } from '../src/shared/errors/AppError.js';
 import { aiService } from '../src/modules/ai/ai.service.js';
+import { NEXORA_SYSTEM_PROMPT } from '../src/modules/ai/ai.knowledge.js';
 import { MOCK_ANSWER } from '../src/modules/ai/providers/mock.provider.js';
 import { NVIDIA_MAX_TOKENS, generateAnswer } from '../src/modules/ai/providers/nvidia.provider.js';
 
@@ -89,7 +90,10 @@ test('nvidia provider sends the documented request and extracts the answer', asy
     const body = JSON.parse(capturedOptions.body);
     assert.deepEqual(body, {
       model: TEST_MODEL,
-      messages: [{ role: 'user', content: TEST_QUESTION }],
+      messages: [
+        { role: 'system', content: NEXORA_SYSTEM_PROMPT },
+        { role: 'user', content: TEST_QUESTION },
+      ],
       temperature: 1,
       top_p: 0.95,
       max_tokens: NVIDIA_MAX_TOKENS,

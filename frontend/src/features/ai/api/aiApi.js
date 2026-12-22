@@ -27,3 +27,20 @@ export async function askAi(question, { signal } = {}) {
 
   return { answer: answer.trim() };
 }
+
+/**
+ * Calls the canonical backend SSE streaming endpoint.
+ *
+ * @param {string} question
+ * @param {{ signal?: AbortSignal, onEvent?: (event: object) => void }} options
+ * @returns {Promise<object>} the final stream result from apiClient.stream
+ */
+export async function askAiStream(question, { signal, onEvent } = {}) {
+  const validation = validateQuestion(question);
+
+  if (!validation.valid) {
+    throw new ApiError(validation.message, { code: 'VALIDATION_ERROR', status: 400 });
+  }
+
+  return apiClient.stream('/ai/ask/stream', { question: validation.value }, { signal, onEvent });
+}

@@ -1,16 +1,217 @@
 import { Fragment } from 'react';
 
-const INLINE_TOKEN = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_)/g;
+const FORBIDDEN_URL_CHAR = /[\p{Cc}\p{Cf}]/u;
+const REGEX_INLINE_TOKEN = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_)/y;
 
-function renderInline(text, keyPrefix) {
-  const parts = String(text).split(INLINE_TOKEN);
+function hasForbiddenUrlChar(char) {
+  return /\s/u.test(char) || FORBIDDEN_URL_CHAR.test(char);
+}
 
-  return parts.map((part, index) => {
-    if (!part) {
-      return null;
+/**
+ * Finds a complete inline link starting at `[`. Labels may contain nested
+ * bracket groups, but those groups are rendered as plain text inside the
+ * label. Destinations must use balanced parentheses so a partial anchor can
+ * never be created from ambiguous Markdown.
+ */
+function findInlineLink(text, startIndex) {
+  let label = '';
+  let labelDepth = 1;
+  let sawNestedBracket = false;
+  let i = startIndex + 1;
+
+  for (; i < text.length; i += 1) {
+    const char = text[i];
+
+    if (char === '\n') {
+      return sawNestedBracket ? { failureEnd: i } : null;
     }
 
+    if (char === '\\' && text[i + 1] === ']') {
+      label += ']';
+      i += 1;
+      continue;
+    }
+
+    if (char === '[') {
+      labelDepth += 1;
+      sawNestedBracket = true;
+      label += char;
+      continue;
+    }
+
+    if (char === ']') {
+      labelDepth -= 1;
+      if (labelDepth === 0) {
+        break;
+      }
+      label += char;
+      continue;
+    }
+
+    label += char;
+  }
+
+  if (i >= text.length) {
+    return sawNestedBracket ? { failureEnd: text.length } : null;
+  }
+  if (!label || text[i + 1] !== '(') {
+    return sawNestedBracket ? { failureEnd: Math.min(i + 2, text.length) } : null;
+  }
+
+  let destinationDepth = 1;
+  let destination = '';
+  let j = i + 2;
+
+  for (; j < text.length; j += 1) {
+    const char = text[j];
+
+    if (hasForbiddenUrlChar(char)) {
+      return { failureEnd: j + 1 };
+    }
+    if (char === '(') {
+      destinationDepth += 1;
+      destination += char;
+      continue;
+    }
+    if (char === ')') {
+      destinationDepth -= 1;
+      if (destinationDepth === 0) {
+        break;
+      }
+      destination += char;
+      continue;
+    }
+    destination += char;
+  }
+
+  if (j >= text.length) {
+    return { failureEnd: text.length };
+  }
+
+  return {
+    raw: text.slice(startIndex, j + 1),
+    label,
+    destination,
+    nextIndex: j + 1,
+  };
+}
+
+function tokenizeInline(text, allowLinks) {
+  const tokens = [];
+  let plainStart = 0;
+  let i = 0;
+
+  while (i < text.length) {
+    if (allowLinks && text[i] === '[') {
+      const candidate = findInlineLink(text, i);
+
+      if (candidate?.raw) {
+        // Image syntax is intentionally unsupported, so keep the complete
+        // expression as literal text instead of turning it into a link.
+        if (i > 0 && text[i - 1] === '!') {
+          tokens.push({ value: text.slice(plainStart, candidate.nextIndex), link: null });
+        } else {
+          if (plainStart < i) {
+            tokens.push({ value: text.slice(plainStart, i), link: null });
+          }
+          tokens.push({ value: candidate.raw, link: candidate });
+        }
+        i = candidate.nextIndex;
+        plainStart = i;
+        continue;
+      }
+
+      if (candidate?.failureEnd && candidate.failureEnd > i) {
+        i = candidate.failureEnd;
+        continue;
+      }
+    }
+
+    REGEX_INLINE_TOKEN.lastIndex = i;
+    const match = REGEX_INLINE_TOKEN.exec(text);
+
+    if (match) {
+      if (plainStart < i) {
+        tokens.push({ value: text.slice(plainStart, i), link: null });
+      }
+      tokens.push({ value: match[0], link: null });
+      i += match[0].length;
+      plainStart = i;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (plainStart < text.length) {
+    tokens.push({ value: text.slice(plainStart), link: null });
+  }
+
+  return tokens;
+}
+
+/**
+ * Validates a Markdown link destination before it is used as an href. Only
+ * absolute, credential-free HTTP(S) URLs are accepted. Returning null makes
+ * unsafe or malformed links easy to render as literal text instead.
+ */
+export function sanitizeMarkdownLinkHref(rawHref) {
+  if (typeof rawHref !== 'string') {
+    return null;
+  }
+
+  if (rawHref !== rawHref.trim() || FORBIDDEN_URL_CHAR.test(rawHref) || /\s/u.test(rawHref)) {
+    return null;
+  }
+
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(rawHref);
+  if (!schemeMatch) {
+    return null;
+  }
+
+  const scheme = schemeMatch[1].toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https') {
+    return null;
+  }
+
+  let url;
+  try {
+    url = new URL(rawHref);
+  } catch {
+    return null;
+  }
+
+  if (
+    (url.protocol !== 'http:' && url.protocol !== 'https:') ||
+    !url.hostname ||
+    url.username ||
+    url.password
+  ) {
+    return null;
+  }
+
+  return url.href;
+}
+
+function renderInline(text, keyPrefix, { allowLinks = true } = {}) {
+  return tokenizeInline(String(text), allowLinks).map((token, index) => {
     const key = `${keyPrefix}-${index}`;
+
+    if (token.link) {
+      const href = sanitizeMarkdownLinkHref(token.link.destination);
+
+      if (href) {
+        return (
+          <a key={key} href={href} target="_blank" rel="noopener noreferrer">
+            {renderInline(token.link.label, `${key}-label`, { allowLinks: false })}
+          </a>
+        );
+      }
+
+      return <Fragment key={key}>{token.value}</Fragment>;
+    }
+
+    const part = token.value;
 
     if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) {
       return <code key={key}>{part.slice(1, -1)}</code>;
@@ -21,14 +222,14 @@ function renderInline(text, keyPrefix) {
       ((part.startsWith('**') && part.endsWith('**')) ||
         (part.startsWith('__') && part.endsWith('__')))
     ) {
-      return <strong key={key}>{renderInline(part.slice(2, -2), key)}</strong>;
+      return <strong key={key}>{renderInline(part.slice(2, -2), key, { allowLinks })}</strong>;
     }
 
     if (
       part.length > 2 &&
       ((part.startsWith('*') && part.endsWith('*')) || (part.startsWith('_') && part.endsWith('_')))
     ) {
-      return <em key={key}>{renderInline(part.slice(1, -1), key)}</em>;
+      return <em key={key}>{renderInline(part.slice(1, -1), key, { allowLinks })}</em>;
     }
 
     return <Fragment key={key}>{part}</Fragment>;
@@ -37,7 +238,7 @@ function renderInline(text, keyPrefix) {
 
 function isBlockStart(line) {
   return (
-    /^```/.test(line) ||
+    /^`{3,}[^`]*$/.test(line) ||
     /^#{1,6}\s+/.test(line) ||
     /^\s*[-*+]\s+/.test(line) ||
     /^\s*\d+[.)]\s+/.test(line) ||
@@ -46,10 +247,14 @@ function isBlockStart(line) {
   );
 }
 
+function findClosingBacktick(text, startIndex) {
+  return text.indexOf('`', startIndex + 1);
+}
+
 /**
  * Splits a table row on unescaped pipes while honoring escaped pipes (`\|`)
- * and single-backtick inline code spans. Multi-backtick code spans are not
- * fully supported; this renderer implements a safe subset of GFM, not all of it.
+ * and single-backtick inline code spans. Unmatched backticks are preserved as
+ * literal text so they do not hide subsequent table delimiters.
  */
 function splitTableCells(line) {
   const trimmed = line.trim();
@@ -68,7 +273,11 @@ function splitTableCells(line) {
     }
 
     if (char === '`') {
-      inCode = !inCode;
+      if (inCode) {
+        inCode = false;
+      } else if (findClosingBacktick(trimmed, i) !== -1) {
+        inCode = true;
+      }
       current += char;
       continue;
     }
@@ -111,7 +320,11 @@ function hasTableDelimiter(line) {
       continue;
     }
     if (char === '`') {
-      inCode = !inCode;
+      if (inCode) {
+        inCode = false;
+      } else if (findClosingBacktick(line, i) !== -1) {
+        inCode = true;
+      }
       continue;
     }
     if (char === '|' && !inCode) {
@@ -243,14 +456,17 @@ export function MarkdownContent({ content }) {
       continue;
     }
 
-    const fenceMatch = line.match(/^```\s*([^\s`]*)?\s*$/);
+    const fenceMatch = line.match(/^(`{3,})([^\r\n`]*)$/);
 
     if (fenceMatch) {
-      const language = fenceMatch[1];
+      const openFence = fenceMatch[1];
+      const infoString = fenceMatch[2].trim();
+      const language = infoString ? infoString.split(/\s+/)[0] : '';
+      const closingFencePattern = new RegExp(`^\`{${openFence.length},}[ \\t]*$`);
       const codeLines = [];
       index += 1;
 
-      while (index < lines.length && !/^```/.test(lines[index])) {
+      while (index < lines.length && !closingFencePattern.test(lines[index])) {
         codeLines.push(lines[index]);
         index += 1;
       }
@@ -361,7 +577,12 @@ export function MarkdownContent({ content }) {
 
     const paragraphLines = [];
 
-    while (index < lines.length && lines[index].trim() && !isBlockStart(lines[index])) {
+    while (
+      index < lines.length &&
+      lines[index].trim() &&
+      !isBlockStart(lines[index]) &&
+      !isTableStart(lines, index)
+    ) {
       paragraphLines.push(lines[index]);
       index += 1;
     }

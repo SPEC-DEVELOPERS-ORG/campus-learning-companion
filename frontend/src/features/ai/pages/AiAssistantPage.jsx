@@ -11,11 +11,14 @@ export function AiAssistantPage() {
   const {
     messages,
     isLoading,
+    isStreaming,
+    isStopping,
     error,
     validationError,
     submitQuestion,
     retry,
     newChat,
+    stopGenerating,
     clearValidationError,
   } = useAiAssistant();
   const [draft, setDraft] = useState('');
@@ -97,7 +100,7 @@ export function AiAssistantPage() {
                 {messages.map((message) => (
                   <ConversationMessage key={message.id} message={message} />
                 ))}
-                {isLoading ? <TypingIndicator /> : null}
+                {isLoading && !isStreaming && !isStopping ? <TypingIndicator /> : null}
               </ul>
 
               {error && !isLoading ? (
@@ -114,7 +117,9 @@ export function AiAssistantPage() {
             value={draft}
             onChange={handleDraftChange}
             onSubmit={handleSubmit}
+            onStop={stopGenerating}
             isLoading={isLoading}
+            isStopping={isStopping}
             validationError={validationError}
           />
         </div>

@@ -44,6 +44,53 @@ export async function ask({ question, requestId } = {}) {
   }
 }
 
+/**
+ * Provider-independent streaming orchestration. Yields incremental answer
+ * text without exposing provider-specific details. The V1 ask() behavior is
+ * unchanged.
+ *
+ * @param {{ question: string, requestId?: string, signal?: AbortSignal }} options
+ * @returns {AsyncGenerator<string>}
+ */
+export async function* askStream({ question, requestId, signal } = {}) {
+  let providerName = env.aiProvider;
+
+  try {
+    const provider = resolveAiProvider();
+    providerName = provider.name || providerName;
+
+    if (typeof provider.generateAnswerStream !== 'function') {
+      throw new Error('AI provider does not support streaming.');
+    }
+
+    let receivedContent = false;
+    for await (const chunk of provider.generateAnswerStream({ question, signal })) {
+      if (typeof chunk === 'string' && chunk.length > 0) {
+        receivedContent = true;
+        yield chunk;
+      }
+    }
+
+    if (!receivedContent) {
+      throw new Error('AI provider returned an empty stream.');
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw error;
+    }
+
+    logger.warn('AI provider streaming request failed', {
+      requestId,
+      provider: providerName,
+      model: env.aiModel,
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    });
+
+    throw createProviderError();
+  }
+}
+
 export const aiService = {
   ask,
+  askStream,
 };

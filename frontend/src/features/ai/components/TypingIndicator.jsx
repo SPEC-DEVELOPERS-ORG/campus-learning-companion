@@ -7,7 +7,7 @@ export function TypingIndicator() {
         <span className="ai-message__avatar" aria-hidden="true">
           <SparkleIcon className="ai-icon ai-icon--small" />
         </span>
-        <span className="ai-message__sender">AI Assistant</span>
+        <span className="ai-message__sender">Nexora</span>
       </div>
 
       <div className="ai-typing__row">

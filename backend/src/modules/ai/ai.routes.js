@@ -28,4 +28,7 @@ const router = Router();
 // AI Assistant JSON endpoint
 router.post('/ask', aiEnvironmentGuard, aiController.ask);
 
+// AI Assistant SSE streaming endpoint (V2); same validation and guard rules.
+router.post('/ask/stream', aiEnvironmentGuard, aiController.askStream);
+
 export default router;

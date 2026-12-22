@@ -12,7 +12,7 @@ const providers = new Map([
  * instead of silently falling back to mock mode.
  *
  * @param {string} [providerName]
- * @returns {{ name: string, generateAnswer: (options: { question: string }) => Promise<string> }}
+ * @returns {{ name: string, generateAnswer: (options: { question: string }) => Promise<string>, generateAnswerStream: (options: { question: string, signal?: AbortSignal }) => AsyncGenerator<string> }}
  */
 export function resolveAiProvider(providerName = env.aiProvider) {
   const normalizedName = typeof providerName === 'string' ? providerName.trim().toLowerCase() : '';

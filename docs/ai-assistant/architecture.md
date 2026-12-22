@@ -119,6 +119,7 @@ To return to mock mode, set `AI_PROVIDER=mock` or remove the override, then rest
 Development and trial limitations:
 
 - The AI endpoint remains available only when `NODE_ENV` is `development` or `test`; production requests still return `503 AI_UNAVAILABLE` until real authentication is integrated.
+- **`NODE_ENV` alone does not provide network isolation.** `backend/src/server.js` currently calls `app.listen(env.port, ...)` without a host argument, which listens on all network interfaces (`0.0.0.0` / `::`). In local development on shared or untrusted networks, protect port `5000` with a host firewall or restrict binding to loopback (`127.0.0.1`) rather than assuming `NODE_ENV=development` limits access to your machine. Hosting environments such as Render still require binding to all interfaces in production.
 - When `AI_PROVIDER=nvidia`, a missing `AI_API_KEY` fails safely before any network request and never falls back to `mock`.
 - The NVIDIA API Catalog free/trial endpoint is intended for prototyping, testing, and evaluation, not production. NVIDIA's trial terms permit logging and use of content to improve its services, and prohibit sensitive or personal data. Do not send real student personal information, confidential campus documents, or other sensitive data to the trial endpoint. Production use requires a paid NVIDIA offering and institutional privacy review.
 

@@ -2,7 +2,15 @@ import { useEffect, useRef } from 'react';
 import { MAX_QUESTION_LENGTH, VALIDATION_MESSAGES } from '../validation.js';
 import { AlertCircleIcon, SendIcon } from './Icons.jsx';
 
-export function QuestionComposer({ value, onChange, onSubmit, isLoading, validationError }) {
+export function QuestionComposer({
+  value,
+  onChange,
+  onSubmit,
+  onStop,
+  isLoading,
+  isStopping = false,
+  validationError,
+}) {
   const textareaRef = useRef(null);
   const trimmedLength = value.trim().length;
   const isOverLimit = trimmedLength > MAX_QUESTION_LENGTH;
@@ -10,6 +18,7 @@ export function QuestionComposer({ value, onChange, onSubmit, isLoading, validat
   const feedbackMessage = validationError || lengthError;
   const showCounter = trimmedLength > 3500 || isOverLimit;
   const canSend = !isLoading && trimmedLength > 0 && !isOverLimit;
+  const showStop = isLoading && typeof onStop === 'function';
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -48,7 +57,7 @@ export function QuestionComposer({ value, onChange, onSubmit, isLoading, validat
   return (
     <form className="ai-composer" onSubmit={handleSubmit} noValidate>
       <label htmlFor="ai-question-input" className="sr-only">
-        Ask the AI Assistant a question
+        Ask Nexora a question
       </label>
 
       <div className={`ai-composer__box ${feedbackMessage ? 'ai-composer__box--invalid' : ''}`}>
@@ -68,20 +77,40 @@ export function QuestionComposer({ value, onChange, onSubmit, isLoading, validat
           aria-describedby={describedBy}
         />
 
-        <button
-          type="submit"
-          className="ai-send-button"
-          disabled={!canSend}
-          aria-label={isLoading ? 'Generating response' : 'Send question'}
-          title={isLoading ? 'Generating response' : 'Send question'}
-        >
-          {isLoading ? (
-            <span className="ai-spinner" aria-hidden="true" />
-          ) : (
-            <SendIcon className="ai-icon" />
-          )}
-          <span className="ai-send-button__label">Send</span>
-        </button>
+        {showStop ? (
+          <button
+            type="button"
+            className="ai-send-button ai-stop-button"
+            onClick={onStop}
+            disabled={isStopping}
+            aria-label={isStopping ? 'Stopping response' : 'Stop generating response'}
+            title={isStopping ? 'Stopping response' : 'Stop generating response'}
+          >
+            {isStopping ? (
+              <span className="ai-spinner" aria-hidden="true" />
+            ) : (
+              <span className="ai-icon ai-stop-icon" aria-hidden="true" />
+            )}
+            <span className="ai-stop-button__label">
+              {isStopping ? 'Stopping...' : 'Stop Generating'}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="ai-send-button"
+            disabled={!canSend}
+            aria-label={isLoading ? 'Generating response' : 'Send question'}
+            title={isLoading ? 'Generating response' : 'Send question'}
+          >
+            {isLoading ? (
+              <span className="ai-spinner" aria-hidden="true" />
+            ) : (
+              <SendIcon className="ai-icon" />
+            )}
+            <span className="ai-send-button__label">Send</span>
+          </button>
+        )}
       </div>
 
       <div className="ai-composer__meta">

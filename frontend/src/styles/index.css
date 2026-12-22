@@ -614,6 +614,23 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.ai-markdown a {
+  color: var(--color-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+.ai-markdown a:hover {
+  color: var(--color-primary-deep);
+}
+
+.ai-markdown a:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 .ai-code-block {
   margin: 0 0 12px;
   padding: 12px 14px;
@@ -898,6 +915,32 @@ button:disabled {
 .ai-send-button:disabled {
   background: var(--color-blue-100);
   color: var(--color-primary-deep);
+}
+
+.ai-stop-button {
+  border: 1px solid var(--color-ai-border);
+  background: var(--color-white);
+  color: var(--color-primary-deep);
+}
+
+.ai-stop-button:hover:not(:disabled) {
+  background: var(--color-blue-100);
+}
+
+.ai-stop-button:disabled {
+  background: var(--color-white);
+  color: var(--color-text-secondary);
+}
+
+.ai-stop-button__label {
+  white-space: nowrap;
+}
+
+.ai-stop-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: currentColor;
 }
 
 .ai-spinner {

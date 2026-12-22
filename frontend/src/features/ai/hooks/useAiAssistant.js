@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { askAssistant } from '../api/aiService.js';
+import { askAssistantStream } from '../api/aiService.js';
 import { validateQuestion } from '../validation.js';
 
 function getSafeErrorMessage(error) {
@@ -26,12 +26,15 @@ function getSafeErrorMessage(error) {
 export function useAiAssistant() {
   const [messages, setMessages] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [error, setError] = useState(null);
   const [validationError, setValidationError] = useState('');
 
   const requestInFlightRef = useRef(false);
   const activeRequestIdRef = useRef(0);
   const abortControllerRef = useRef(null);
+  const stopRequestedRef = useRef(false);
   const messageCounterRef = useRef(0);
 
   const createMessage = useCallback((role, content) => {
@@ -52,24 +55,117 @@ export function useAiAssistant() {
       const controller = new AbortController();
       abortControllerRef.current = controller;
       requestInFlightRef.current = true;
+      stopRequestedRef.current = false;
       setIsLoading(true);
+      setIsStreaming(false);
+      setIsStopping(false);
       setError(null);
 
-      try {
-        const { answer } = await askAssistant(question, { signal: controller.signal });
+      let assistantMessageId = null;
+      let streamErrorCode = null;
 
-        if (activeRequestIdRef.current !== requestId) {
+      const handleStreamEvent = (event) => {
+        if (
+          activeRequestIdRef.current !== requestId ||
+          controller.signal.aborted ||
+          stopRequestedRef.current
+        ) {
           return;
         }
 
-        setMessages((previous) => [...previous, createMessage('assistant', answer)]);
+        if (event?.event === 'error') {
+          streamErrorCode =
+            typeof event?.data?.code === 'string' ? event.data.code : 'AI_PROVIDER_ERROR';
+          return;
+        }
+
+        if (event?.event !== 'token') {
+          return;
+        }
+
+        const text = event?.data?.text;
+        if (typeof text !== 'string' || text.length === 0) {
+          return;
+        }
+
+        if (!assistantMessageId) {
+          const message = createMessage('assistant', text);
+          assistantMessageId = message.id;
+          setIsStreaming(true);
+          setMessages((previous) => [...previous, message]);
+          return;
+        }
+
+        setMessages((previous) =>
+          previous.map((message) =>
+            message.id === assistantMessageId
+              ? { ...message, content: message.content + text }
+              : message
+          )
+        );
+      };
+
+      try {
+        const result = await askAssistantStream(question, {
+          signal: controller.signal,
+          onEvent: handleStreamEvent,
+        });
+
+        if (
+          activeRequestIdRef.current !== requestId ||
+          controller.signal.aborted ||
+          stopRequestedRef.current
+        ) {
+          return;
+        }
+
+        if (result?.terminal === 'error') {
+          const streamError = new Error('The AI service returned an error event.');
+          streamError.isApiError = true;
+          streamError.code = streamErrorCode || 'AI_PROVIDER_ERROR';
+          throw streamError;
+        }
+
+        const streamedAnswer =
+          result && typeof result === 'object' && typeof result.answer === 'string'
+            ? result.answer
+            : '';
+        const finalAnswer = streamedAnswer.trim();
+
+        if (!finalAnswer) {
+          throw new Error('AI provider returned an empty streamed answer.');
+        }
+
+        if (!assistantMessageId) {
+          const message = createMessage('assistant', finalAnswer);
+          assistantMessageId = message.id;
+          setMessages((previous) => [...previous, message]);
+        } else {
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === assistantMessageId ? { ...message, content: finalAnswer } : message
+            )
+          );
+        }
       } catch (requestError) {
         if (activeRequestIdRef.current !== requestId) {
           return;
         }
 
-        if (requestError?.code === 'REQUEST_ABORTED' || requestError?.name === 'AbortError') {
+        if (
+          controller.signal.aborted ||
+          stopRequestedRef.current ||
+          requestError?.code === 'REQUEST_ABORTED' ||
+          requestError?.name === 'AbortError'
+        ) {
           return;
+        }
+
+        if (assistantMessageId) {
+          setMessages((previous) =>
+            previous.filter((message) => message.id !== assistantMessageId)
+          );
+          assistantMessageId = null;
         }
 
         setError({
@@ -80,7 +176,10 @@ export function useAiAssistant() {
         if (activeRequestIdRef.current === requestId) {
           requestInFlightRef.current = false;
           abortControllerRef.current = null;
+          stopRequestedRef.current = false;
           setIsLoading(false);
+          setIsStreaming(false);
+          setIsStopping(false);
         }
       }
     },
@@ -89,7 +188,7 @@ export function useAiAssistant() {
 
   const submitQuestion = useCallback(
     (rawQuestion) => {
-      if (requestInFlightRef.current) {
+      if (requestInFlightRef.current || stopRequestedRef.current) {
         return false;
       }
 
@@ -109,7 +208,7 @@ export function useAiAssistant() {
   );
 
   const retry = useCallback(() => {
-    if (requestInFlightRef.current || !error?.question) {
+    if (requestInFlightRef.current || stopRequestedRef.current || !error?.question) {
       return;
     }
 
@@ -122,10 +221,31 @@ export function useAiAssistant() {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     requestInFlightRef.current = false;
+    stopRequestedRef.current = false;
     setMessages([]);
     setIsLoading(false);
+    setIsStreaming(false);
+    setIsStopping(false);
     setError(null);
     setValidationError('');
+  }, []);
+
+  const stopGenerating = useCallback(() => {
+    const controller = abortControllerRef.current;
+
+    if (
+      !requestInFlightRef.current ||
+      !controller ||
+      stopRequestedRef.current ||
+      controller.signal.aborted
+    ) {
+      return false;
+    }
+
+    stopRequestedRef.current = true;
+    setIsStopping(true);
+    controller.abort();
+    return true;
   }, []);
 
   const clearValidationError = useCallback(() => {
@@ -142,11 +262,14 @@ export function useAiAssistant() {
   return {
     messages,
     isLoading,
+    isStreaming,
+    isStopping,
     error,
     validationError,
     submitQuestion,
     retry,
     newChat,
+    stopGenerating,
     clearValidationError,
   };
 }
