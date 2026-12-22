@@ -30,6 +30,9 @@ export function EditRequestPage({ service = requestService }) {
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const mountedRef = useRef(true);
+  // Synchronized during render so stale saves cannot act after a route change.
+  const currentIdRef = useRef(id);
+  currentIdRef.current = id;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -105,21 +108,24 @@ export function EditRequestPage({ service = requestService }) {
       return;
     }
 
+    const savedId = request.id;
     setSubmitting(true);
     setFormError('');
     try {
       await service.updateRequest(
-        request.id,
+        savedId,
         { title: values.title, description: values.description },
         currentUser,
       );
-      if (!mountedRef.current) return;
-      navigate(`/requests/${request.id}`);
+      if (!mountedRef.current || currentIdRef.current !== savedId) return;
+      navigate(`/requests/${savedId}`);
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && currentIdRef.current === savedId) {
         setFormError(getErrorMessage(err, 'Could not update the request.'));
       }
     } finally {
+      // Keep clearing the pending state so a form re-used for another route is
+      // never left disabled, even if the save belonged to a previous request.
       if (mountedRef.current) setSubmitting(false);
     }
   };

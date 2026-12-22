@@ -29,8 +29,12 @@ function makeRequest(overrides = {}) {
 
 function deferred() {
   let resolve;
-  const promise = new Promise((r) => { resolve = r; });
-  return { promise, resolve };
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function renderEditPage(seed, requestId) {
@@ -192,5 +196,83 @@ describe('EditRequestPage guard', () => {
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(await screen.findByText('Request detail page')).toBeInTheDocument();
     expect(updateRequest).toHaveBeenCalledTimes(2);
+  });
+
+  function renderRouteSwitchHarness(service) {
+    function RouteSwitchButton() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/requests/req_B/edit')}>
+          Switch to B
+        </button>
+      );
+    }
+
+    return render(
+      <MemoryRouter initialEntries={['/requests/req_A/edit']}>
+        <RouteSwitchButton />
+        <Routes>
+          <Route path="/requests/:id/edit" element={<EditRequestPage service={service} />} />
+          <Route path="/requests/:id" element={<div>Request detail page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  }
+
+  function makeRouteSwitchService(saveOutcome) {
+    return {
+      listCourses: async () => ({
+        data: [{ id: 'course_se310', code: 'SE310', title: 'Database Systems' }],
+      }),
+      getRequest: async (id) =>
+        makeRequest({ id, title: id === 'req_A' ? 'Request A title' : 'Request B title' }),
+      updateRequest: vi.fn().mockReturnValue(saveOutcome),
+    };
+  }
+
+  it('does not navigate to request A when its save resolves after switching to request B', async () => {
+    const user = userEvent.setup();
+    const pending = deferred();
+    const service = makeRouteSwitchService(pending.promise);
+
+    renderRouteSwitchHarness(service);
+
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await user.click(screen.getByRole('button', { name: 'Switch to B' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request B title');
+
+    await act(async () => {
+      pending.resolve(makeRequest({ id: 'req_A', title: 'Updated A title' }));
+    });
+
+    expect(screen.queryByText('Request detail page')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Request title/i)).toHaveValue('Request B title');
+    expect(service.updateRequest).toHaveBeenCalledWith(
+      'req_A',
+      expect.any(Object),
+      expect.any(Object),
+    );
+  });
+
+  it('does not show request A error on request B form after switching routes', async () => {
+    const user = userEvent.setup();
+    const pending = deferred();
+    const service = makeRouteSwitchService(pending.promise);
+
+    renderRouteSwitchHarness(service);
+
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request A title');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await user.click(screen.getByRole('button', { name: 'Switch to B' }));
+    expect(await screen.findByLabelText(/Request title/i)).toHaveValue('Request B title');
+
+    await act(async () => {
+      pending.reject(new Error('Error saving request A'));
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Request title/i)).toHaveValue('Request B title');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
   });
 });
