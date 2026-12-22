@@ -69,6 +69,16 @@ function similarView(overrides = {}) {
 }
 
 describe('CreateRequestPage', () => {
+  it('explains that creation uses mock storage while similarity searches reach the backend', () => {
+    renderWithService(makeStubService());
+
+    expect(screen.getByText('Demonstration data')).toBeInTheDocument();
+    const notice = screen.getByText(/temporary in-memory mock storage/i);
+    expect(notice).toBeInTheDocument();
+    expect(notice).toHaveTextContent(/Similarity searches send your title, course, and resource type to the backend/i);
+    expect(notice).not.toHaveTextContent(/Nothing is sent to the backend yet/i);
+  });
+
   it('shows validation errors when submitting an empty form', async () => {
     const user = userEvent.setup();
     renderCreatePage();
