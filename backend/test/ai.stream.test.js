@@ -872,3 +872,26 @@ test('nvidia stream rejects an incomplete trailing UTF-8 sequence at EOF', async
     restoreEnv(savedEnv);
   }
 });
+
+test('nvidia stream parses a long line across many small chunks with mixed line endings', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  const longText = 'segment-'.repeat(600);
+  const payload =
+    `${delta(longText)}\r\n\r\n` +
+    `${delta('after-crlf')}\r\r` +
+    `${delta('after-cr')}\n\n` +
+    'data: [DONE]\n\n';
+  const chunksToSend = splitEvery(payload, 17);
+
+  configureNvidiaEnv();
+  globalThis.fetch = async () => sseResponse(chunksToSend);
+
+  try {
+    const chunks = await collect(generateNvidiaStream({ question: TEST_QUESTION }));
+    assert.deepEqual(chunks, [longText, 'after-crlf', 'after-cr']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});

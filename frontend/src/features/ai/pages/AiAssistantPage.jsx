@@ -7,6 +7,19 @@ import { TypingIndicator } from '../components/TypingIndicator.jsx';
 import { ErrorFeedback } from '../components/ErrorFeedback.jsx';
 import { QuestionComposer } from '../components/QuestionComposer.jsx';
 
+export const SCROLL_BOTTOM_THRESHOLD_PX = 48;
+
+/**
+ * Returns true when the scroll container is at or near the bottom so new
+ * streamed content should keep following the latest message.
+ */
+export function isNearBottom(
+  { scrollTop = 0, scrollHeight = 0, clientHeight = 0 } = {},
+  threshold = SCROLL_BOTTOM_THRESHOLD_PX
+) {
+  return scrollHeight - scrollTop - clientHeight <= threshold;
+}
+
 export function AiAssistantPage() {
   const {
     messages,
@@ -23,9 +36,20 @@ export function AiAssistantPage() {
   } = useAiAssistant();
   const [draft, setDraft] = useState('');
   const bodyRef = useRef(null);
+  const shouldAutoScrollRef = useRef(true);
   const { registerAiActions } = useOutletContext() ?? {};
 
   const isWelcome = messages.length === 0 && !isLoading && !error;
+
+  const handleScroll = useCallback(() => {
+    const body = bodyRef.current;
+
+    if (!body) {
+      return;
+    }
+
+    shouldAutoScrollRef.current = isNearBottom(body);
+  }, []);
 
   useEffect(() => {
     const body = bodyRef.current;
@@ -35,11 +59,14 @@ export function AiAssistantPage() {
     }
 
     if (messages.length === 0 && !isLoading && !error) {
+      shouldAutoScrollRef.current = true;
       body.scrollTop = 0;
       return;
     }
 
-    body.scrollTop = body.scrollHeight;
+    if (shouldAutoScrollRef.current) {
+      body.scrollTop = body.scrollHeight;
+    }
   }, [messages, isLoading, error]);
 
   const handleSubmit = useCallback(
@@ -47,6 +74,7 @@ export function AiAssistantPage() {
       const accepted = submitQuestion(question);
 
       if (accepted) {
+        shouldAutoScrollRef.current = true;
         setDraft('');
       }
     },
@@ -74,6 +102,7 @@ export function AiAssistantPage() {
   );
 
   const handleNewChat = useCallback(() => {
+    shouldAutoScrollRef.current = true;
     newChat();
     setDraft('');
   }, [newChat]);
@@ -90,7 +119,11 @@ export function AiAssistantPage() {
 
   return (
     <div className="ai-page">
-      <div ref={bodyRef} className={`ai-body ${isWelcome ? 'ai-body--welcome' : ''}`}>
+      <div
+        ref={bodyRef}
+        onScroll={handleScroll}
+        className={`ai-body ${isWelcome ? 'ai-body--welcome' : ''}`}
+      >
         <div className="ai-body__inner">
           {isWelcome ? (
             <WelcomeSection onSelectQuestion={handleSelectQuestion} />

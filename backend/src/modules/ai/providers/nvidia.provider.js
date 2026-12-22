@@ -40,6 +40,7 @@ function createAbortError() {
  */
 function createSseFrameParser(onFrame) {
   let buffer = '';
+  let scanIndex = 0;
   let dataLines = [];
 
   function consumeLine(line) {
@@ -72,7 +73,7 @@ function createSseFrameParser(onFrame) {
   function processLines(final) {
     for (;;) {
       let breakIndex = -1;
-      for (let i = 0; i < buffer.length; i += 1) {
+      for (let i = scanIndex; i < buffer.length; i += 1) {
         if (buffer[i] === '\n' || buffer[i] === '\r') {
           breakIndex = i;
           break;
@@ -80,11 +81,13 @@ function createSseFrameParser(onFrame) {
       }
 
       if (breakIndex === -1) {
+        scanIndex = buffer.length;
         return;
       }
 
       // Hold back a trailing CR because it may be the first half of CRLF split across chunks.
       if (!final && buffer[breakIndex] === '\r' && breakIndex === buffer.length - 1) {
+        scanIndex = breakIndex;
         return;
       }
 
@@ -94,6 +97,7 @@ function createSseFrameParser(onFrame) {
         advance += 1;
       }
       buffer = buffer.slice(advance);
+      scanIndex = 0;
       consumeLine(line);
     }
   }
@@ -108,6 +112,7 @@ function createSseFrameParser(onFrame) {
       if (buffer.length > 0) {
         consumeLine(buffer);
         buffer = '';
+        scanIndex = 0;
       }
       if (dataLines.length > 0) {
         const payload = dataLines.join('\n');

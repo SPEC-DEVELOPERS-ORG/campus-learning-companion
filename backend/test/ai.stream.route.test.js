@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import app from '../src/app.js';
 import { env } from '../src/config/env.js';
-import { aiController } from '../src/modules/ai/ai.controller.js';
+import {
+  abortActiveStreams,
+  aiController,
+  createAskStream,
+  getActiveStreamCount,
+} from '../src/modules/ai/ai.controller.js';
 import { MOCK_ANSWER, MOCK_STREAM_CHUNKS } from '../src/modules/ai/providers/mock.provider.js';
 
 let server;
@@ -106,6 +111,10 @@ function createFakeRes({ writeResult = () => true } = {}) {
   res.end = () => {
     res.writableEnded = true;
     res.ended = true;
+  };
+  res.destroy = () => {
+    res.destroyed = true;
+    res.emit('close');
   };
   return res;
 }
@@ -538,4 +547,155 @@ test('normal response completion does not abort the provider signal or emit an e
     env.aiProvider = previousProvider;
     env.aiApiKey = previousApiKey;
   }
+});
+
+test('askStream times out a stalled backpressured write, destroys res, and clears listeners', async () => {
+  const shortDrainHandler = createAskStream({ drainTimeoutMs: 25 });
+  const res = createFakeRes({ writeResult: () => false });
+  const req = { body: { question: 'Explain drain timeout.' }, requestId: 'drain-timeout-test' };
+
+  const startCount = getActiveStreamCount();
+  await shortDrainHandler(req, res, () => {});
+
+  assert.equal(res.writes.length, 1);
+  assert.equal(res.destroyed, true);
+  assert.equal(res.listenerCount('drain'), 0);
+  assert.equal(res.listenerCount('close'), 0);
+  assert.equal(res.listenerCount('error'), 0);
+  assert.equal(getActiveStreamCount(), startCount);
+});
+
+test('askStream aborts upstream and cleans up when res emits error during backpressure', async () => {
+  const previousProvider = env.aiProvider;
+  const previousApiKey = env.aiApiKey;
+  const originalFetch = globalThis.fetch;
+  const encoder = new TextEncoder();
+  let upstreamSignal;
+
+  env.aiProvider = 'nvidia';
+  env.aiApiKey = 'write-error-test-key';
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith(baseUrl)) {
+      return originalFetch(url, options);
+    }
+    upstreamSignal = options.signal;
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"first"}}]}\n\n')
+          );
+        },
+      }),
+      { headers: { 'Content-Type': 'text/event-stream' } }
+    );
+  };
+
+  const res = createFakeRes({ writeResult: (count) => count === 1 });
+  const req = { body: { question: 'Explain write error.' }, requestId: 'write-error-test' };
+  const startCount = getActiveStreamCount();
+
+  try {
+    const pending = aiController.askStream(req, res, () => {});
+    for (let i = 0; i < 20 && res.writes.length < 2; i += 1) {
+      await delay(10);
+    }
+    assert.equal(res.writes.length, 2);
+    assert.equal(res.listenerCount('drain'), 1);
+
+    res.emit('error', new Error('EPIPE'));
+    await pending;
+
+    assert.equal(upstreamSignal?.aborted, true);
+    assert.equal(res.listenerCount('drain'), 0);
+    assert.equal(res.listenerCount('close'), 0);
+    assert.equal(res.listenerCount('error'), 0);
+    assert.equal(getActiveStreamCount(), startCount);
+  } finally {
+    globalThis.fetch = originalFetch;
+    env.aiProvider = previousProvider;
+    env.aiApiKey = previousApiKey;
+  }
+});
+
+test('abortActiveStreams cancels active backpressured SSE streams cleanly', async () => {
+  const previousProvider = env.aiProvider;
+  const previousApiKey = env.aiApiKey;
+  const originalFetch = globalThis.fetch;
+  const encoder = new TextEncoder();
+  let upstreamSignal;
+
+  env.aiProvider = 'nvidia';
+  env.aiApiKey = 'shutdown-abort-test-key';
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith(baseUrl)) {
+      return originalFetch(url, options);
+    }
+    upstreamSignal = options.signal;
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"part"}}]}\n\n')
+          );
+        },
+      }),
+      { headers: { 'Content-Type': 'text/event-stream' } }
+    );
+  };
+
+  const res = createFakeRes({ writeResult: (count) => count === 1 });
+  const req = { body: { question: 'Explain shutdown abort.' }, requestId: 'shutdown-abort-test' };
+  const startCount = getActiveStreamCount();
+
+  try {
+    const pending = aiController.askStream(req, res, () => {});
+    for (let i = 0; i < 20 && res.writes.length < 2; i += 1) {
+      await delay(10);
+    }
+    assert.equal(getActiveStreamCount(), startCount + 1);
+    assert.equal(res.writes.length, 2);
+
+    abortActiveStreams();
+    await pending;
+
+    assert.equal(upstreamSignal?.aborted, true);
+    assert.equal(res.ended, true);
+    assert.equal(res.listenerCount('drain'), 0);
+    assert.equal(res.listenerCount('close'), 0);
+    assert.equal(res.listenerCount('error'), 0);
+    assert.equal(getActiveStreamCount(), startCount);
+  } finally {
+    globalThis.fetch = originalFetch;
+    env.aiProvider = previousProvider;
+    env.aiApiKey = previousApiKey;
+  }
+});
+
+test('askStream rejects immediately when res.write synchronously emits close and returns false', async () => {
+  const shortDrainHandler = createAskStream({ drainTimeoutMs: 10000 });
+  const res = createFakeRes();
+  const originalWrite = res.write;
+  res.write = (frame) => {
+    originalWrite(frame);
+    res.emit('close');
+    return false;
+  };
+  const req = {
+    body: { question: 'Explain synchronous close race.' },
+    requestId: 'sync-close-false-test',
+  };
+
+  const startCount = getActiveStreamCount();
+  const startedAt = Date.now();
+  await shortDrainHandler(req, res, () => {});
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.ok(elapsedMs < 1000, `expected immediate exit, took ${elapsedMs}ms`);
+  assert.equal(res.writes.length, 1);
+  assert.equal(res.destroyed, false);
+  assert.equal(res.listenerCount('drain'), 0);
+  assert.equal(res.listenerCount('close'), 0);
+  assert.equal(res.listenerCount('error'), 0);
+  assert.equal(getActiveStreamCount(), startCount);
 });
