@@ -7,6 +7,7 @@ import { requestIdMiddleware } from './shared/middleware/requestId.middleware.js
 import { errorHandler } from './shared/errors/errorHandler.js';
 import aiRouter from './modules/ai/ai.routes.js';
 import academicRoutes from './modules/academic/academic.routes.js';
+import requestRoutes from './modules/request/request.routes.js';
 
 const app = express();
 
@@ -31,11 +32,15 @@ app.get('/health', (req, res) => {
 // AI Assistant routes (POST /api/v1/ai/ask, POST /api/v1/ai/ask/stream)
 app.use('/api/v1/ai', aiRouter);
 
-// Module 2 (Academic Structure) routes — mounted after /api/v1/ai so its
-// router-level auth/scope middleware does not intercept AI routes.
+// Module 5 (Request Center) routes
+app.use('/api/v1/requests', requestRoutes);
+
+// Module 2 (Academic Structure) routes — mounted after /api/v1/ai and
+// /api/v1/requests so its router-level auth/scope middleware does not
+// intercept those subpath routers.
 app.use('/api/v1', academicRoutes);
 
-// Remaining module routes (/api/v1/auth, /library, /moderation, /requests, /buildlab)
+// Remaining module routes (/api/v1/auth, /library, /moderation, /buildlab)
 // will be mounted here once implemented.
 
 app.use(errorHandler);
