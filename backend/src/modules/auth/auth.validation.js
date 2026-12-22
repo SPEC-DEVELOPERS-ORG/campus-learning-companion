@@ -118,4 +118,10 @@ export const authValidation = {
         message: 'At least one field must be provided for update',
       }),
   }),
+
+  getPublicProfile: z.object({
+    params: z.object({
+      id: objectIdSchema,
+    }),
+  }),
 };

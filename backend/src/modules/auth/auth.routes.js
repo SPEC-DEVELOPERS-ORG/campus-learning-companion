@@ -106,6 +106,7 @@ router.get(
 router.get(
   '/users/:id/profile',
   authMiddleware,
+  validate(authValidation.getPublicProfile),
   authController.getPublicProfile
 );
 
