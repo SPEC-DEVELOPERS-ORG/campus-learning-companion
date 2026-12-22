@@ -139,7 +139,46 @@ const KNOWLEDGE_TOPICS = [
   {
     id: 'courses_to_projects',
     patterns: [
-      /\b(nexora|spec|campus learning companion|this platform|the platform)\b.*\b(connect.*courses?|courses?.*projects?|academic courses?.*practical)\b/i,
+      {
+        test(question) {
+          if (typeof question !== 'string') {
+            return false;
+          }
+          const q = question.toLowerCase();
+          const platformPatterns = [
+            /\bnexora\b/,
+            /\bspec campus learning companion\b/,
+            /\bcampus learning companion\b/,
+            /\bthis platform\b/,
+            /\bthe platform\b/,
+            /\bspec\b/,
+          ];
+          const platformIndex = platformPatterns.reduce((minIndex, pattern) => {
+            const match = pattern.exec(q);
+            if (!match) {
+              return minIndex;
+            }
+            return minIndex === -1 ? match.index : Math.min(minIndex, match.index);
+          }, -1);
+          if (platformIndex === -1) {
+            return false;
+          }
+          const afterPlatform = q.slice(platformIndex);
+          const hasOrdered = (first, second) => {
+            const firstIndex = afterPlatform.indexOf(first);
+            if (firstIndex === -1) {
+              return false;
+            }
+            const secondIndex = afterPlatform.indexOf(second, firstIndex + first.length);
+            return secondIndex !== -1;
+          };
+          return (
+            hasOrdered('connect', 'course') ||
+            hasOrdered('course', 'project') ||
+            hasOrdered('academic course', 'practical')
+          );
+        },
+      },
     ],
     buildAnswer: () =>
       [

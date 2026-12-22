@@ -112,7 +112,7 @@ AI_TIMEOUT_MS=30000
 
 Set `AI_API_KEY` to a key generated from the NVIDIA API Catalog at `https://build.nvidia.com` (for example through the model page's **Generate API Key** flow). Keep the key in `backend/.env` only; it must never appear in `frontend/.env`, a `VITE_` variable, browser code, logs, tests, or Git.
 
-The NVIDIA provider sends `POST <AI_BASE_URL>/chat/completions` with `Authorization: Bearer <AI_API_KEY>`, `Content-Type: application/json`, and `Accept: application/json`. It sends a single `user` message containing the validated question, sets `stream: false`, `max_tokens: 2048`, `temperature: 1`, and `top_p: 0.95`, applies `AI_TIMEOUT_MS` through `AbortController`, and extracts a non-empty `choices[0].message.content`. It does not send `chat_template_kwargs` and does not stream in V1.0.
+The NVIDIA provider sends `POST <AI_BASE_URL>/chat/completions` with `Authorization: Bearer <AI_API_KEY>`, `Content-Type: application/json`, and `Accept: application/json`. It builds `messages` via `buildNexoraMessages(question)`: first the Nexora system prompt (`NEXORA_SYSTEM_PROMPT`), then the validated question as a `user` message. It sets `stream: false`, `max_tokens: 2048`, `temperature: 1`, and `top_p: 0.95`, applies `AI_TIMEOUT_MS` through `AbortController`, and extracts a non-empty `choices[0].message.content`. It does not send `chat_template_kwargs` and does not stream in V1.0.
 
 To return to mock mode, set `AI_PROVIDER=mock` or remove the override, then restart the backend. No API key or network access is required in mock mode.
 

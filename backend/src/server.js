@@ -2,7 +2,7 @@ import app from './app.js';
 import { env } from './config/env.js';
 import { connectDB } from './config/db.js';
 import { logger } from './shared/utils/logger.js';
-import { abortActiveStreams } from './modules/ai/ai.controller.js';
+import { beginShutdown } from './modules/ai/ai.controller.js';
 
 // Bounded grace period for active HTTP requests to finish during shutdown
 // after active SSE streams are aborted.
@@ -24,7 +24,7 @@ async function startServer() {
       isShuttingDown = true;
 
       logger.info('Shutting down backend server...');
-      abortActiveStreams();
+      beginShutdown();
       server.closeIdleConnections?.();
 
       const forceExitTimer = setTimeout(() => {

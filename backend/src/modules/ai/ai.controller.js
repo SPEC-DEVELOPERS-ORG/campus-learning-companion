@@ -11,6 +11,7 @@ const AI_PROVIDER_ERROR_MESSAGE = 'The AI service could not generate an answer. 
 export const SSE_DRAIN_TIMEOUT_MS = 10000;
 
 const activeStreamControllers = new Set();
+let isShuttingDown = false;
 
 /**
  * Aborts all currently active SSE streaming requests (used during graceful
@@ -20,6 +21,15 @@ export function abortActiveStreams() {
   for (const controller of activeStreamControllers) {
     controller.abort();
   }
+}
+
+/**
+ * Marks the AI stream controller as shutting down and aborts active streams.
+ * New stream requests are rejected after this point.
+ */
+export function beginShutdown() {
+  isShuttingDown = true;
+  abortActiveStreams();
 }
 
 /**
@@ -139,6 +149,16 @@ export async function ask(req, res, next) {
  */
 export function createAskStream({ drainTimeoutMs = SSE_DRAIN_TIMEOUT_MS } = {}) {
   return async function askStreamHandler(req, res, next) {
+    if (isShuttingDown) {
+      return next(
+        new AppError(
+          'The AI Assistant is not available in this environment.',
+          503,
+          'AI_UNAVAILABLE'
+        )
+      );
+    }
+
     let question;
     try {
       question = validateAskQuestion(req.body);
@@ -147,7 +167,26 @@ export function createAskStream({ drainTimeoutMs = SSE_DRAIN_TIMEOUT_MS } = {}) 
     }
 
     const controller = new AbortController();
+    if (isShuttingDown) {
+      return next(
+        new AppError(
+          'The AI Assistant is not available in this environment.',
+          503,
+          'AI_UNAVAILABLE'
+        )
+      );
+    }
     activeStreamControllers.add(controller);
+    if (isShuttingDown) {
+      activeStreamControllers.delete(controller);
+      return next(
+        new AppError(
+          'The AI Assistant is not available in this environment.',
+          503,
+          'AI_UNAVAILABLE'
+        )
+      );
+    }
     let finished = false;
     let ended = false;
     let timedOut = false;

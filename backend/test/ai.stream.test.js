@@ -490,6 +490,73 @@ test('aiService.askStream rethrows AbortError without mapping it to a provider e
   }
 });
 
+test('nvidia stream cancels rejected non-OK response body before throwing', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  let cancelCalls = 0;
+
+  configureNvidiaEnv();
+  globalThis.fetch = async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('upstream error body'));
+      },
+      cancel() {
+        cancelCalls += 1;
+      },
+    });
+    return new Response(body, { status: 500, headers: { 'Content-Type': 'text/plain' } });
+  };
+
+  try {
+    await assert.rejects(
+      () => collect(generateNvidiaStream({ question: TEST_QUESTION })),
+      (error) => {
+        assert.equal(error.name, 'NvidiaHttpError');
+        assert.match(error.message, /status 500/);
+        return true;
+      }
+    );
+    assert.equal(cancelCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia stream cancels unexpected 202 pending response body before throwing', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  let cancelCalls = 0;
+
+  configureNvidiaEnv();
+  globalThis.fetch = async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('pending'));
+      },
+      cancel() {
+        cancelCalls += 1;
+      },
+    });
+    return new Response(body, { status: 202, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    await assert.rejects(
+      () => collect(generateNvidiaStream({ question: TEST_QUESTION })),
+      (error) => {
+        assert.equal(error.name, 'NvidiaPendingResponseError');
+        return true;
+      }
+    );
+    assert.equal(cancelCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
 test('nvidia stream processes a final buffered frame without trailing newline', async () => {
   const savedEnv = saveEnv();
   const originalFetch = globalThis.fetch;

@@ -219,6 +219,11 @@ export async function generateAnswer({ question } = {}) {
     }
 
     if (response.status === 202) {
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // Ignore cleanup errors for rejected upstream responses.
+      }
       throw createProviderError(
         'The NVIDIA API returned an unexpected pending response.',
         'NvidiaPendingResponseError'
@@ -226,6 +231,11 @@ export async function generateAnswer({ question } = {}) {
     }
 
     if (!response.ok) {
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // Ignore cleanup errors for rejected upstream responses.
+      }
       throw createProviderError(
         `The NVIDIA API request failed with status ${response.status}.`,
         'NvidiaHttpError'
@@ -332,6 +342,11 @@ export async function* generateAnswerStream({ question, signal } = {}) {
     ]);
 
     if (response.status === 202) {
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // Ignore cleanup errors for rejected upstream responses.
+      }
       throw createProviderError(
         'The NVIDIA API returned an unexpected pending response.',
         'NvidiaPendingResponseError'
@@ -339,6 +354,11 @@ export async function* generateAnswerStream({ question, signal } = {}) {
     }
 
     if (!response.ok) {
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // Ignore cleanup errors for rejected upstream responses.
+      }
       throw createProviderError(
         `The NVIDIA API request failed with status ${response.status}.`,
         'NvidiaHttpError'

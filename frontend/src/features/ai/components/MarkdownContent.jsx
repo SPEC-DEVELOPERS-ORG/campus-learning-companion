@@ -567,7 +567,7 @@ export function MarkdownContent({ content }) {
       }
 
       blocks.push(
-        <ol key={blockKey} start={start > 1 ? start : undefined}>
+        <ol key={blockKey} start={start === 1 ? undefined : start}>
           {items.map((item, itemIndex) => (
             <li key={itemIndex}>{renderInline(item, `${blockKey}-${itemIndex}`)}</li>
           ))}

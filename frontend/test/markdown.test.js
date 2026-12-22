@@ -51,6 +51,13 @@ test('lists and blockquotes are preserved', () => {
   assert.match(html, /<blockquote><p>quoted one<\/p><p>quoted two<\/p><\/blockquote>/);
 });
 
+test('ordered lists preserve a non-1 start value including 0', () => {
+  const html = render('0. Zero\n1. One\n2. Two');
+
+  assert.match(html, /<ol start="0">/);
+  assert.match(html, /<li>Zero<\/li><li>One<\/li><li>Two<\/li>/);
+});
+
 test('horizontal rules are preserved', () => {
   const html = render('above\n\n---\n\nbelow');
 
