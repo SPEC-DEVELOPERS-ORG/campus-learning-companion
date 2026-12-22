@@ -1,5 +1,6 @@
 #!/bin/bash
 set -e
+set -o pipefail
 
 export NODE_ENV=test
 export MONGODB_URI=mongodb://localhost:27017/campus-learning-test

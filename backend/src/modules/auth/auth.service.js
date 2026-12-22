@@ -343,6 +343,13 @@ export async function refresh(token) {
 
   // Verify token belongs to correct user and university
   const user = tokenDoc.userId;
+
+  // Handle case where user no longer exists (deleted account)
+  if (!user) {
+    await RefreshToken.revokeFamily(tokenDoc.family);
+    throw new AppError('User account no longer exists', HTTP_STATUS.UNAUTHORIZED, 'USER_NOT_FOUND');
+  }
+
   if (user._id.toString() !== userId || user.universityId.toString() !== universityId) {
     await RefreshToken.revokeFamily(tokenDoc.family);
     throw new AppError('Token user mismatch', HTTP_STATUS.UNAUTHORIZED, 'TOKEN_USER_MISMATCH');

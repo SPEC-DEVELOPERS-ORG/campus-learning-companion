@@ -71,6 +71,7 @@ let testUniversityId;
     await test7_Login_ThrowsError_WithInvalidPassword();
     await test8_Refresh_RotatesToken_WithValidRefreshToken();
     await test9_Refresh_RevokesFamily_OnTokenReuse();
+    await test9b_Refresh_HandlesDeletedUser();
     await test10_Logout_RevokesToken();
     await test11_ForgotPassword_GeneratesResetToken();
     await test11b_ForgotPassword_ReturnsGenericSuccessForNonExistentUser();
@@ -420,6 +421,50 @@ let testUniversityId;
 
       // Cleanup
       await User.deleteMany({ email: 'test9@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test9b_Refresh_HandlesDeletedUser() {
+    await runTest('Test 9b: Refresh handles deleted user account', async () => {
+      await User.deleteMany({ email: 'test9b@university.edu' });
+      await RefreshToken.deleteMany({});
+
+      // Register, verify, and login
+      const { verificationToken } = await authService.register({
+        email: 'test9b@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      const loginResult = await authService.login({
+        email: 'test9b@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      const refreshToken = loginResult.refreshToken;
+      const refreshPayload = jwt.verify(refreshToken, env.jwtRefreshSecret);
+
+      // Delete the user account (simulating account deletion)
+      await User.deleteMany({ email: 'test9b@university.edu' });
+
+      // Attempt to refresh with deleted user (should revoke family and fail)
+      try {
+        await authService.refresh(refreshToken);
+        throw new Error('Should have thrown USER_NOT_FOUND error');
+      } catch (err) {
+        if (err.code !== 'USER_NOT_FOUND') throw err;
+        if (err.message !== 'User account no longer exists') throw err;
+      }
+
+      // Assert token family was revoked
+      const tokenDoc = await RefreshToken.findOne({ tokenId: refreshPayload.jti });
+      if (!tokenDoc) throw new Error('Token should still exist in database');
+      if (!tokenDoc.isRevoked) throw new Error('Token should be revoked after deleted user detected');
+
+      // Cleanup
       await RefreshToken.deleteMany({});
     });
   }
