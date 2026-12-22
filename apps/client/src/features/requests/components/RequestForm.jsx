@@ -49,6 +49,7 @@ export function RequestForm({
           placeholder="What exactly do you need? Mention the topic, semester or edition if it helps."
           aria-invalid={Boolean(errors.description)}
           aria-describedby={errors.description ? 'request-description-error' : 'request-description-hint'}
+          required
           disabled={submitting}
         />
         <p id="request-description-hint" className="field-hint">
@@ -75,6 +76,7 @@ export function RequestForm({
               onChange={(event) => onChange('courseId', event.target.value)}
               aria-invalid={Boolean(errors.courseId)}
               aria-describedby={errors.courseId ? 'request-course-error' : undefined}
+              required
               disabled={submitting}
             >
               <option value="">Select a course…</option>
@@ -103,6 +105,7 @@ export function RequestForm({
               onChange={(event) => onChange('wantedType', event.target.value)}
               aria-invalid={Boolean(errors.wantedType)}
               aria-describedby={errors.wantedType ? 'request-wanted-type-error' : undefined}
+              required
               disabled={submitting}
             >
               <option value="">Select a resource type…</option>
