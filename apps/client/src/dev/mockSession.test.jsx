@@ -118,6 +118,6 @@ describe('dev mock session', () => {
     expect(locations.at(-1).pathname).toBe('/');
     expect(locations.at(-1).search).toBe('?courseId=course_se310');
     expect(locations.at(-1).hash).toBe('#section');
-    expect(await screen.findByRole('heading', { name: 'Student Resource Hub' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Your Campus. Connected.' })).toBeInTheDocument();
   });
 });
