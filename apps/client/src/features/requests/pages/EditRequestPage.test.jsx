@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -133,5 +134,63 @@ describe('EditRequestPage guard', () => {
     // Should remain on the other page; no redirect to the detail page.
     expect(screen.getByText('Other page')).toBeInTheDocument();
     expect(screen.queryByText('Request detail page')).not.toBeInTheDocument();
+  });
+
+  it('redirects on successful save in StrictMode', async () => {
+    const user = userEvent.setup();
+    const service = createRequestService({ seed: [makeRequest()], latencyMs: 0 });
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/requests/req_test_1/edit']}>
+          <Routes>
+            <Route path="/requests/:id/edit" element={<EditRequestPage service={service} />} />
+            <Route path="/requests/:id" element={<div>Request detail page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    const title = await screen.findByLabelText(/Request title/i);
+    await user.clear(title);
+    await user.type(title, 'Updated database notes');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    expect(await screen.findByText('Request detail page')).toBeInTheDocument();
+  });
+
+  it('shows errors and allows retrying in StrictMode', async () => {
+    const user = userEvent.setup();
+    const updateRequest = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Server unavailable'))
+      .mockResolvedValueOnce(makeRequest({ title: 'Updated database notes' }));
+    const service = {
+      listCourses: async () => ({ data: [{ id: 'course_se310', code: 'SE310', title: 'Database Systems' }] }),
+      getRequest: async () => makeRequest(),
+      updateRequest,
+    };
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/requests/req_test_1/edit']}>
+          <Routes>
+            <Route path="/requests/:id/edit" element={<EditRequestPage service={service} />} />
+            <Route path="/requests/:id" element={<div>Request detail page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    const title = await screen.findByLabelText(/Request title/i);
+    await user.clear(title);
+    await user.type(title, 'Updated database notes');
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Server unavailable');
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('Request detail page')).toBeInTheDocument();
+    expect(updateRequest).toHaveBeenCalledTimes(2);
   });
 });

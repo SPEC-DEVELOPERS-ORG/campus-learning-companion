@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -244,5 +245,70 @@ describe('CreateRequestPage', () => {
     // Should remain on the other page; no redirect to the detail page.
     expect(screen.getByText('Other page')).toBeInTheDocument();
     expect(screen.queryByText('Request detail page')).not.toBeInTheDocument();
+  });
+
+  it('navigates on success in StrictMode', async () => {
+    const user = userEvent.setup();
+    const service = makeStubService({
+      createRequest: vi.fn().mockResolvedValue({ id: 'req_new' }),
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/requests/create']}>
+          <Routes>
+            <Route path="/requests/create" element={<CreateRequestPage service={service} />} />
+            <Route path="/requests/:id" element={<div>Request detail page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    await user.type(screen.getByLabelText(/Request title/i), 'Need database notes');
+    await user.type(
+      screen.getByLabelText(/Description/i),
+      'Chapter summaries for normalization would help a lot.',
+    );
+    await user.selectOptions(await screen.findByLabelText(/Course/i), 'course_se310');
+    await user.selectOptions(screen.getByLabelText(/Wanted resource type/i), 'notes');
+    await user.click(screen.getByRole('button', { name: 'Create request' }));
+
+    expect(await screen.findByText('Request detail page')).toBeInTheDocument();
+  });
+
+  it('shows errors and allows retrying in StrictMode', async () => {
+    const user = userEvent.setup();
+    const service = makeStubService({
+      createRequest: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('Server unavailable'))
+        .mockResolvedValueOnce({ id: 'req_new' }),
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/requests/create']}>
+          <Routes>
+            <Route path="/requests/create" element={<CreateRequestPage service={service} />} />
+            <Route path="/requests/:id" element={<div>Request detail page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    await user.type(screen.getByLabelText(/Request title/i), 'Need database notes');
+    await user.type(
+      screen.getByLabelText(/Description/i),
+      'Chapter summaries for normalization would help a lot.',
+    );
+    await user.selectOptions(await screen.findByLabelText(/Course/i), 'course_se310');
+    await user.selectOptions(screen.getByLabelText(/Wanted resource type/i), 'notes');
+
+    await user.click(screen.getByRole('button', { name: 'Create request' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Server unavailable');
+
+    await user.click(screen.getByRole('button', { name: 'Create request' }));
+    expect(await screen.findByText('Request detail page')).toBeInTheDocument();
+    expect(service.createRequest).toHaveBeenCalledTimes(2);
   });
 });
