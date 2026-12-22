@@ -4,6 +4,7 @@ import './layout.css';
 
 const navItems = [
   { to: '/', label: 'Home', end: true },
+  { to: '/requests', label: 'Requests' },
   { to: '/profile', label: 'Profile' },
 ];
 

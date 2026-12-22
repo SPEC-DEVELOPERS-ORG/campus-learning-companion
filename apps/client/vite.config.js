@@ -15,7 +15,16 @@ export function resolveDevApiTarget(env = {}, processEnv = {}) {
 }
 
 // https://vite.dev/config/
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
+  // Development-only mock auth (`?demo=1`). Only the Vite dev/test server
+  // compiles it in; every build (`vite build`, including non-production modes)
+  // gets `false`. Injected via `import.meta.env.VITE_ENABLE_MOCK_AUTH` because
+  // Vite does not apply custom `define` replacements to client code in dev.
+  const enableDevMockAuth = command === 'serve' && mode !== 'production';
+  // Set before `loadEnv` so the VITE_ prefix is picked up by both this config
+  // and Vite's client env injection.
+  process.env.VITE_ENABLE_MOCK_AUTH = enableDevMockAuth ? 'true' : 'false';
+
   // Load .env files for the current mode from the project root before the
   // proxy target is selected. `loadEnv` does not populate process.env.
   const env = loadEnv(mode, process.cwd(), 'VITE_');

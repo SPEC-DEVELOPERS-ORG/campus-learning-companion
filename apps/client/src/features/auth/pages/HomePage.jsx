@@ -38,7 +38,9 @@ export function HomePage() {
         <article className="info-card">
           <h2 className="info-card-title">Request Center</h2>
           <p className="info-card-text">Request missing materials and support requests from others.</p>
-          <p className="info-card-meta">Coming in a later module.</p>
+          <p className="info-card-meta">
+            Available now — request missing materials and vote on what others need.
+          </p>
         </article>
         <article className="info-card">
           <h2 className="info-card-title">AI Assistant</h2>
