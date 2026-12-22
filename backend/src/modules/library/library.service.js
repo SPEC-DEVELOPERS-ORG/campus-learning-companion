@@ -1224,7 +1224,6 @@ export function createLibraryService(deps = {}) {
      */
     async reconcileLibraryStorage({
       graceWindowMs = DEFAULT_STAGED_GRACE_WINDOW_MS,
-      ambiguousGraceWindowMs = graceWindowMs,
       limit = 50,
       maxOrphans = limit,
       afterId,
@@ -1270,17 +1269,11 @@ export function createLibraryService(deps = {}) {
         }
       }
 
-      const now = Date.now();
       const clearedIds = new Set();
+      let preservedUncertain = 0;
 
       for (const [key, entry] of deferredAmbiguousUploads.entries()) {
-        if (orphansCleared >= effectiveMaxOrphans) {
-          break;
-        }
         if (isUploadActive(entry.gridFsId)) {
-          continue;
-        }
-        if (now - entry.recordedAt < ambiguousGraceWindowMs) {
           continue;
         }
         try {
@@ -1290,11 +1283,15 @@ export function createLibraryService(deps = {}) {
             clearedIds.add(key);
             continue;
           }
-          await storage.deleteFile(entry.gridFsId);
-          deferredAmbiguousUploads.delete(key);
+
+          // Ownership remains unknown: never treat elapsed time or a competing
+          // unique-index winner (which could be rejected later, freeing `(universityId, fileHash)`)
+          // as proof that the delayed write cannot commit. Preserve the binary indefinitely.
+          preservedUncertain += 1;
           clearedIds.add(key);
-          orphansCleared += 1;
         } catch (err) {
+          preservedUncertain += 1;
+          clearedIds.add(key);
           logger.warn('Skipping deferred ambiguous upload during reconciliation', {
             gridFsId: key,
             message: formatErrorMessage(err),
@@ -1348,9 +1345,11 @@ export function createLibraryService(deps = {}) {
               continue;
             }
 
-            const deferred = deferredAmbiguousUploads.get(fileKey);
-            if (deferred && Date.now() - deferred.recordedAt < ambiguousGraceWindowMs) {
-              hasErroredInRun = true;
+            if (deferredAmbiguousUploads.has(fileKey)) {
+              preservedUncertain += 1;
+              if (!hasErroredInRun) {
+                safeResumeCursor = fileDoc._id;
+              }
               continue;
             }
 
@@ -1399,6 +1398,7 @@ export function createLibraryService(deps = {}) {
       return {
         tombstonesCleared,
         orphansCleared,
+        preservedUncertain,
         scannedCandidates,
         failedCandidates,
         nextCursor: hasMore ? (hasErroredInRun ? (safeResumeCursor ?? null) : scanCursor) : null,
