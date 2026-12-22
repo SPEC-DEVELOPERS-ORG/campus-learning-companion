@@ -103,6 +103,80 @@ export const authValidation = {
     }),
   }),
 
+  changePassword: z.object({
+    body: z.object({
+      currentPassword: z.string().min(1, 'Current password is required'),
+      newPassword: passwordSchema,
+    }),
+  }),
+
+  startMfaEnrollment: z.object({
+    body: z.object({
+      mfaToken: tokenSchema,
+    }),
+  }),
+
+  confirmMfaEnrollment: z.object({
+    body: z.object({
+      mfaToken: tokenSchema,
+      code: z.string().trim().regex(/^\d{6}$/, 'MFA code must be 6 digits'),
+      deviceInfo: z.string().trim().optional(),
+    }),
+  }),
+
+  verifyMfaLogin: z.object({
+    body: z
+      .object({
+        mfaToken: tokenSchema,
+        code: z.string().trim().regex(/^\d{6}$/, 'MFA code must be 6 digits').optional(),
+        recoveryCode: z.string().trim().min(1, 'Recovery code is required').optional(),
+        deviceInfo: z.string().trim().optional(),
+      })
+      .refine((data) => Boolean(data.code || data.recoveryCode), {
+        message: 'Either code or recoveryCode is required',
+      }),
+  }),
+
+  disableMfa: z.object({
+    body: z
+      .object({
+        password: z.string().min(1, 'Password is required'),
+        code: z.string().trim().regex(/^\d{6}$/, 'MFA code must be 6 digits').optional(),
+        recoveryCode: z.string().trim().min(1, 'Recovery code is required').optional(),
+      })
+      .refine((data) => Boolean(data.code || data.recoveryCode), {
+        message: 'Either code or recoveryCode is required',
+      }),
+  }),
+
+  regenerateMfaRecoveryCodes: z.object({
+    body: z
+      .object({
+        password: z.string().min(1, 'Password is required'),
+        code: z.string().trim().regex(/^\d{6}$/, 'MFA code must be 6 digits').optional(),
+        recoveryCode: z.string().trim().min(1, 'Recovery code is required').optional(),
+      })
+      .refine((data) => Boolean(data.code || data.recoveryCode), {
+        message: 'Either code or recoveryCode is required',
+      }),
+  }),
+
+  requestAccountDeletion: z.object({
+    body: z.object({
+      confirmation: z
+        .string()
+        .trim()
+        .refine((value) => value === 'DELETE_MY_ACCOUNT', {
+          message: 'Confirmation must be DELETE_MY_ACCOUNT',
+        }),
+      reason: z
+        .string()
+        .trim()
+        .max(500, 'Reason cannot exceed 500 characters')
+        .optional(),
+    }),
+  }),
+
   updateProfile: z.object({
     body: z
       .object({

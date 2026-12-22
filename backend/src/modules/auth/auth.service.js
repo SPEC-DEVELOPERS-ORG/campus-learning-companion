@@ -25,58 +25,47 @@
 
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import argon2 from 'argon2';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
+import { RefreshTokenFamily } from './refreshTokenFamily.model.js';
 import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../shared/errors/AppError.js';
 import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
+import { ROLES } from '../../shared/constants/roles.js';
+import {
+  ACTIVITY_ACTIONS,
+  recordActivity,
+} from '../../shared/services/activityLog.service.js';
+import {
+  buildOtpauthUrl,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  verifyTotp,
+} from './totp.js';
+import { decryptMfaSecret, encryptMfaSecret } from './mfa.crypto.js';
+
+const DUMMY_PASSWORD_HASH =
+  '$argon2id$v=19$m=19456,t=2,p=1$jO3W87675zwu+QBnHn53Rg$F/LYlWln5Iw8/+rqmucHTlseJifyZRIYKUKRozhBX8M';
 
 /**
- * Check if email exists and return associated universities.
+ * Return active universities that allow this email address.
  * Used for simplified authentication flow where users don't manually enter universityId.
  *
  * @param {string} email - User email address
- * @returns {Promise<{ exists: boolean, universities: Array<Object> }>}
+ * @returns {Promise<{ universities: Array<Object> }>}
  *
  * SECURITY:
- * - Returns generic response to prevent user enumeration
- * - Only returns universities where email actually has an account
- * - Does not reveal if email exists in database vs just allowed by domain
- *
- * USAGE:
- * Frontend calls this first to determine which universities the user can access.
- * Then uses the returned universityId for registration or login.
+ * - Response depends only on university domain policy, never on account existence
+ * - Prevents user/account enumeration via this endpoint
  */
 export async function checkEmail(email) {
-  // Find all users with this email across all universities
-  const users = await User.find({ email }).select('universityId').lean();
-  
-  if (users.length === 0) {
-    // Email doesn't exist - return universities that allow this email domain
-    const allowedUniversities = await University.findByEmailDomain(email);
-    
-    return {
-      exists: false,
-      universities: allowedUniversities.map(uni => ({
-        id: uni._id.toString(),
-        name: uni.name,
-        shortName: uni.shortName,
-        logo: uni.logo,
-      })),
-    };
-  }
-
-  // Email exists - return only universities where user has accounts
-  const universityIds = [...new Set(users.map(u => u.universityId.toString()))];
-  const universities = await University.find({
-    _id: { $in: universityIds },
-    isActive: true,
-  });
+  const allowedUniversities = await University.findByEmailDomain(email);
 
   return {
-    exists: true,
-    universities: universities.map(uni => ({
+    universities: allowedUniversities.map(uni => ({
       id: uni._id.toString(),
       name: uni.name,
       shortName: uni.shortName,
@@ -115,7 +104,7 @@ export async function register({ email, password, fullName, universityId }) {
 
   // Verify university exists and email is allowed by university policy
   const university = await University.findById(universityId);
-  if (!university) {
+  if (!university || !university.isActive) {
     throw new AppError(
       'University not found',
       HTTP_STATUS.BAD_REQUEST,
@@ -140,12 +129,24 @@ export async function register({ email, password, fullName, universityId }) {
     email,
     password, // Will be hashed by pre-save hook
     fullName,
+    role: ROLES.STUDENT, // Never trust a client-provided role
     universityId,
     emailVerificationToken: tokenHash,
     emailVerificationExpires: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
   });
 
-  await user.save();
+  try {
+    await user.save();
+  } catch (err) {
+    if (err && err.code === 11000) {
+      throw new AppError(
+        'User with this email already exists in this university',
+        HTTP_STATUS.BAD_REQUEST,
+        'USER_ALREADY_EXISTS'
+      );
+    }
+    throw err;
+  }
 
   // Return user and raw token (caller will send via email)
   return {
@@ -237,6 +238,13 @@ export async function login({ email, password, universityId, deviceInfo }) {
   // Find user by email and university
   const user = await User.findOne({ email, universityId }).select('+password');
   if (!user) {
+    // Perform a dummy Argon2 verification so missing accounts are not
+    // distinguishable from wrong passwords by response timing.
+    try {
+      await argon2.verify(DUMMY_PASSWORD_HASH, password);
+    } catch {
+      // Ignore dummy verification errors and return the generic auth error below.
+    }
     throw new AppError('Invalid credentials', HTTP_STATUS.UNAUTHORIZED, 'INVALID_CREDENTIALS');
   }
 
@@ -253,6 +261,23 @@ export async function login({ email, password, universityId, deviceInfo }) {
       HTTP_STATUS.UNAUTHORIZED,
       'EMAIL_NOT_VERIFIED'
     );
+  }
+
+  if (user.role === ROLES.ADMIN) {
+    const purpose = user.mfaEnabled ? 'mfa_login' : 'mfa_enrollment';
+    return {
+      user: {
+        id: user._id,
+        email: user.email,
+        fullName: user.fullName,
+        role: user.role,
+        universityId: user.universityId,
+        emailVerified: user.emailVerified,
+      },
+      mfaRequired: user.mfaEnabled,
+      mfaEnrollmentRequired: !user.mfaEnabled,
+      mfaToken: signMfaToken(user, purpose),
+    };
   }
 
   // Generate token pair (access + refresh)
@@ -286,7 +311,7 @@ export async function login({ email, password, universityId, deviceInfo }) {
  * - Mark old token as revoked, issue new token in same family
  * - New token extends expiry (sliding window)
  */
-export async function refresh(token) {
+export async function refresh(token, activityContext = {}) {
   // Verify JWT signature and extract payload
   let payload;
   try {
@@ -295,7 +320,15 @@ export async function refresh(token) {
     throw new AppError('Invalid or expired refresh token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN');
   }
 
-  const { jti: tokenId, userId, universityId } = payload;
+  const { jti: tokenId, userId, universityId, mfaVerified: claimMfaVerified } = payload;
+  if (!tokenId || !userId || !universityId) {
+    throw new AppError('Invalid or expired refresh token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN');
+  }
+
+  const claimVersion = parseTokenVersionClaim(payload.tkv);
+  if (claimVersion === null) {
+    throw new AppError('Invalid or expired refresh token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN');
+  }
 
   // Atomically claim the refresh token (prevents race conditions)
   // Uses findOneAndUpdate to ensure only one concurrent request can claim the token
@@ -306,53 +339,114 @@ export async function refresh(token) {
       expiresAt: { $gt: new Date() }
     },
     {
-      isRevoked: true,
-      revokedAt: new Date()
+      $set: {
+        isRevoked: true,
+        revokedAt: new Date()
+      }
     },
     {
       new: false // Return the document before update
     }
-  ).populate('userId');
+  );
 
   // If no document found, token was already used, expired, or doesn't exist
   if (!tokenDoc) {
     // Try to find the token to determine the specific error
     const existingToken = await RefreshToken.findOne({ tokenId });
-    
+
     if (!existingToken) {
       throw new AppError('Refresh token not found', HTTP_STATUS.UNAUTHORIZED, 'REFRESH_TOKEN_NOT_FOUND');
     }
-    
+
     if (existingToken.isRevoked) {
       // Token was already used - reuse attack detected
-      await RefreshToken.revokeFamily(existingToken.family);
+      await RefreshToken.revokeFamily(existingToken.family, existingToken.userId);
+      await recordActivity({
+        universityId: payload.universityId,
+        actorId: existingToken.userId,
+        action: ACTIVITY_ACTIONS.TOKEN_REUSE_DETECTED,
+        entityType: 'RefreshTokenFamily',
+        entityId: existingToken.family,
+        metadata: { reason: 'REVOKED_TOKEN_REUSE' },
+        context: activityContext,
+      });
       throw new AppError(
         'Token reuse detected. All tokens in this family have been revoked.',
         HTTP_STATUS.UNAUTHORIZED,
         'TOKEN_REUSE_DETECTED'
       );
     }
-    
+
     if (existingToken.isExpired()) {
       throw new AppError('Refresh token expired', HTTP_STATUS.UNAUTHORIZED, 'REFRESH_TOKEN_EXPIRED');
     }
-    
+
     // Fallback error
     throw new AppError('Refresh token not valid', HTTP_STATUS.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN');
   }
 
-  // Verify token belongs to correct user and university
-  const user = tokenDoc.userId;
+  // Authoritative family check: a revoked (or missing) family invalidates all tokens.
+  const familyActive = await RefreshTokenFamily.isActive(tokenDoc.family);
+  if (!familyActive) {
+    await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
+    await recordActivity({
+      universityId: payload.universityId,
+      actorId: tokenDoc.userId,
+      action: ACTIVITY_ACTIONS.TOKEN_REUSE_DETECTED,
+      entityType: 'RefreshTokenFamily',
+      entityId: tokenDoc.family,
+      metadata: { reason: 'FAMILY_REVOKED' },
+      context: activityContext,
+    });
+    throw new AppError(
+      'Token reuse detected. All tokens in this family have been revoked.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'TOKEN_REUSE_DETECTED'
+    );
+  }
+
+  const user = await User.findById(tokenDoc.userId);
 
   // Handle case where user no longer exists (deleted account)
   if (!user) {
-    await RefreshToken.revokeFamily(tokenDoc.family);
+    await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
     throw new AppError('User account no longer exists', HTTP_STATUS.UNAUTHORIZED, 'USER_NOT_FOUND');
   }
 
   if (user._id.toString() !== userId || user.universityId.toString() !== universityId) {
-    await RefreshToken.revokeFamily(tokenDoc.family);
+    await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
     throw new AppError('Token user mismatch', HTTP_STATUS.UNAUTHORIZED, 'TOKEN_USER_MISMATCH');
+  }
+
+  const currentVersion = normalizeStoredTokenVersion(user.tokenVersion);
+  const snapshotVersion = normalizeStoredTokenVersion(tokenDoc.tokenVersion);
+  if (claimVersion !== currentVersion || snapshotVersion !== currentVersion) {
+    await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
+    throw new AppError(
+      'Session has been invalidated. Please log in again.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'TOKEN_REVOKED'
+    );
+  }
+
+  if (user.role === ROLES.ADMIN) {
+    if (!user.mfaEnabled) {
+      await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
+      throw new AppError(
+        'MFA enrollment is required for Admin accounts.',
+        HTTP_STATUS.UNAUTHORIZED,
+        'MFA_ENROLLMENT_REQUIRED'
+      );
+    }
+
+    if (claimMfaVerified !== true || tokenDoc.mfaVerified !== true) {
+      await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
+      throw new AppError(
+        'MFA verification is required for Admin accounts.',
+        HTTP_STATUS.UNAUTHORIZED,
+        'MFA_REQUIRED'
+      );
+    }
   }
 
   // Generate new token pair in same family
@@ -360,8 +454,42 @@ export async function refresh(token) {
   const { accessToken, refreshToken: newRefreshToken, refreshTokenDoc } = await generateTokenPair(
     user,
     tokenDoc.deviceInfo,
-    tokenDoc.family // Reuse same family
+    tokenDoc.family, // Reuse same family
+    { mfaVerified: user.role === ROLES.ADMIN }
   );
+
+  // Re-check family after successor creation to narrow the race window with revocation.
+  const familyStillActive = await RefreshTokenFamily.isActive(tokenDoc.family);
+  if (!familyStillActive) {
+    await RefreshToken.updateOne(
+      { _id: refreshTokenDoc._id },
+      { $set: { isRevoked: true, revokedAt: new Date() } }
+    );
+    await recordActivity({
+      universityId: payload.universityId,
+      actorId: tokenDoc.userId,
+      action: ACTIVITY_ACTIONS.TOKEN_REUSE_DETECTED,
+      entityType: 'RefreshTokenFamily',
+      entityId: tokenDoc.family,
+      metadata: { reason: 'FAMILY_REVOKED_DURING_ROTATION' },
+      context: activityContext,
+    });
+    throw new AppError(
+      'Token reuse detected. All tokens in this family have been revoked.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'TOKEN_REUSE_DETECTED'
+    );
+  }
+
+  await recordActivity({
+    universityId: payload.universityId,
+    actorId: tokenDoc.userId,
+    action: ACTIVITY_ACTIONS.TOKEN_REFRESHED,
+    entityType: 'RefreshTokenFamily',
+    entityId: tokenDoc.family,
+    metadata: { deviceInfo: tokenDoc.deviceInfo || 'unknown' },
+    context: activityContext,
+  });
 
   return {
     accessToken,
@@ -381,7 +509,7 @@ export async function refresh(token) {
  * - Revokes single token only (not entire family)
  * - Allows user to logout from one device without affecting others
  */
-export async function logout(token) {
+export async function logout(token, activityContext = {}) {
   // Verify JWT signature
   let payload;
   try {
@@ -399,6 +527,16 @@ export async function logout(token) {
   }
 
   await tokenDoc.revoke();
+
+  await recordActivity({
+    universityId: payload.universityId,
+    actorId: tokenDoc.userId,
+    action: ACTIVITY_ACTIONS.LOGOUT,
+    entityType: 'RefreshTokenFamily',
+    entityId: tokenDoc.family,
+    metadata: { deviceInfo: tokenDoc.deviceInfo || 'unknown' },
+    context: activityContext,
+  });
 }
 
 /**
@@ -511,7 +649,7 @@ export async function forgotPassword({ email, universityId }) {
  * - Password hashed with Argon2id
  * - Revoke all refresh tokens (force re-login on all devices)
  */
-export async function resetPassword({ token, newPassword }) {
+export async function resetPassword({ token, newPassword }, activityContext = {}) {
   const tokenHash = User.hashToken(token);
 
   // Hash the new password first (outside of transaction)
@@ -525,10 +663,13 @@ export async function resetPassword({ token, newPassword }) {
       passwordResetExpires: { $gt: new Date() }
     },
     {
-      $set: { 
+      $set: {
         password: hashedPassword  // Pre-hashed password
       },
-      $unset: { 
+      $inc: {
+        tokenVersion: 1 // Invalidate all previously issued access + refresh tokens
+      },
+      $unset: {
         passwordResetToken: 1,
         passwordResetExpires: 1
       }
@@ -550,6 +691,15 @@ export async function resetPassword({ token, newPassword }) {
   // Revoke all refresh tokens for this user (force re-login on all devices)
   await RefreshToken.revokeAllUserTokens(user._id);
 
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.PASSWORD_RESET_COMPLETED,
+    entityType: 'User',
+    entityId: user._id,
+    context: activityContext,
+  });
+
   return {
     id: user._id,
     email: user.email,
@@ -557,6 +707,561 @@ export async function resetPassword({ token, newPassword }) {
     role: user.role,
     universityId: user.universityId,
   };
+}
+
+export async function changePassword(
+  { userId, currentPassword, newPassword },
+  activityContext = {}
+) {
+  const user = await User.findById(userId).select('+password');
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  const isCurrentPasswordValid = await user.verifyPassword(currentPassword);
+  if (!isCurrentPasswordValid) {
+    throw new AppError(
+      'Current password is incorrect',
+      HTTP_STATUS.BAD_REQUEST,
+      'INVALID_CURRENT_PASSWORD'
+    );
+  }
+
+  if (newPassword === currentPassword) {
+    throw new AppError(
+      'New password must differ from the current password',
+      HTTP_STATUS.BAD_REQUEST,
+      'NEW_PASSWORD_SAME_AS_CURRENT'
+    );
+  }
+
+  const hashedPassword = await User.hashPassword(newPassword);
+  const updatedUser = await User.findOneAndUpdate(
+    { _id: user._id, password: user.password },
+    {
+      $set: { password: hashedPassword },
+      $inc: { tokenVersion: 1 },
+    },
+    {
+      new: true,
+      runValidators: false,
+    }
+  );
+
+  if (!updatedUser) {
+    throw new AppError(
+      'Password could not be changed. Please try again.',
+      HTTP_STATUS.CONFLICT,
+      'PASSWORD_CHANGE_CONFLICT'
+    );
+  }
+
+  await RefreshToken.revokeAllUserTokens(updatedUser._id);
+
+  await recordActivity({
+    universityId: updatedUser.universityId,
+    actorId: updatedUser._id,
+    action: ACTIVITY_ACTIONS.PASSWORD_CHANGED,
+    entityType: 'User',
+    entityId: updatedUser._id,
+    context: activityContext,
+  });
+
+  return {
+    id: updatedUser._id,
+    email: updatedUser.email,
+    fullName: updatedUser.fullName,
+    role: updatedUser.role,
+    universityId: updatedUser.universityId,
+  };
+}
+
+export async function requestAccountDeletion(
+  { userId, reason },
+  activityContext = {}
+) {
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  if (user.accountDeletionRequest?.status === 'pending') {
+    throw new AppError(
+      'An account deletion request is already pending',
+      HTTP_STATUS.CONFLICT,
+      'ACCOUNT_DELETION_ALREADY_PENDING'
+    );
+  }
+
+  user.accountDeletionRequest = {
+    status: 'pending',
+    reason: reason || null,
+    requestedAt: new Date(),
+    cancelledAt: null,
+  };
+  await user.save();
+
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.ACCOUNT_DELETION_REQUESTED,
+    entityType: 'User',
+    entityId: user._id,
+    metadata: { status: 'pending' },
+    context: activityContext,
+  });
+
+  return formatAccountDeletionRequest(user.accountDeletionRequest);
+}
+
+export async function getAccountDeletionRequest(userId) {
+  const user = await User.findById(userId).select('accountDeletionRequest');
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  return formatAccountDeletionRequest(user.accountDeletionRequest);
+}
+
+export async function cancelAccountDeletionRequest(userId, activityContext = {}) {
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  if (user.accountDeletionRequest?.status !== 'pending') {
+    throw new AppError(
+      'No pending account deletion request exists',
+      HTTP_STATUS.BAD_REQUEST,
+      'ACCOUNT_DELETION_NOT_PENDING'
+    );
+  }
+
+  user.accountDeletionRequest.status = 'cancelled';
+  user.accountDeletionRequest.cancelledAt = new Date();
+  await user.save();
+
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.ACCOUNT_DELETION_REQUEST_CANCELLED,
+    entityType: 'User',
+    entityId: user._id,
+    metadata: { status: 'cancelled' },
+    context: activityContext,
+  });
+
+  return formatAccountDeletionRequest(user.accountDeletionRequest);
+}
+
+function formatAccountDeletionRequest(request) {
+  if (!request) {
+    return null;
+  }
+
+  return {
+    status: request.status,
+    reason: request.reason || null,
+    requestedAt: request.requestedAt,
+    cancelledAt: request.cancelledAt || null,
+  };
+}
+
+function signMfaToken(user, purpose) {
+  return jwt.sign(
+    {
+      userId: user._id.toString(),
+      purpose,
+      tkv: normalizeStoredTokenVersion(user.tokenVersion),
+    },
+    env.jwtAccessSecret,
+    { expiresIn: env.mfaTokenExpiresIn }
+  );
+}
+
+function assertMfaTokenVersion(user, payload) {
+  if (!Number.isInteger(payload.tkv) || payload.tkv !== normalizeStoredTokenVersion(user.tokenVersion)) {
+    throw new AppError('Invalid or expired MFA token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_TOKEN');
+  }
+}
+
+function verifyMfaToken(token, expectedPurpose) {
+  let payload;
+  try {
+    payload = jwt.verify(token, env.jwtAccessSecret);
+  } catch {
+    throw new AppError('Invalid or expired MFA token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_TOKEN');
+  }
+
+  if (!payload?.userId || payload.purpose !== expectedPurpose) {
+    throw new AppError('Invalid or expired MFA token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_TOKEN');
+  }
+
+  return payload;
+}
+
+function mfaUserResponse(user) {
+  return {
+    id: user._id,
+    email: user.email,
+    fullName: user.fullName,
+    role: user.role,
+    universityId: user.universityId,
+    emailVerified: user.emailVerified,
+    mfaEnabled: user.mfaEnabled,
+  };
+}
+
+async function recordMfaFailure(user, reason, activityContext) {
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.MFA_VERIFICATION_FAILED,
+    entityType: 'User',
+    entityId: user._id,
+    metadata: { reason },
+    context: activityContext,
+  });
+}
+
+async function verifyMfaCode(user, { code, recoveryCode }, activityContext = {}) {
+  if (recoveryCode) {
+    const hash = hashRecoveryCode(recoveryCode);
+    const result = await User.updateOne(
+      { _id: user._id, mfaRecoveryCodes: hash },
+      { $pull: { mfaRecoveryCodes: hash } }
+    );
+
+    if (result.modifiedCount !== 1) {
+      await recordMfaFailure(user, 'RECOVERY_CODE_INVALID', activityContext);
+      throw new AppError('Invalid MFA code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
+    }
+
+    return 'recovery';
+  }
+
+  if (!code || !user.mfaSecret) {
+    await recordMfaFailure(user, 'TOTP_MISSING', activityContext);
+    throw new AppError('Invalid MFA code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
+  }
+
+  const timeStep = verifyTotp(decryptMfaSecret(user.mfaSecret), code);
+  if (timeStep === null) {
+    await recordMfaFailure(user, 'TOTP_INVALID', activityContext);
+    throw new AppError('Invalid MFA code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
+  }
+
+  const claimed = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      $or: [
+        { mfaLastUsedTimeStep: { $lt: timeStep } },
+        { mfaLastUsedTimeStep: null },
+        { mfaLastUsedTimeStep: { $exists: false } },
+      ],
+    },
+    { $set: { mfaLastUsedTimeStep: timeStep } },
+    { new: true }
+  );
+
+  if (!claimed) {
+    await recordMfaFailure(user, 'TOTP_REPLAYED', activityContext);
+    throw new AppError('MFA code has already been used', HTTP_STATUS.UNAUTHORIZED, 'MFA_CODE_REPLAYED');
+  }
+
+  user.mfaLastUsedTimeStep = timeStep;
+  return 'totp';
+}
+
+export async function startMfaEnrollment({ mfaToken }, activityContext = {}) {
+  const payload = verifyMfaToken(mfaToken, 'mfa_enrollment');
+  const user = await User.findById(payload.userId);
+
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  assertMfaTokenVersion(user, payload);
+
+  if (user.role !== ROLES.ADMIN) {
+    throw new AppError('MFA enrollment is only available for Admin accounts', HTTP_STATUS.FORBIDDEN, 'MFA_NOT_ALLOWED');
+  }
+
+  if (user.mfaEnabled) {
+    throw new AppError('MFA is already enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_ALREADY_ENABLED');
+  }
+
+  const secret = generateTotpSecret();
+  user.mfaPendingSecret = encryptMfaSecret(secret);
+  await user.save();
+
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.MFA_ENROLLMENT_STARTED,
+    entityType: 'User',
+    entityId: user._id,
+    context: activityContext,
+  });
+
+  return {
+    secret,
+    otpauthUrl: buildOtpauthUrl({
+      secret,
+      accountName: user.email,
+      issuer: env.mfaIssuer,
+    }),
+  };
+}
+
+export async function confirmMfaEnrollment(
+  { mfaToken, code, deviceInfo },
+  activityContext = {}
+) {
+  const payload = verifyMfaToken(mfaToken, 'mfa_enrollment');
+  const user = await User.findById(payload.userId).select(
+    '+mfaPendingSecret +mfaRecoveryCodes +mfaLastUsedTimeStep'
+  );
+
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  assertMfaTokenVersion(user, payload);
+
+  if (!user.emailVerified) {
+    throw new AppError(
+      'Email not verified. Please verify your email before enrolling in MFA.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'EMAIL_NOT_VERIFIED'
+    );
+  }
+
+  if (user.role !== ROLES.ADMIN) {
+    throw new AppError('MFA enrollment is only available for Admin accounts', HTTP_STATUS.FORBIDDEN, 'MFA_NOT_ALLOWED');
+  }
+
+  if (user.mfaEnabled) {
+    throw new AppError('MFA is already enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_ALREADY_ENABLED');
+  }
+
+  if (!user.mfaPendingSecret) {
+    throw new AppError('MFA enrollment has not been started', HTTP_STATUS.BAD_REQUEST, 'MFA_ENROLLMENT_NOT_STARTED');
+  }
+
+  const secret = decryptMfaSecret(user.mfaPendingSecret);
+  const timeStep = verifyTotp(secret, code);
+  if (timeStep === null) {
+    await recordMfaFailure(user, 'ENROLLMENT_TOTP_INVALID', activityContext);
+    throw new AppError('Invalid MFA code', HTTP_STATUS.BAD_REQUEST, 'INVALID_MFA_CODE');
+  }
+
+  const recoveryCodes = generateRecoveryCodes();
+  user.mfaEnabled = true;
+  user.mfaSecret = user.mfaPendingSecret;
+  user.mfaPendingSecret = null;
+  user.mfaRecoveryCodes = recoveryCodes.map(hashRecoveryCode);
+  user.mfaEnabledAt = new Date();
+  user.mfaLastUsedTimeStep = timeStep;
+  await user.save();
+
+  const updatedUser = await User.findByIdAndUpdate(
+    user._id,
+    { $inc: { tokenVersion: 1 } },
+    { new: true }
+  );
+  await RefreshToken.revokeAllUserTokens(user._id);
+
+  const { accessToken, refreshToken, refreshTokenDoc } = await generateTokenPair(
+    updatedUser,
+    deviceInfo,
+    undefined,
+    { mfaVerified: true }
+  );
+
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.MFA_ENABLED,
+    entityType: 'User',
+    entityId: user._id,
+    context: activityContext,
+  });
+
+  return {
+    user: mfaUserResponse(updatedUser),
+    accessToken,
+    refreshToken,
+    refreshTokenExpiresAt: refreshTokenDoc.expiresAt,
+    recoveryCodes,
+  };
+}
+
+export async function verifyMfaLogin(
+  { mfaToken, code, recoveryCode, deviceInfo },
+  activityContext = {}
+) {
+  const payload = verifyMfaToken(mfaToken, 'mfa_login');
+  const user = await User.findById(payload.userId).select(
+    '+mfaSecret +mfaRecoveryCodes +mfaLastUsedTimeStep'
+  );
+
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  assertMfaTokenVersion(user, payload);
+
+  if (!user.emailVerified) {
+    throw new AppError(
+      'Email not verified. Please verify your email before completing MFA.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'EMAIL_NOT_VERIFIED'
+    );
+  }
+
+  if (user.role !== ROLES.ADMIN) {
+    throw new AppError('MFA is only required for Admin accounts', HTTP_STATUS.FORBIDDEN, 'MFA_NOT_ALLOWED');
+  }
+
+  if (!user.mfaEnabled || !user.mfaSecret) {
+    throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
+  }
+
+  const method = await verifyMfaCode(user, { code, recoveryCode }, activityContext);
+  const { accessToken, refreshToken, refreshTokenDoc } = await generateTokenPair(
+    user,
+    deviceInfo,
+    undefined,
+    { mfaVerified: true }
+  );
+
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.MFA_VERIFICATION_SUCCEEDED,
+    entityType: 'User',
+    entityId: user._id,
+    metadata: { method },
+    context: activityContext,
+  });
+
+  if (method === 'recovery') {
+    await recordActivity({
+      universityId: user.universityId,
+      actorId: user._id,
+      action: ACTIVITY_ACTIONS.MFA_RECOVERY_CODE_USED,
+      entityType: 'User',
+      entityId: user._id,
+      context: activityContext,
+    });
+  }
+
+  return {
+    user: mfaUserResponse(user),
+    accessToken,
+    refreshToken,
+    refreshTokenExpiresAt: refreshTokenDoc.expiresAt,
+  };
+}
+
+export async function getMfaStatus(userId) {
+  const user = await User.findById(userId).select('mfaEnabled +mfaRecoveryCodes');
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  return {
+    enabled: user.mfaEnabled,
+    recoveryCodesRemaining: user.mfaRecoveryCodes?.length || 0,
+  };
+}
+
+export async function disableMfa(
+  { userId, password, code, recoveryCode },
+  activityContext = {}
+) {
+  const user = await User.findById(userId).select(
+    '+password +mfaSecret +mfaRecoveryCodes +mfaLastUsedTimeStep'
+  );
+
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  if (!user.mfaEnabled) {
+    throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
+  }
+
+  const isPasswordValid = await user.verifyPassword(password);
+  if (!isPasswordValid) {
+    throw new AppError('Current password is incorrect', HTTP_STATUS.BAD_REQUEST, 'INVALID_CURRENT_PASSWORD');
+  }
+
+  await verifyMfaCode(user, { code, recoveryCode }, activityContext);
+
+  user.mfaEnabled = false;
+  user.mfaSecret = null;
+  user.mfaPendingSecret = null;
+  user.mfaRecoveryCodes = [];
+  user.mfaEnabledAt = null;
+  user.mfaLastUsedTimeStep = -1;
+  await user.save();
+
+  await User.updateOne({ _id: user._id }, { $inc: { tokenVersion: 1 } });
+  await RefreshToken.revokeAllUserTokens(user._id);
+
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.MFA_DISABLED,
+    entityType: 'User',
+    entityId: user._id,
+    context: activityContext,
+  });
+
+  return {
+    message: 'MFA disabled successfully. Enroll again before the next Admin login.',
+  };
+}
+
+export async function regenerateMfaRecoveryCodes(
+  { userId, password, code, recoveryCode },
+  activityContext = {}
+) {
+  const user = await User.findById(userId).select(
+    '+password +mfaSecret +mfaRecoveryCodes +mfaLastUsedTimeStep'
+  );
+
+  if (!user) {
+    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  }
+
+  if (!user.mfaEnabled) {
+    throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
+  }
+
+  const isPasswordValid = await user.verifyPassword(password);
+  if (!isPasswordValid) {
+    throw new AppError('Current password is incorrect', HTTP_STATUS.BAD_REQUEST, 'INVALID_CURRENT_PASSWORD');
+  }
+
+  await verifyMfaCode(user, { code, recoveryCode }, activityContext);
+
+  const recoveryCodes = generateRecoveryCodes();
+  user.mfaRecoveryCodes = recoveryCodes.map(hashRecoveryCode);
+  await user.save();
+
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user._id,
+    action: ACTIVITY_ACTIONS.MFA_RECOVERY_CODES_REGENERATED,
+    entityType: 'User',
+    entityId: user._id,
+    context: activityContext,
+  });
+
+  return { recoveryCodes };
 }
 
 /**
@@ -573,14 +1278,45 @@ export async function resetPassword({ token, newPassword }) {
  * - Refresh token stored with SHA-256 hash in database
  * - Family ID tracked for reuse detection
  */
-async function generateTokenPair(user, deviceInfo, family) {
+async function generateTokenPair(user, deviceInfo, family, { mfaVerified = false } = {}) {
   const userId = user._id.toString();
   const universityId = user.universityId.toString();
   const role = user.role;
+  const tokenVersion = normalizeStoredTokenVersion(user.tokenVersion);
+  const familyId = family || crypto.randomUUID();
+  const requiresMfa = role === ROLES.ADMIN;
 
-  // Generate access token (short-lived, stateless)
+  if (requiresMfa && !user.mfaEnabled) {
+    throw new AppError(
+      'MFA enrollment is required for Admin accounts.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'MFA_ENROLLMENT_REQUIRED'
+    );
+  }
+
+  if (requiresMfa && !mfaVerified) {
+    throw new AppError(
+      'MFA verification is required for Admin accounts.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'MFA_REQUIRED'
+    );
+  }
+
+  const mfaClaim = requiresMfa;
+
+  // Ensure the authoritative family document exists and is not revoked.
+  const familyDoc = await RefreshTokenFamily.ensureFamily(familyId, user._id);
+  if (!familyDoc || familyDoc.revokedAt) {
+    throw new AppError(
+      'Token reuse detected. All tokens in this family have been revoked.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'TOKEN_REUSE_DETECTED'
+    );
+  }
+
+  // Generate access token (short-lived, stateless; familyId enables revocation checks)
   const accessToken = jwt.sign(
-    { userId, role, universityId },
+    { userId, role, universityId, tkv: tokenVersion, familyId, mfaVerified: mfaClaim },
     env.jwtAccessSecret,
     { expiresIn: env.jwtAccessExpiresIn } // 15m
   );
@@ -588,21 +1324,26 @@ async function generateTokenPair(user, deviceInfo, family) {
   // Generate refresh token (long-lived, stateful)
   const tokenId = crypto.randomUUID(); // jti claim
   const refreshToken = jwt.sign(
-    { jti: tokenId, userId, universityId },
+    { jti: tokenId, userId, universityId, tkv: tokenVersion, mfaVerified: mfaClaim },
     env.jwtRefreshSecret,
     { expiresIn: env.jwtRefreshExpiresIn } // 7d
   );
 
   // Store refresh token in database with SHA-256 hash
   const tokenHash = RefreshToken.hashToken(refreshToken);
-  const expiresInMs = parseExpiryToMs(env.jwtRefreshExpiresIn);
+  const refreshPayload = jwt.decode(refreshToken);
+  if (!refreshPayload?.exp) {
+    throw new Error('Refresh token is missing an expiry claim');
+  }
 
   const refreshTokenDoc = await RefreshToken.create({
     tokenId,
     tokenHash,
     userId,
-    family: family || crypto.randomUUID(), // Reuse family or create new
-    expiresAt: new Date(Date.now() + expiresInMs),
+    family: familyId, // Reuse family or create new
+    tokenVersion,
+    mfaVerified: mfaClaim,
+    expiresAt: new Date(refreshPayload.exp * 1000),
     deviceInfo: deviceInfo || 'unknown',
   });
 
@@ -621,16 +1362,95 @@ async function generateTokenPair(user, deviceInfo, family) {
  * - Returns decoded payload for middleware to attach to req.user
  */
 export async function verifyAccessToken(token) {
+  let payload;
   try {
-    const payload = jwt.verify(token, env.jwtAccessSecret);
-    return {
-      userId: payload.userId,
-      role: payload.role,
-      universityId: payload.universityId,
-    };
+    payload = jwt.verify(token, env.jwtAccessSecret);
   } catch (err) {
     throw new AppError('Invalid or expired access token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_ACCESS_TOKEN');
   }
+
+  if (payload.purpose) {
+    throw new AppError('Invalid or expired access token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_ACCESS_TOKEN');
+  }
+
+  const { userId, role, universityId, familyId } = payload;
+  if (!userId || !role || !universityId) {
+    throw new AppError('Invalid or expired access token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_ACCESS_TOKEN');
+  }
+
+  if (familyId !== undefined && (typeof familyId !== 'string' || !familyId.trim())) {
+    throw new AppError('Invalid or expired access token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_ACCESS_TOKEN');
+  }
+
+  const claimVersion = parseTokenVersionClaim(payload.tkv);
+  if (claimVersion === null) {
+    throw new AppError('Invalid or expired access token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_ACCESS_TOKEN');
+  }
+
+  const user = await User.findById(userId).select(
+    'tokenVersion emailVerified role universityId mfaEnabled'
+  );
+  if (!user) {
+    throw new AppError('Invalid or expired access token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_ACCESS_TOKEN');
+  }
+
+  if (normalizeStoredTokenVersion(user.tokenVersion) !== claimVersion) {
+    throw new AppError(
+      'Access token has been revoked. Please log in again.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'TOKEN_REVOKED'
+    );
+  }
+
+  if (
+    user.universityId.toString() !== String(universityId) ||
+    user.role !== role
+  ) {
+    throw new AppError(
+      'Access token has been revoked. Please log in again.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'TOKEN_REVOKED'
+    );
+  }
+
+  if (!user.emailVerified) {
+    throw new AppError(
+      'Email not verified. Please verify your email before accessing protected resources.',
+      HTTP_STATUS.UNAUTHORIZED,
+      'EMAIL_NOT_VERIFIED'
+    );
+  }
+
+  if (user.role === ROLES.ADMIN) {
+    if (!user.mfaEnabled) {
+      throw new AppError(
+        'MFA enrollment is required for Admin accounts.',
+        HTTP_STATUS.UNAUTHORIZED,
+        'MFA_ENROLLMENT_REQUIRED'
+      );
+    }
+
+    if (payload.mfaVerified !== true) {
+      throw new AppError(
+        'MFA verification is required for Admin accounts.',
+        HTTP_STATUS.UNAUTHORIZED,
+        'MFA_REQUIRED'
+      );
+    }
+  }
+
+  if (familyId) {
+    const familyActive = await RefreshTokenFamily.isActive(familyId);
+    if (!familyActive) {
+      throw new AppError(
+        'Access token has been revoked. Please log in again.',
+        HTTP_STATUS.UNAUTHORIZED,
+        'TOKEN_REVOKED'
+      );
+    }
+  }
+
+  return { userId, role, universityId };
 }
 
 /**
@@ -721,27 +1541,28 @@ export async function getPublicProfile(targetUserId, requestingUniversityId) {
 }
 
 /**
- * Parse JWT expiry string to milliseconds.
- * Supports formats: '15m', '7d', '1h', '30s'
+ * Normalize a stored tokenVersion (missing values on legacy records = 0).
  *
- * @param {string} expiry - Expiry string (e.g., '7d')
- * @returns {number} Milliseconds
+ * @param {*} value
+ * @returns {number}
  */
-function parseExpiryToMs(expiry) {
-  const match = expiry.match(/^(\d+)([smhd])$/);
-  if (!match) {
-    throw new Error(`Invalid expiry format: ${expiry}`);
+function normalizeStoredTokenVersion(value) {
+  return Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Parse tokenVersion claim from a JWT payload.
+ * Missing claim is treated as 0 for legacy tokens; invalid claims are rejected.
+ *
+ * @param {*} value
+ * @returns {number|null} Normalized version or null if invalid
+ */
+function parseTokenVersionClaim(value) {
+  if (value === undefined || value === null) {
+    return 0;
   }
-
-  const value = parseInt(match[1], 10);
-  const unit = match[2];
-
-  const units = {
-    s: 1000,
-    m: 60 * 1000,
-    h: 60 * 60 * 1000,
-    d: 24 * 60 * 60 * 1000,
-  };
-
-  return value * units[unit];
+  if (!Number.isInteger(value) || value < 0) {
+    return null;
+  }
+  return value;
 }

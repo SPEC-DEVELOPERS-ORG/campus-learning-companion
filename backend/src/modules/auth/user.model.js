@@ -17,6 +17,32 @@ import { ROLES } from '../../shared/constants/roles.js';
  * @module User
  */
 
+const accountDeletionRequestSchema = new mongoose.Schema(
+  {
+    status: {
+      type: String,
+      enum: ['pending', 'cancelled'],
+      default: 'pending',
+      required: true,
+    },
+    reason: {
+      type: String,
+      trim: true,
+      maxlength: [500, 'Reason cannot exceed 500 characters'],
+      default: null,
+    },
+    requestedAt: {
+      type: Date,
+      required: true,
+    },
+    cancelledAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     fullName: {
@@ -116,6 +142,54 @@ const userSchema = new mongoose.Schema(
       required: true,
       // true = profile is visible to other university members
       // false = profile is hidden (only visible to self and admins)
+    },
+
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      min: [0, 'Token version cannot be negative'],
+      // Incremented on password reset to invalidate all previously issued
+      // access and refresh tokens for this user.
+    },
+
+    mfaEnabled: {
+      type: Boolean,
+      default: false,
+      required: true,
+    },
+
+    mfaSecret: {
+      type: String,
+      default: null,
+      select: false,
+    },
+
+    mfaPendingSecret: {
+      type: String,
+      default: null,
+      select: false,
+    },
+
+    mfaRecoveryCodes: {
+      type: [String],
+      default: [],
+      select: false,
+    },
+
+    mfaEnabledAt: {
+      type: Date,
+      default: null,
+    },
+
+    mfaLastUsedTimeStep: {
+      type: Number,
+      default: -1,
+      select: false,
+    },
+
+    accountDeletionRequest: {
+      type: accountDeletionRequestSchema,
+      default: null,
     },
   },
   {
@@ -255,7 +329,7 @@ userSchema.methods.verifyPassword = async function (candidatePassword) {
  */
 userSchema.methods.getPublicProfile = function () {
   return {
-    _id: this._id,
+    id: this._id,
     fullName: this.fullName,
     role: this.role,
     universityId: this.universityId,
@@ -279,6 +353,7 @@ userSchema.methods.getAuthProfile = function () {
     universityId: this.universityId,
     emailVerified: this.emailVerified,
     profileVisibility: this.profileVisibility,
+    mfaEnabled: this.mfaEnabled,
     createdAt: this.createdAt,
     updatedAt: this.updatedAt,
   };
@@ -319,6 +394,11 @@ userSchema.methods.toJSON = function () {
   delete userObject.emailVerificationExpires;
   delete userObject.passwordResetToken;
   delete userObject.passwordResetExpires;
+  delete userObject.tokenVersion;
+  delete userObject.mfaSecret;
+  delete userObject.mfaPendingSecret;
+  delete userObject.mfaRecoveryCodes;
+  delete userObject.mfaLastUsedTimeStep;
   delete userObject.__v;
 
   return userObject;

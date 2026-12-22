@@ -1,0 +1,129 @@
+import assert from 'assert';
+import {
+  getDatabaseIdentity,
+  resolveSeedMode,
+  resolveSeedTarget,
+  assertDatabaseState,
+} from './seed-dev.js';
+
+let passed = 0;
+let failed = 0;
+
+function test(name, fn) {
+  try {
+    fn();
+    console.log(`✓ ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`✗ ${name}`);
+    console.error(`  ${err.message}`);
+    failed++;
+  }
+}
+
+test('getDatabaseIdentity strips credentials and query string', () => {
+  const id = getDatabaseIdentity('mongodb://user:secret@localhost:27017/campus-dev?retryWrites=true');
+  assert.strictEqual(id.host, 'localhost:27017');
+  assert.strictEqual(id.dbName, 'campus-dev');
+});
+
+test('resolveSeedMode defaults to empty when unset', () => {
+  assert.strictEqual(resolveSeedMode(undefined), 'empty');
+  assert.strictEqual(resolveSeedMode(''), 'empty');
+  assert.strictEqual(resolveSeedMode('empty'), 'empty');
+});
+
+test('resolveSeedMode requires exact WIPE for destructive mode', () => {
+  assert.strictEqual(resolveSeedMode('WIPE'), 'wipe');
+  assert.throws(() => resolveSeedMode('wipe'), /Invalid SEED_FORCE/);
+  assert.throws(() => resolveSeedMode('force'), /Invalid SEED_FORCE/);
+});
+
+test('resolveSeedTarget rejects non-development NODE_ENV', () => {
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'production', mongoUri: 'mongodb://localhost/dev-db' }),
+    /NODE_ENV=development/
+  );
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'test', mongoUri: 'mongodb://localhost/dev-db' }),
+    /NODE_ENV=development/
+  );
+});
+
+test('resolveSeedTarget rejects missing MONGODB_URI', () => {
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: '' }),
+    /MONGODB_URI not configured/
+  );
+});
+
+test('resolveSeedTarget rejects databases without dev/test in name', () => {
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: 'mongodb://localhost/campus-learning-companion' }),
+    /does not contain "dev" or "test"/
+  );
+});
+
+test('resolveSeedTarget rejects production-looking and non-local databases', () => {
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: 'mongodb://localhost/campus-prod-test' }),
+    /production indicator/
+  );
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: 'mongodb://localhost/campus-learning-companion-dev' }),
+    /production indicator/
+  );
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: 'mongodb://localhost/prod-dev-backup' }),
+    /production indicator/
+  );
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: 'mongodb://localhost/devices-prod' }),
+    /production indicator/
+  );
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: 'mongodb+srv://user:pass@prod.cluster.mongodb.net/campus-dev' }),
+    /allowed local development host/
+  );
+  assert.throws(
+    () => resolveSeedTarget({ nodeEnv: 'development', mongoUri: 'mongodb://example.com/campus-dev' }),
+    /allowed local development host/
+  );
+});
+
+test('resolveSeedTarget accepts development database', () => {
+  const target = resolveSeedTarget({
+    nodeEnv: 'development',
+    mongoUri: 'mongodb://localhost:27017/campus-dev',
+    seedForce: undefined,
+  });
+  assert.strictEqual(target.dbName, 'campus-dev');
+  assert.strictEqual(target.host, 'localhost:27017');
+  assert.strictEqual(target.seedMode, 'empty');
+});
+
+test('assertDatabaseState refuses non-empty database in default mode', () => {
+  assert.throws(
+    () => assertDatabaseState({ universityCount: 1, userCount: 0, seedMode: 'empty' }),
+    /not empty/
+  );
+  assert.throws(
+    () => assertDatabaseState({ universityCount: 0, userCount: 2, seedMode: 'empty' }),
+    /not empty/
+  );
+});
+
+test('assertDatabaseState allows empty database in default mode', () => {
+  assert.doesNotThrow(() =>
+    assertDatabaseState({ universityCount: 0, userCount: 0, seedMode: 'empty' })
+  );
+});
+
+test('assertDatabaseState allows non-empty database only in WIPE mode', () => {
+  assert.doesNotThrow(() =>
+    assertDatabaseState({ universityCount: 3, userCount: 5, seedMode: 'wipe' })
+  );
+});
+
+console.log(`\nTotal: ${passed + failed} | Passed: ${passed} | Failed: ${failed}`);
+process.exit(failed > 0 ? 1 : 0);

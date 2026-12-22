@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import crypto from 'crypto';
+import { RefreshTokenFamily } from './refreshTokenFamily.model.js';
 
 /**
  * RefreshToken schema for Authentication module.
@@ -96,6 +97,20 @@ const refreshTokenSchema = new mongoose.Schema(
       // Examples: 'Chrome on Windows', 'Safari on iPhone', 'Mobile App v1.2'
       // Used for security auditing and showing active sessions to users.
     },
+
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      min: [0, 'Token version cannot be negative'],
+      // Snapshot of User.tokenVersion at token creation time.
+      // Used as defense-in-depth alongside the authoritative User tokenVersion.
+    },
+
+    mfaVerified: {
+      type: Boolean,
+      default: false,
+      required: true,
+    },
   },
   {
     timestamps: true, // Adds createdAt and updatedAt automatically
@@ -186,7 +201,11 @@ refreshTokenSchema.statics.generateFamily = function () {
  * @param {string} family - Family identifier
  * @returns {Promise<number>} Number of tokens revoked
  */
-refreshTokenSchema.statics.revokeFamily = async function (family) {
+refreshTokenSchema.statics.revokeFamily = async function (family, userId) {
+  // Authoritative family-level revocation is a single-document atomic write.
+  await RefreshTokenFamily.revokeFamily(family, userId);
+
+  // Defense-in-depth: mark individual tokens revoked as well.
   const result = await this.updateMany(
     { family, isRevoked: false },
     {
@@ -207,12 +226,22 @@ refreshTokenSchema.statics.revokeFamily = async function (family) {
  * @returns {Promise<number>} Number of tokens revoked
  */
 refreshTokenSchema.statics.revokeAllUserTokens = async function (userId) {
+  const now = new Date();
+  const families = await this.distinct('family', { userId });
+
+  if (families.length > 0) {
+    await RefreshTokenFamily.updateMany(
+      { familyId: { $in: families }, revokedAt: null },
+      { $set: { revokedAt: now } }
+    );
+  }
+
   const result = await this.updateMany(
     { userId, isRevoked: false },
     {
       $set: {
         isRevoked: true,
-        revokedAt: new Date(),
+        revokedAt: now,
       },
     }
   );

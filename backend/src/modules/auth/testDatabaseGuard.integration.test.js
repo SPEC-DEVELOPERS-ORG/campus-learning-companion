@@ -13,8 +13,10 @@
  */
 
 import { spawn } from 'child_process';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { dropTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -123,12 +125,26 @@ console.log('These tests verify that authentication tests are protected from pro
     }, true);
   });
 
-  // Test 5: Accept valid test configuration
-  await runTest('Accepts valid test configuration (NODE_ENV=test, campus-learning-test)', async () => {
+  // Test 5: Reject test database without UUID run identifier
+  await runTest('Rejects test database without UUID run ID (campus-learning-test)', async () => {
     await runTestFile(testFilePath, {
       NODE_ENV: 'test',
       MONGODB_URI: 'mongodb://localhost:27017/campus-learning-test',
+    }, true);
+  });
+
+  // Test 6: Accept valid test configuration and clean up the isolated database
+  const validRunId = crypto.randomUUID();
+  const validTestUri = `mongodb://localhost:27017/campus-learning-test-${validRunId}`;
+  await runTest('Accepts valid test configuration (NODE_ENV=test, campus-learning-test-UUID)', async () => {
+    await runTestFile(testFilePath, {
+      NODE_ENV: 'test',
+      MONGODB_URI: validTestUri,
     }, false);
+  });
+  await dropTestDatabase(validTestUri, 'test').catch((error) => {
+    console.error(`Failed to clean up spawned test database: ${error.message}`);
+    failCount++;
   });
 
   // Summary

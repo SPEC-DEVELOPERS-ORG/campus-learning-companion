@@ -22,7 +22,7 @@
  * - Express app with auth routes mounted
  * - supertest (HTTP testing)
  *
- * RUN: node backend/src/modules/auth/auth.http.test.js
+ * RUN: bash backend/run-all-tests.sh (isolated test DB and secrets)
  */
 
 // Ensure dotenv is loaded first
@@ -35,14 +35,24 @@ import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
 import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
-import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
+import { getTestDatabaseUri } from '../../shared/utils/testDatabaseGuard.js';
 
 let testUniversityId;
 let testUser;
 let testAccessToken;
-let testRefreshToken;
+let testCsrfToken;
+let testRefreshCookie;
+let testCsrfCookie;
 let verificationToken;
 let resetToken;
+const authAgent = request.agent(app);
+
+function extractCookie(setCookie, name) {
+  const cookies = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+  const prefix = `${name}=`;
+  const match = cookies.find((cookie) => cookie.startsWith(prefix));
+  return match ? match.split(';')[0] : null;
+}
 
 // === TEST RUNNER ===
 (async function runTests() {
@@ -50,8 +60,7 @@ let resetToken;
 
   try {
     // Validate test database before connecting (SAFETY GUARD)
-    const databaseUri = env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test';
-    validateTestDatabase(databaseUri);
+    const databaseUri = getTestDatabaseUri(env.mongodbUri || undefined);
     
     // Connect to MongoDB
     await mongoose.connect(databaseUri);
@@ -182,9 +191,15 @@ let resetToken;
       assert(res.body.data.message.includes('verify your account'), 'Should include verification message');
 
       // Verify user was created in database
-      const user = await User.findOne({ email: 'test1@university.edu' });
+      const user = await User.findOne({ email: 'test1@university.edu' }).select(
+        '+emailVerificationToken'
+      );
       assert(user !== null, 'User should exist in database');
-      assert(user.emailVerificationToken !== null, 'Verification token should be set');
+      assert(
+        typeof user.emailVerificationToken === 'string' &&
+          user.emailVerificationToken.length > 0,
+        'Verification token should be set'
+      );
 
       // Store for later tests
       testUser = user;
@@ -516,7 +531,7 @@ let resetToken;
       testUser.emailVerificationExpires = null;
       await testUser.save();
 
-      const res = await request(app)
+      const res = await authAgent
         .post('/api/v1/auth/login')
         .send({
           email: 'test1@university.edu',
@@ -529,12 +544,20 @@ let resetToken;
       assert(res.body.success === true, 'Response should indicate success');
       assert(res.body.data.user.email === 'test1@university.edu', 'Email should match');
       assert(typeof res.body.data.accessToken === 'string', 'Should return access token');
-      assert(typeof res.body.data.refreshToken === 'string', 'Should return refresh token');
+      assert(res.body.data.refreshToken === undefined, 'Refresh token must not be returned in JSON');
       assert(res.body.data.refreshTokenExpiresAt !== undefined, 'Should return expiry date');
+      assert(typeof res.body.data.csrfToken === 'string', 'Should return CSRF token');
+
+      const setCookie = res.headers['set-cookie'] || [];
+      assert(setCookie.some((cookie) => cookie.startsWith('refreshToken=')), 'Refresh cookie should be set');
+      assert(setCookie.some((cookie) => cookie.includes('HttpOnly')), 'Refresh cookie should be HttpOnly');
+      assert(setCookie.some((cookie) => cookie.includes('Path=/api/v1/auth')), 'Refresh cookie should be path-restricted');
 
       // Store tokens for later tests
       testAccessToken = res.body.data.accessToken;
-      testRefreshToken = res.body.data.refreshToken;
+      testCsrfToken = res.body.data.csrfToken;
+      testRefreshCookie = extractCookie(setCookie, 'refreshToken');
+      testCsrfCookie = extractCookie(setCookie, 'csrfToken');
     });
   }
 
@@ -599,22 +622,26 @@ let resetToken;
 
   async function test11_Refresh_RotatesTokens() {
     await runTest('Test 11: POST /auth/refresh rotates tokens', async () => {
-      const oldRefreshToken = testRefreshToken;
+      const oldRefreshCookie = testRefreshCookie;
 
-      const res = await request(app)
+      const res = await authAgent
         .post('/api/v1/auth/refresh')
-        .send({
-          refreshToken: testRefreshToken,
-        })
+        .set('origin', 'http://localhost:5173')
+        .set('x-csrf-token', testCsrfToken)
         .expect(200);
 
       assert(res.body.success === true, 'Response should indicate success');
       assert(typeof res.body.data.accessToken === 'string', 'Should return new access token');
-      assert(typeof res.body.data.refreshToken === 'string', 'Should return new refresh token');
-      assert(res.body.data.refreshToken !== oldRefreshToken, 'New refresh token should differ from old');
+      assert(res.body.data.refreshToken === undefined, 'Refresh token must not be returned in JSON');
+      assert(typeof res.body.data.csrfToken === 'string', 'Should return CSRF token');
 
-      // Update stored token
-      testRefreshToken = res.body.data.refreshToken;
+      const setCookie = res.headers['set-cookie'] || [];
+      const rotatedCookie = extractCookie(setCookie, 'refreshToken');
+      assert(rotatedCookie, 'Rotated refresh cookie should be set');
+      assert(rotatedCookie !== oldRefreshCookie, 'New refresh cookie should differ from old');
+
+      testRefreshCookie = rotatedCookie;
+      testCsrfToken = res.body.data.csrfToken;
     });
   }
 
@@ -622,9 +649,9 @@ let resetToken;
     await runTest('Test 12: POST /auth/refresh rejects invalid token', async () => {
       const res = await request(app)
         .post('/api/v1/auth/refresh')
-        .send({
-          refreshToken: 'invalid.jwt.token',
-        })
+        .set('origin', 'http://localhost:5173')
+        .set('x-csrf-token', testCsrfToken)
+        .set('Cookie', [`refreshToken=invalid.jwt.token`, `csrfToken=${testCsrfToken}`])
         .expect(401);
 
       assert(res.body.success === false, 'Response should indicate failure');
@@ -634,8 +661,8 @@ let resetToken;
 
   async function test13_Logout_RevokesToken() {
     await runTest('Test 13: POST /auth/logout revokes token', async () => {
-      // First, get a fresh token pair
-      const loginRes = await request(app)
+      const agent = request.agent(app);
+      const loginRes = await agent
         .post('/api/v1/auth/login')
         .send({
           email: 'test1@university.edu',
@@ -644,26 +671,27 @@ let resetToken;
         })
         .expect(200);
 
-      const tokenToLogout = loginRes.body.data.refreshToken;
+      const csrfToken = loginRes.body.data.csrfToken;
+      const refreshCookie = extractCookie(loginRes.headers['set-cookie'], 'refreshToken');
+      const csrfCookie = extractCookie(loginRes.headers['set-cookie'], 'csrfToken');
 
-      // Logout
-      const res = await request(app)
+      const res = await agent
         .post('/api/v1/auth/logout')
-        .send({
-          refreshToken: tokenToLogout,
-        })
+        .set('origin', 'http://localhost:5173')
+        .set('x-csrf-token', csrfToken)
         .expect(200);
 
       assert(res.body.success === true, 'Response should indicate success');
       assert(res.body.data.message.includes('Logged out'), 'Should include logout message');
+      const cleared = res.headers['set-cookie'] || [];
+      assert(cleared.some((cookie) => cookie.startsWith('refreshToken=;')), 'Refresh cookie should be cleared');
+      assert(cleared.some((cookie) => cookie.includes('Path=/api/v1/auth')), 'Cleared cookie should match path');
 
-      // Try to use the logged-out token (should fail with TOKEN_REUSE_DETECTED)
-      // Logout marks token as revoked, refresh treats revoked tokens as reuse attempts
       const refreshRes = await request(app)
         .post('/api/v1/auth/refresh')
-        .send({
-          refreshToken: tokenToLogout,
-        })
+        .set('origin', 'http://localhost:5173')
+        .set('x-csrf-token', csrfToken)
+        .set('Cookie', [refreshCookie, csrfCookie])
         .expect(401);
 
       assert(refreshRes.body.error.code === 'TOKEN_REUSE_DETECTED', 'Should reject revoked token as reuse');
@@ -856,6 +884,8 @@ let resetToken;
       assert(res.body.data.profile.fullName === 'Public User', 'Should return user full name');
       assert(res.body.data.profile.role === 'student', 'Should return role');
       assert(res.body.data.profile.profileVisibility === true, 'Should return visibility');
+      assert(res.body.data.profile.id === publicUser._id.toString(), 'Should return standardized id');
+      assert(res.body.data.profile._id === undefined, 'Should not return legacy _id');
       assert(res.body.data.profile.email === undefined, 'Should NOT expose email');
       assert(res.body.data.profile.password === undefined, 'Should NOT expose password');
 

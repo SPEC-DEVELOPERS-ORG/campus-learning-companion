@@ -22,7 +22,7 @@ The authentication system now supports a **simplified multi-step flow** where us
 
 ### `POST /api/v1/auth/check-email`
 
-Check if an email exists and get associated universities.
+Get the universities allowed for the email domain.
 
 **Request:**
 ```json
@@ -31,12 +31,11 @@ Check if an email exists and get associated universities.
 }
 ```
 
-**Response (Email Doesn't Exist):**
+**Response (Multiple Universities Allowed):**
 ```json
 {
   "success": true,
   "data": {
-    "exists": false,
     "universities": [
       {
         "id": "674a8f9e1234567890abcdef",
@@ -55,12 +54,11 @@ Check if an email exists and get associated universities.
 }
 ```
 
-**Response (Email Exists):**
+**Response (Single University Allowed):**
 ```json
 {
   "success": true,
   "data": {
-    "exists": true,
     "universities": [
       {
         "id": "674a8f9e1234567890abcdef",
@@ -80,7 +78,7 @@ Check if an email exists and get associated universities.
 ### Registration Flow
 
 ```javascript
-// Step 1: Check if email exists
+// Step 1: Get allowed universities
 const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -88,13 +86,7 @@ const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
 });
 
 const checkEmailData = await checkEmailResponse.json();
-const { exists, universities } = checkEmailData.data;
-
-if (exists) {
-  // Email already registered - redirect to login
-  showError('Email already registered. Please login.');
-  return;
-}
+const { universities } = checkEmailData.data;
 
 // Step 2: User selects university
 let selectedUniversityId;
@@ -128,7 +120,7 @@ const registerResponse = await fetch('/api/v1/auth/register', {
 ### Login Flow
 
 ```javascript
-// Step 1: Check if email exists and get universities
+// Step 1: Get allowed universities
 const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -136,10 +128,10 @@ const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
 });
 
 const checkEmailData = await checkEmailResponse.json();
-const { exists, universities } = checkEmailData.data;
+const { universities } = checkEmailData.data;
 
-if (!exists || universities.length === 0) {
-  showError('Email not found. Please register first.');
+if (universities.length === 0) {
+  showError('No universities allow this email domain.');
   return;
 }
 
@@ -175,11 +167,11 @@ const checkEmailResponse = await fetch('/api/v1/auth/check-email', {
 });
 
 const checkEmailData = await checkEmailResponse.json();
-const { exists, universities } = checkEmailData.data;
+const { universities } = checkEmailData.data;
 
-if (!exists || universities.length === 0) {
-  // Still show generic success (security: prevent enumeration)
-  showSuccess('If your email exists, you will receive a reset link.');
+if (universities.length === 0) {
+  // No universities are available, so registration cannot proceed.
+  showError('No universities allow this email domain.');
   return;
 }
 
@@ -323,7 +315,12 @@ curl -X POST http://localhost:5000/api/v1/auth/check-email \
   -H "Content-Type: application/json" \
   -d '{"email": "john@gmail.com"}'
 
-# Step 2: Login with returned universityId
+# Step 2: Verify the email using the token from the email/service
+curl -X POST http://localhost:5000/api/v1/auth/verify-email \
+  -H "Content-Type: application/json" \
+  -d '{"token": "VERIFICATION_TOKEN"}'
+
+# Step 3: Login with the returned universityId
 curl -X POST http://localhost:5000/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{
@@ -341,18 +338,18 @@ curl -X POST http://localhost:5000/api/v1/auth/login \
 2. **Flexible** - Supports both university and personal emails
 3. **Secure** - Prevents account enumeration
 4. **Scalable** - Works with any number of universities
-5. **Backward Compatible** - Existing endpoints unchanged
+5. **Additive Discovery** - Existing registration/login still require `universityId`
 
 ---
 
 ## 📝 Migration Notes
 
-**No breaking changes!** The existing authentication endpoints still work exactly the same:
-- `POST /auth/register` still requires `universityId`
-- `POST /auth/login` still requires `universityId`
-- `POST /auth/forgot-password` still requires `universityId`
+The `/check-email` endpoint is additive and helps frontends determine the `universityId` before calling registration/login:
+- `POST /auth/register` requires `universityId`
+- `POST /auth/login` requires `universityId`
+- `POST /auth/forgot-password` requires `universityId`
 
-The new `/check-email` endpoint is an **addition** that helps frontends determine the `universityId` before calling these endpoints.
+Refresh/logout transport has changed: the refresh token is now an HttpOnly cookie and `POST /auth/refresh` / `POST /auth/logout` require `X-CSRF-Token`. The access token is still returned in JSON and must be kept in memory.
 
 ---
 

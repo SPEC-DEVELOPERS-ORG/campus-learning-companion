@@ -18,7 +18,7 @@
  * - Express app with auth routes mounted
  * - supertest (HTTP testing)
  *
- * RUN: node backend/src/modules/auth/auth.ratelimit.test.js
+ * RUN: bash backend/run-all-tests.sh (isolated test DB and secrets)
  */
 
 // Ensure dotenv is loaded first
@@ -31,9 +31,24 @@ import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
 import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
-import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
+import { getTestDatabaseUri } from '../../shared/utils/testDatabaseGuard.js';
 
 let testUniversityId;
+
+function extractCookie(setCookie, name) {
+  const cookies = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+  const prefix = `${name}=`;
+  const match = cookies.find((cookie) => cookie.startsWith(prefix));
+  return match ? match.split(';')[0] : null;
+}
+
+async function getCsrfPair() {
+  const res = await request(app).get('/api/v1/auth/csrf-token').expect(200);
+  return {
+    token: res.body.data.csrfToken,
+    cookie: extractCookie(res.headers['set-cookie'], 'csrfToken'),
+  };
+}
 
 // === TEST RUNNER ===
 (async function runTests() {
@@ -41,8 +56,7 @@ let testUniversityId;
 
   try {
     // Validate test database before connecting (SAFETY GUARD)
-    const databaseUri = env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test';
-    validateTestDatabase(databaseUri);
+    const databaseUri = getTestDatabaseUri(env.mongodbUri || undefined);
     
     // Connect to MongoDB
     await mongoose.connect(databaseUri);
@@ -135,15 +149,20 @@ let testUniversityId;
         emailVerified: true,
       });
 
-      // Make 5 login attempts (should all succeed or fail normally)
+      // Make 5 login attempts (all allowed, all fail authentication normally)
       for (let i = 0; i < 5; i++) {
-        await request(app)
+        const attempt = await request(app)
           .post('/api/v1/auth/login')
           .send({
             email: 'ratelimit1@university.edu',
             password: 'WrongPassword123!',
             universityId: testUniversityId.toString(),
-          });
+          })
+          .expect(401);
+        assert(
+          attempt.body.error.code === 'INVALID_CREDENTIALS',
+          `Attempt ${i + 1} should be INVALID_CREDENTIALS`
+        );
       }
 
       // 6th request should be rate limited
@@ -234,24 +253,23 @@ let testUniversityId;
 
   async function test4_Refresh_RateLimitAfter10Requests() {
     await runTest('Test 4: POST /auth/refresh rate limits after 10 requests', async () => {
-      // Use the same refresh token to hit the rate limit
+      const csrf = await getCsrfPair();
       const testToken = 'ratelimit-refresh-token-test';
-      
-      // Make 10 refresh attempts with same token
+      const cookie = [`refreshToken=${testToken}`, csrf.cookie];
+
       for (let i = 0; i < 10; i++) {
         await request(app)
           .post('/api/v1/auth/refresh')
-          .send({
-            refreshToken: testToken,
-          });
+          .set('origin', 'http://localhost:5173')
+          .set('x-csrf-token', csrf.token)
+          .set('Cookie', cookie);
       }
 
-      // 11th request should be rate limited
       const res = await request(app)
         .post('/api/v1/auth/refresh')
-        .send({
-          refreshToken: testToken,
-        })
+        .set('origin', 'http://localhost:5173')
+        .set('x-csrf-token', csrf.token)
+        .set('Cookie', cookie)
         .expect(429);
 
       assert(res.body.success === false, 'Response should indicate failure');
@@ -484,46 +502,37 @@ let testUniversityId;
 
   async function test10_DifferentEndpoints_HaveSeparateLimits() {
     await runTest('Test 10: Different endpoints have independent rate limit counters', async () => {
-      // Test that different endpoints truly have separate rate limit counters
-      // Use same token for refresh attempts, different token for logout
-      
       await User.deleteMany({ email: 'separate@university.edu' });
-
+      const csrf = await getCsrfPair();
       const refreshTestToken = 'separate-refresh-test-token';
-      
-      // Exhaust refresh limit (10 requests with same token)
+      const refreshCookie = [`refreshToken=${refreshTestToken}`, csrf.cookie];
+
       console.log('  Testing separate counters...');
       for (let i = 0; i < 10; i++) {
         await request(app)
           .post('/api/v1/auth/refresh')
-          .send({
-            refreshToken: refreshTestToken,
-          });
+          .set('origin', 'http://localhost:5173')
+          .set('x-csrf-token', csrf.token)
+          .set('Cookie', refreshCookie);
       }
 
-      // Refresh should be rate limited
       const refreshRes = await request(app)
         .post('/api/v1/auth/refresh')
-        .send({
-          refreshToken: refreshTestToken,
-        });
-      
+        .set('origin', 'http://localhost:5173')
+        .set('x-csrf-token', csrf.token)
+        .set('Cookie', refreshCookie);
+
       assert(refreshRes.status === 429, 'Refresh should be rate limited');
 
-      // But logout should still work (no rate limiter applied)
       const logoutRes = await request(app)
         .post('/api/v1/auth/logout')
-        .send({
-          refreshToken: 'separate-logout-token-1',
-        });
+        .set('origin', 'http://localhost:5173')
+        .set('x-csrf-token', csrf.token)
+        .set('Cookie', ['refreshToken=separate-logout-token-1', csrf.cookie]);
 
-      // Logout will return error for invalid token, but NOT rate limit error
       assert(logoutRes.status !== 429, 'Logout should not be rate limited');
-      // It should return 401 for invalid token
-      assert(logoutRes.status === 401, 'Should return 401 for invalid token');
-      assert(logoutRes.body.error.code === 'INVALID_REFRESH_TOKEN', 'Should return invalid token error');
+      assert(logoutRes.status === 200, 'Logout should clear an invalid session idempotently');
 
-      // Cleanup
       await User.deleteMany({ email: 'separate@university.edu' });
     });
   }

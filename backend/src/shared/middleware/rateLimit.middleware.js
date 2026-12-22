@@ -108,8 +108,8 @@ export const refreshRateLimiter = rateLimit({
   legacyHeaders: false,
   skipSuccessfulRequests: false,
   keyGenerator: isTestMode ? (req) => {
-    if (req.body && req.body.refreshToken) {
-      return `test-refresh-${req.body.refreshToken}`;
+    if (req.cookies && req.cookies.refreshToken) {
+      return `test-refresh-${req.cookies.refreshToken}`;
     }
     return req.ip;
   } : undefined,
@@ -236,6 +236,30 @@ export const checkEmailRateLimiter = rateLimit({
       error: {
         code: 'RATE_LIMIT_EXCEEDED',
         message: 'Too many email check requests. Please try again later.',
+      },
+    });
+  },
+});
+
+export const mfaVerifyRateLimiter = rateLimit({
+  ...getRateLimitConfig('MFA_VERIFY', 5, 15),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: false,
+  keyGenerator: isTestMode
+    ? (req) => {
+        if (req.body && req.body.mfaToken) {
+          return `test-mfa-${req.body.mfaToken}`;
+        }
+        return req.ip;
+      }
+    : undefined,
+  handler: (req, res) => {
+    res.status(429).json({
+      success: false,
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        message: 'Too many MFA verification attempts. Please try again later.',
       },
     });
   },

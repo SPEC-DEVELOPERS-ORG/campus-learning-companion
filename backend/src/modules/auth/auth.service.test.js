@@ -18,7 +18,7 @@
  * - RefreshToken model
  * - jsonwebtoken
  *
- * RUN: node backend/src/modules/auth/auth.service.test.js
+ * RUN: bash backend/run-all-tests.sh (isolated test DB and secrets)
  */
 
 import mongoose from 'mongoose';
@@ -28,7 +28,7 @@ import { RefreshToken } from './refreshToken.model.js';
 import { University } from '../academic/university.model.js';
 import * as authService from './auth.service.js';
 import { env } from '../../config/env.js';
-import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
+import { getTestDatabaseUri } from '../../shared/utils/testDatabaseGuard.js';
 
 let testUniversityId;
 
@@ -38,8 +38,7 @@ let testUniversityId;
 
   try {
     // Validate test database before connecting (SAFETY GUARD)
-    const databaseUri = env.mongodbUri || 'mongodb://localhost:27017/campus-learning-test';
-    validateTestDatabase(databaseUri);
+    const databaseUri = getTestDatabaseUri(env.mongodbUri || undefined);
     
     // Connect to MongoDB
     await mongoose.connect(databaseUri);

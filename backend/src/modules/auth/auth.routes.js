@@ -3,6 +3,7 @@ import { authController } from './auth.controller.js';
 import { authValidation } from './auth.validation.js';
 import { validate } from '../../shared/middleware/validate.middleware.js';
 import { authMiddleware } from '../../shared/middleware/auth.middleware.js';
+import { csrfProtection } from '../../shared/middleware/csrf.middleware.js';
 import {
   loginRateLimiter,
   registerRateLimiter,
@@ -12,6 +13,7 @@ import {
   forgotPasswordRateLimiter,
   resetPasswordRateLimiter,
   checkEmailRateLimiter,
+  mfaVerifyRateLimiter,
 } from '../../shared/middleware/rateLimit.middleware.js';
 
 const router = Router();
@@ -60,18 +62,45 @@ router.post(
   authController.login
 );
 
+// GET /auth/csrf-token - Obtain a CSRF token for cookie-authenticated requests
+router.get('/csrf-token', authController.getCsrfToken);
+
+// POST /auth/mfa/enroll - Start Admin MFA enrollment
+router.post(
+  '/mfa/enroll',
+  mfaVerifyRateLimiter,
+  validate(authValidation.startMfaEnrollment),
+  authController.startMfaEnrollment
+);
+
+// POST /auth/mfa/enroll/verify - Confirm Admin MFA enrollment
+router.post(
+  '/mfa/enroll/verify',
+  mfaVerifyRateLimiter,
+  validate(authValidation.confirmMfaEnrollment),
+  authController.confirmMfaEnrollment
+);
+
+// POST /auth/mfa/verify - Complete Admin MFA login
+router.post(
+  '/mfa/verify',
+  mfaVerifyRateLimiter,
+  validate(authValidation.verifyMfaLogin),
+  authController.verifyMfaLogin
+);
+
 // POST /auth/refresh - Rotate refresh token
 router.post(
   '/refresh',
   refreshRateLimiter,
-  validate(authValidation.refresh),
+  csrfProtection,
   authController.refresh
 );
 
 // POST /auth/logout - Revoke refresh token
 router.post(
   '/logout',
-  validate(authValidation.logout),
+  csrfProtection,
   authController.logout
 );
 
@@ -116,6 +145,54 @@ router.patch(
   authMiddleware,
   validate(authValidation.updateProfile),
   authController.updateProfile
+);
+
+router.post(
+  '/change-password',
+  authMiddleware,
+  validate(authValidation.changePassword),
+  authController.changePassword
+);
+
+router.get(
+  '/mfa/status',
+  authMiddleware,
+  authController.getMfaStatus
+);
+
+router.post(
+  '/mfa/disable',
+  authMiddleware,
+  mfaVerifyRateLimiter,
+  validate(authValidation.disableMfa),
+  authController.disableMfa
+);
+
+router.post(
+  '/mfa/recovery-codes/regenerate',
+  authMiddleware,
+  mfaVerifyRateLimiter,
+  validate(authValidation.regenerateMfaRecoveryCodes),
+  authController.regenerateMfaRecoveryCodes
+);
+
+router.post(
+  '/account-deletion-request',
+  authMiddleware,
+  validate(authValidation.requestAccountDeletion),
+  authController.requestAccountDeletion
+);
+
+router.get(
+  '/account-deletion-request',
+  authMiddleware,
+  authController.getAccountDeletionRequest
+);
+
+router.delete(
+  '/account-deletion-request',
+  authMiddleware,
+  authController.cancelAccountDeletionRequest
 );
 
 export default router;

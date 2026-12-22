@@ -1,38 +1,126 @@
 import mongoose from 'mongoose';
+import dotenv from 'dotenv';
+import { pathToFileURL } from 'url';
 import { University } from './src/modules/academic/university.model.js';
 import { User } from './src/modules/auth/user.model.js';
-import dotenv from 'dotenv';
+import { RefreshToken } from './src/modules/auth/refreshToken.model.js';
+import { RefreshTokenFamily } from './src/modules/auth/refreshTokenFamily.model.js';
+import { ActivityLog } from './src/shared/models/activityLog.model.js';
 
 dotenv.config();
 
+/**
+ * Extract database name and host from URI for logging (without credentials).
+ */
+export function getDatabaseIdentity(uri) {
+  try {
+    const url = new URL(uri);
+    const host = url.hostname + (url.port ? ':' + url.port : '');
+    const dbName = decodeURIComponent(url.pathname.slice(1));
+    return { host, dbName };
+  } catch {
+    return { host: 'unknown', dbName: 'unknown' };
+  }
+}
+
+/**
+ * Resolve seed mode. Returns 'empty' (default, requires empty DB) or 'wipe' (explicit destructive).
+ */
+export function resolveSeedMode(seedForce) {
+  if (seedForce === 'WIPE') {
+    return 'wipe';
+  }
+  if (seedForce === 'empty' || !seedForce) {
+    return 'empty';
+  }
+  throw new Error(`Invalid SEED_FORCE value: "${seedForce}". Must be "empty" or "WIPE".`);
+}
+
+/**
+ * Validate seed environment and return target + mode.
+ */
+export function resolveSeedTarget({ nodeEnv, mongoUri, seedForce }) {
+  if (nodeEnv !== 'development') {
+    throw new Error('Seed script can only run in NODE_ENV=development');
+  }
+  if (!mongoUri) {
+    throw new Error('MONGODB_URI not configured');
+  }
+
+  let url;
+  try {
+    url = new URL(mongoUri);
+  } catch {
+    throw new Error('MONGODB_URI is not a valid MongoDB URI');
+  }
+
+  const allowedSeedHosts = new Set(['localhost', '127.0.0.1', '::1']);
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!allowedSeedHosts.has(hostname)) {
+    throw new Error(
+      `Host "${hostname || 'unknown'}" is not an allowed local development host. Refusing to seed.`
+    );
+  }
+
+  const { host, dbName } = getDatabaseIdentity(mongoUri);
+  if (!dbName || (!dbName.includes('dev') && !dbName.includes('test'))) {
+    throw new Error(`Database name "${dbName}" does not contain "dev" or "test". Refusing to seed.`);
+  }
+  if (dbName.includes('/') || dbName.includes('\\') || /(^|[-_.])(prod|production|live|main|master)([-_.]|$)|campus[-_]learning[-_]companion/i.test(dbName)) {
+    throw new Error(
+      `Database name "${dbName}" contains a production indicator. Refusing to seed.`
+    );
+  }
+
+  const seedMode = resolveSeedMode(seedForce);
+  return { mongoUri, host, dbName, seedMode };
+}
+
+/**
+ * Decide whether seeding may proceed based on database contents and mode.
+ */
+export function assertDatabaseState({ universityCount, userCount, seedMode }) {
+  if (seedMode === 'empty' && (universityCount > 0 || userCount > 0)) {
+    throw new Error(
+      'Database is not empty. Normal seed mode requires an empty database. ' +
+      'Use SEED_FORCE=WIPE to explicitly allow destructive seeding (DEVELOPMENT ONLY).'
+    );
+  }
+}
+
 async function seed() {
   try {
-    // SAFETY: Prevent production data destruction
-    if (process.env.NODE_ENV !== 'development') {
-      console.error('❌ Seed script can only run in NODE_ENV=development');
-      process.exit(1);
-    }
+    const { mongoUri: dbUri, host, dbName: targetDbName, seedMode } = resolveSeedTarget({
+      nodeEnv: process.env.NODE_ENV,
+      mongoUri: process.env.MONGODB_URI,
+      seedForce: process.env.SEED_FORCE,
+    });
 
-    const dbUri = process.env.MONGODB_URI;
-    if (!dbUri) {
-      console.error('❌ MONGODB_URI not configured');
-      process.exit(1);
-    }
-
-    // SAFETY: Verify database name contains 'dev' or 'test'
-    const dbName = new URL(dbUri).pathname.slice(1);
-    if (!dbName.includes('dev') && !dbName.includes('test')) {
-      console.error(`❌ Database name "${dbName}" does not contain "dev" or "test". Refusing to seed.`);
-      process.exit(1);
-    }
+    // Log database identity (never credentials)
+    console.log(`📍 Target database: ${targetDbName} on ${host}`);
+    console.log(`🔒 Seed mode: ${seedMode}`);
 
     await mongoose.connect(dbUri);
     console.log('✅ Connected to MongoDB');
 
-    // Clear existing data (dev only!)
-    if (process.env.NODE_ENV === 'development') {
+    // Check database state before any destructive operation
+    const universityCount = await University.countDocuments({});
+    const userCount = await User.countDocuments({});
+    console.log(`📊 Current state: ${universityCount} universities, ${userCount} users`);
+
+    assertDatabaseState({ universityCount, userCount, seedMode });
+
+    if (seedMode === 'empty') {
+      console.log('✅ Database is empty - proceeding with seed');
+    } else if (seedMode === 'wipe') {
+      // Explicit wipe mode: log warning and proceed
+      console.warn('⚠️  WIPE MODE: Destructive seeding enabled. All existing data will be deleted.');
+      console.warn('⚠️  This operation cannot be undone.');
       await University.deleteMany({});
       await User.deleteMany({});
+      await RefreshToken.deleteMany({});
+      await RefreshTokenFamily.deleteMany({});
+      await ActivityLog.deleteMany({});
       console.log('✅ Cleared existing data');
     }
 
@@ -115,4 +203,6 @@ async function seed() {
   }
 }
 
-seed();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  seed();
+}

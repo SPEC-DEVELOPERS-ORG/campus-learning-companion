@@ -1,40 +1,43 @@
 # Authentication API Contract
 **Version**: 2.1 - SECURITY IMPROVEMENTS  
-**Last Updated**: Dec 19, 2024  
+**Last Updated**: Dec 22, 2026
 **Backend Lead**: Fuad.S  
 **Frontend Lead**: Sudeys.K  
 
 ## Implementation Status
 
 ✅ **FULLY IMPLEMENTED AND TESTED**
-- All 9 HTTP endpoints operational
+- All core HTTP endpoints operational
 - Request validation (Zod schemas)
 - JWT authentication middleware
 - Role-based authorization
-- 65 tests passing (models, services, HTTP integration)
+- 391 tests passing (models, services, HTTP integration)
 
 ## Recent Changes (v2.1)
 
-**Security Fixes** (Dec 19, 2024):
-1. ✅ **User Enumeration Fix**: `POST /auth/forgot-password` now returns success for non-existent emails (prevents attackers from discovering valid accounts)
-2. ✅ **ID Field Standardization**: `GET /auth/me` and `PATCH /auth/profile` now return `"id"` instead of `"_id"` (consistent with registration/login responses)
+**Security Fixes**:
+1. ✅ **User Enumeration Fix**: `POST /auth/forgot-password` returns generic success for non-existent emails.
+2. ✅ **ID Field Standardization**: `GET /auth/me` and `PATCH /auth/profile` return `"id"` instead of `"_id"`.
+3. ✅ **Refresh Transport**: Refresh tokens use HttpOnly cookies; JSON refresh tokens are no longer returned.
+4. ✅ **CSRF Protection**: `POST /auth/refresh` and `POST /auth/logout` require `X-CSRF-Token` and an allowed origin.
+5. ✅ **Admin MFA**: Admin login requires TOTP MFA enrollment/verification before access or refresh tokens are issued.
 
 ## Current Implementation Limitations
 
-⚠️ **KNOWN LIMITATIONS** - The following are NOT implemented:
+⚠️ **KNOWN LIMITATIONS AND NOTES**:
 
-1. **Email Delivery**: The email adapter is a stub. Verification and password reset emails are NOT sent. Tokens are generated but not delivered to users. For testing, tokens must be extracted from the database or service layer responses.
+1. **Email Delivery**: Email delivery uses Resend when configured. In test mode it uses the mock adapter.
 
 2. **University Email Domain Validation**: Registration and login require a `universityId` parameter. The backend cannot yet derive university from email domain (blocked on Wezir's University model implementation). This means:
    - Frontend must collect `universityId` from users during registration
    - Users cannot self-register without knowing their university's ObjectId
    - Planned: Automatic domain-to-university lookup (e.g., `@ju2.edu.et` → Jimma University)
 
-3. **Rate Limiting**: No rate limiting is enforced. The middleware exists but does not apply limits. Endpoints are vulnerable to brute-force attacks in production.
+3. **Rate Limiting**: Rate limiting is enforced with express-rate-limit on authentication and sensitive endpoints.
 
 4. **CSRF Protection**: No CSRF tokens or double-submit cookies. CORS is configured but does not prevent CSRF attacks. Use SameSite cookie attributes when cookies are implemented.
 
-5. **HttpOnly Cookies**: Refresh tokens are transported in request/response bodies as plain JSON. They are NOT stored in httpOnly cookies. This increases XSS risk. Frontend must store refresh tokens securely (avoid localStorage if possible).
+5. **HttpOnly Cookies**: Refresh tokens are transported in HttpOnly cookies. Access tokens remain in JSON and should be kept in memory. CSRF protection is required for cookie-authenticated state-changing requests.
 
 ---
 
@@ -210,7 +213,7 @@ Content-Type: application/json
 ```
 
 **Limitations**:
-- ⚠️ Verification email is NOT sent (email adapter stub)
+- Verification email delivery requires Resend configuration; tests use the mock adapter.
 - ⚠️ `universityId` is required (domain validation not implemented)
 
 ---
@@ -268,7 +271,7 @@ Content-Type: application/json
 - After verification, user can login
 
 **Limitations**:
-- ⚠️ Token must be obtained from database or service layer (not email)
+- In tests, capture `verificationToken` from the service return value; the database stores only its hash.
 
 ---
 
@@ -317,15 +320,15 @@ Content-Type: application/json
       "emailVerified": true
     },
     "accessToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-    "refreshToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-    "refreshTokenExpiresAt": "2024-12-25T10:30:00.000Z"
+    "refreshTokenExpiresAt": "2024-12-25T10:30:00.000Z",
+    "csrfToken": "csrf-token-value"
   }
 }
 ```
 
 **Token Details**:
 - **accessToken**: JWT, 15-minute lifetime, payload: `{ userId, role, universityId }`
-- **refreshToken**: JWT, 7-day lifetime, stored in database with rotation support
+- **refreshToken**: JWT, 7-day lifetime, delivered as an HttpOnly cookie and stored in the database with rotation support
 - **refreshTokenExpiresAt**: ISO 8601 timestamp
 
 **Error Responses**:
@@ -359,15 +362,11 @@ Rotate refresh token and issue new access token.
 Content-Type: application/json
 ```
 
-**Request Body**:
-```json
-{
-  "refreshToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-}
-```
+**Request Body**: None. The refresh token is read from the HttpOnly `refreshToken` cookie.
 
-**Required Fields**:
-- `refreshToken` - Valid JWT refresh token from login/previous refresh
+**Required Headers**:
+- `X-CSRF-Token` - CSRF token from `/auth/csrf-token`
+- `Origin` or `Referer` - Must match an allowed frontend origin
 
 **Success Response** (200 OK):
 ```json
@@ -375,8 +374,8 @@ Content-Type: application/json
   "success": true,
   "data": {
     "accessToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-    "refreshToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-    "refreshTokenExpiresAt": "2024-12-25T10:30:00.000Z"
+    "refreshTokenExpiresAt": "2024-12-25T10:30:00.000Z",
+    "csrfToken": "csrf-token-value"
   }
 }
 ```
@@ -399,7 +398,7 @@ Content-Type: application/json
 
 **Usage**:
 - Call before access token expires (recommend ~13-minute mark)
-- Store new refresh token, discard old one
+- The rotated refresh token is returned only as an updated HttpOnly cookie
 - If `TOKEN_REUSE_DETECTED`, force user to re-login
 
 ---
@@ -417,15 +416,11 @@ Revoke refresh token (logout from current device).
 Content-Type: application/json
 ```
 
-**Request Body**:
-```json
-{
-  "refreshToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-}
-```
+**Request Body**: None. The refresh token is read from the HttpOnly `refreshToken` cookie.
 
-**Required Fields**:
-- `refreshToken` - Refresh token to revoke
+**Required Headers**:
+- `X-CSRF-Token` - CSRF token from `/auth/csrf-token`
+- `Origin` or `Referer` - Must match an allowed frontend origin
 
 **Success Response** (200 OK):
 ```json
@@ -498,9 +493,8 @@ Content-Type: application/json
 - Token stored as SHA-256 hash in database
 
 **Limitations**:
-- ⚠️ Reset email NOT sent (email adapter stub)
-- ⚠️ Token must be obtained from database for testing
-- ⚠️ `universityId` required (domain validation not implemented)
+- Reset email delivery uses Resend when configured; in tests capture `resetToken` from the service return value.
+- `universityId` is required by the endpoint.
 
 ---
 
@@ -586,7 +580,7 @@ Content-Type: application/json
   "success": true,
   "data": {
     "user": {
-      "_id": "674a8f9e1234567890abcdef",
+      "id": "674a8f9e1234567890abcdef",
       "fullName": "Ahmed Ibrahim",
       "email": "student@ju2.edu.et",
       "role": "student",
@@ -601,7 +595,7 @@ Content-Type: application/json
 ```
 
 **User Object Fields** (Format B):
-- `_id` - User ObjectId (NOTE: underscore prefix, unlike other endpoints)
+- `id` - User ID
 - `fullName` - User's full name
 - `email` - User's email
 - `role` - User role: `"student"`, `"moderator"`, or `"admin"`
@@ -661,7 +655,7 @@ Content-Type: application/json
   "success": true,
   "data": {
     "user": {
-      "_id": "674a8f9e1234567890abcdef",
+      "id": "674a8f9e1234567890abcdef",
       "fullName": "Ahmed Mohamed Ibrahim",
       "email": "student@ju2.edu.et",
       "role": "student",
@@ -684,8 +678,8 @@ Content-Type: application/json
 | 404 | `USER_NOT_FOUND` | User no longer exists |
 
 **Immutable Fields** (cannot be changed via this endpoint):
-- `email` - Use password reset flow to update
-- `password` - Use password reset flow to update
+- `email` - Email changes are not currently supported
+- `password` - Use password reset or change-password flow
 - `role` - Admin-only operation
 - `universityId` - Immutable
 - `emailVerified` - Immutable
@@ -696,6 +690,28 @@ Content-Type: application/json
 
 ---
 
+## Additional Authentication Endpoints
+
+| Method | Path | Auth | Request body | Success data |
+|---|---|---|---|---|
+| POST | `/auth/change-password` | Bearer | `{ currentPassword, newPassword }` | `{ message }`; revokes sessions and clears cookies |
+| POST | `/auth/account-deletion-request` | Bearer | `{ confirmation: "DELETE_MY_ACCOUNT", reason? }` | `201 { request, message }` |
+| GET | `/auth/account-deletion-request` | Bearer | none | `{ request }` or `{ request: null }` |
+| DELETE | `/auth/account-deletion-request` | Bearer | none | `{ request, message }` |
+| GET | `/auth/csrf-token` | none | none | `{ csrfToken }` plus readable CSRF cookie |
+| POST | `/auth/mfa/enroll` | MFA temp token | `{ mfaToken }` | `{ secret, otpauthUrl }` |
+| POST | `/auth/mfa/enroll/verify` | MFA temp token | `{ mfaToken, code, deviceInfo? }` | `{ user, accessToken, refreshTokenExpiresAt, csrfToken, recoveryCodes }` |
+| POST | `/auth/mfa/verify` | MFA temp token | `{ mfaToken, code? , recoveryCode?, deviceInfo? }` | `{ user, accessToken, refreshTokenExpiresAt, csrfToken }` |
+| GET | `/auth/mfa/status` | Bearer | none | `{ enabled, recoveryCodesRemaining }` |
+| POST | `/auth/mfa/disable` | Bearer | `{ password, code? , recoveryCode? }` | `{ message }` |
+| POST | `/auth/mfa/recovery-codes/regenerate` | Bearer | `{ password, code? , recoveryCode? }` | `{ recoveryCodes }` |
+
+`code` or `recoveryCode` is required for MFA verification, disable, and recovery-code regeneration. Recovery codes are returned once and are stored only as hashes.
+
+Refresh cookie attributes: `HttpOnly`; `Path=/api/v1/auth`; `SameSite=Lax` in development and `SameSite=None; Secure` in production; expiry follows the refresh token.
+
+---
+
 ## Error Code Reference
 
 **400 Bad Request**:
@@ -703,6 +719,9 @@ Content-Type: application/json
 - `USER_ALREADY_EXISTS` - Email already registered in university
 - `INVALID_VERIFICATION_TOKEN` - Email verification token invalid/expired
 - `INVALID_RESET_TOKEN` - Password reset token invalid/expired
+- `INVALID_CURRENT_PASSWORD` - Current password is incorrect
+- `NEW_PASSWORD_SAME_AS_CURRENT` - New password matches the current password
+- `ACCOUNT_DELETION_NOT_PENDING` - No pending account deletion request exists
 
 **401 Unauthorized**:
 - `INVALID_CREDENTIALS` - Wrong email or password
@@ -716,12 +735,27 @@ Content-Type: application/json
 - `TOKEN_USER_MISMATCH` - Token user mismatch
 - `AUTHENTICATION_REQUIRED` - Authentication required (middleware)
 - `AUTHENTICATION_FAILED` - Authentication failed (unexpected error)
+- `MISSING_REFRESH_TOKEN` - Refresh cookie is missing
+- `TOKEN_REVOKED` - Session has been invalidated
+- `MFA_REQUIRED` - Admin MFA verification is required
+- `MFA_ENROLLMENT_REQUIRED` - Admin MFA enrollment is required
+- `INVALID_MFA_TOKEN` - MFA challenge token is invalid or expired
+- `INVALID_MFA_CODE` - MFA code or recovery code is invalid
+- `MFA_CODE_REPLAYED` - MFA code has already been used
 
 **403 Forbidden**:
 - `FORBIDDEN` - Insufficient permissions (role-based)
+- `CSRF_TOKEN_MISSING` - CSRF token or cookie is missing
+- `CSRF_TOKEN_INVALID` - CSRF token is invalid
+- `CSRF_ORIGIN_INVALID` - Origin/Referer is not allowed
+- `CORS_ORIGIN_NOT_ALLOWED` - CORS origin is not allowed
 
 **404 Not Found**:
 - `USER_NOT_FOUND` - User does not exist
+
+**409 Conflict**:
+- `ACCOUNT_DELETION_ALREADY_PENDING` - Another account deletion request is pending
+- `PASSWORD_CHANGE_CONFLICT` - Concurrent password change detected
 
 ---
 
@@ -730,22 +764,19 @@ Content-Type: application/json
 ### Setup
 
 - [ ] Configure base URL: `http://localhost:5000/api/v1` (development)
-- [ ] Do NOT set `credentials: 'include'` or `withCredentials: true` (not needed for body-based tokens)
+- [ ] Set `credentials: 'include'` (or `withCredentials: true`) for refresh/logout cookie transport
 - [ ] Handle CORS by ensuring frontend origin is in backend's allowed origins
 
 ### Token Management
 
 - [ ] Store access token in memory (React state/context, NOT localStorage)
-- [ ] Store refresh token in secure storage:
-  - **Best**: sessionStorage (cleared on tab close)
-  - **Acceptable**: localStorage (persist across sessions)
-  - **Avoid**: Plain JavaScript variables (lost on refresh)
-- [ ] Implement automatic token refresh:
-  - Set timer for 13 minutes after login
-  - Call `/auth/refresh` before access token expires
-  - Update stored tokens with response
-- [ ] Clear tokens on logout
-- [ ] Handle `TOKEN_REUSE_DETECTED` by forcing re-login and clearing all tokens
+- [ ] Never store the refresh token in JavaScript storage; it is an HttpOnly cookie
+- [ ] Obtain the CSRF token from `GET /auth/csrf-token` and send `X-CSRF-Token` on refresh/logout
+- [ ] Implement single-flight automatic token refresh:
+  - Call `/auth/refresh` before the access token expires
+  - Update the in-memory access token from the response
+- [ ] Clear auth state on logout
+- [ ] Handle `TOKEN_REVOKED`, `TOKEN_REUSE_DETECTED`, `EMAIL_NOT_VERIFIED`, and `USER_NOT_FOUND` by forcing re-login and clearing state
 
 ### API Client Setup
 
@@ -816,7 +847,7 @@ function normalizeUser(user) {
 2. Validate password client-side (8+ chars, uppercase, lowercase, number, special)
 3. POST `/auth/register`
 4. On success: Show "Check your email" message
-5. ⚠️ **Current workaround**: Since emails aren't sent, provide verification link or extract token from backend logs
+5. In tests, capture the verification token from the service return value; never extract raw tokens from logs
 
 ### Login Flow
 
@@ -824,23 +855,24 @@ function normalizeUser(user) {
 2. POST `/auth/login`
 3. On success:
    - Store `accessToken` in memory
-   - Store `refreshToken` in sessionStorage/localStorage
-   - Set refresh timer (13 minutes)
+   - Do not store the refresh token; it is set as an HttpOnly cookie
+   - Store the CSRF token for refresh/logout
+   - Set a single-flight refresh timer
    - Redirect to dashboard
 4. On `EMAIL_NOT_VERIFIED`: Show message, provide re-verification option
 
 ### Protected Routes
 
 1. Check for access token in state/context
-2. If missing/expired: Call `/auth/refresh` with stored refresh token
+2. If missing/expired: Call `/auth/refresh` with `credentials: 'include'` and the CSRF header
 3. If refresh fails: Redirect to login
 4. On first load: Call `GET /auth/me` to verify session and load user data
 
 ### Logout Flow
 
-1. POST `/auth/logout` with refresh token
+1. POST `/auth/logout` with `credentials: 'include'` and `X-CSRF-Token`
 2. Clear access token from memory
-3. Clear refresh token from storage
+3. Clear the CSRF token from memory
 4. Cancel refresh timer
 5. Clear auth context
 6. Redirect to login page
@@ -883,26 +915,20 @@ curl -X PATCH http://localhost:5000/api/v1/auth/profile \
     "fullName":"Updated Name"
   }'
 
-# Refresh token (replace TOKEN with refreshToken from login)
+# Refresh token (cookie jar must contain the HttpOnly refreshToken cookie)
 curl -X POST http://localhost:5000/api/v1/auth/refresh \
-  -H "Content-Type: application/json" \
-  -d '{
-    "refreshToken":"TOKEN"
-  }'
+  -b cookies.txt -c cookies.txt \
+  -H "X-CSRF-Token: CSRF_TOKEN"
 
 # Logout
 curl -X POST http://localhost:5000/api/v1/auth/logout \
-  -H "Content-Type: application/json" \
-  -d '{
-    "refreshToken":"TOKEN"
-  }'
+  -b cookies.txt -c cookies.txt \
+  -H "X-CSRF-Token: CSRF_TOKEN"
 ```
 
 ### Automated Tests
 
-Backend includes 65 passing tests:
-- 13 User model tests
-- 15 RefreshToken model tests
+Backend test runner: `bash backend/run-all-tests.sh` (currently 391 passing tests).
 - 14 Auth service tests
 - 23 HTTP integration tests
 

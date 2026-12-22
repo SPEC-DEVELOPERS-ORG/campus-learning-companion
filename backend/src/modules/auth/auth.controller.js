@@ -17,6 +17,18 @@ import * as emailService from '../../shared/services/email.service.js';
 import { sendSuccess } from '../../shared/utils/response.js';
 import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
 import { AppError } from '../../shared/errors/AppError.js';
+import {
+  ACTIVITY_ACTIONS,
+  getActivityContext,
+  recordActivity,
+} from '../../shared/services/activityLog.service.js';
+import { ensureCsrfToken } from '../../shared/middleware/csrf.middleware.js';
+import {
+  REFRESH_COOKIE_NAME,
+  clearCsrfCookie,
+  clearRefreshCookie,
+  setRefreshCookie,
+} from './auth.cookies.js';
 
 /**
  * Async handler wrapper to catch errors and pass to Express error handler.
@@ -67,6 +79,16 @@ export const register = asyncHandler(async (req, res) => {
     console.error(`[Auth] Failed to send verification email to ${email}`);
   }
 
+  await recordActivity({
+    universityId: result.user.universityId,
+    actorId: result.user.id,
+    action: ACTIVITY_ACTIONS.USER_REGISTERED,
+    entityType: 'User',
+    entityId: result.user.id,
+    metadata: { role: result.user.role },
+    context: getActivityContext(req),
+  });
+
   return sendSuccess(
     res,
     {
@@ -86,6 +108,15 @@ export const verifyEmail = asyncHandler(async (req, res) => {
 
   const user = await authService.verifyEmail(token);
 
+  await recordActivity({
+    universityId: user.universityId,
+    actorId: user.id,
+    action: ACTIVITY_ACTIONS.EMAIL_VERIFIED,
+    entityType: 'User',
+    entityId: user.id,
+    context: getActivityContext(req),
+  });
+
   return sendSuccess(res, {
     user,
     message: 'Email verified successfully. You can now log in.',
@@ -99,14 +130,66 @@ export const verifyEmail = asyncHandler(async (req, res) => {
 export const login = asyncHandler(async (req, res) => {
   const { email, password, universityId, deviceInfo } = req.validated.body;
 
-  const result = await authService.login({
-    email,
-    password,
-    universityId,
-    deviceInfo,
+  let result;
+  try {
+    result = await authService.login({
+      email,
+      password,
+      universityId,
+      deviceInfo,
+    });
+  } catch (err) {
+    if (
+      err instanceof AppError &&
+      ['INVALID_CREDENTIALS', 'EMAIL_NOT_VERIFIED'].includes(err.code)
+    ) {
+      await recordActivity({
+        universityId,
+        action: ACTIVITY_ACTIONS.LOGIN_FAILED,
+        entityType: 'User',
+        metadata: { reason: err.code },
+        context: getActivityContext(req),
+      });
+    }
+    throw err;
+  }
+
+  if (result.mfaRequired || result.mfaEnrollmentRequired) {
+    await recordActivity({
+      universityId: result.user.universityId,
+      actorId: result.user.id,
+      action: ACTIVITY_ACTIONS.MFA_CHALLENGE_ISSUED,
+      entityType: 'User',
+      entityId: result.user.id,
+      metadata: {
+        mfaRequired: Boolean(result.mfaRequired),
+        enrollmentRequired: Boolean(result.mfaEnrollmentRequired),
+      },
+      context: getActivityContext(req),
+    });
+
+    return sendSuccess(res, result);
+  }
+
+  await recordActivity({
+    universityId: result.user.universityId,
+    actorId: result.user.id,
+    action: ACTIVITY_ACTIONS.LOGIN_SUCCESS,
+    entityType: 'User',
+    entityId: result.user.id,
+    metadata: { deviceInfo: deviceInfo || 'unknown' },
+    context: getActivityContext(req),
   });
 
-  return sendSuccess(res, result);
+  const csrfToken = ensureCsrfToken(req, res, { rotate: true });
+  setRefreshCookie(res, result.refreshToken, result.refreshTokenExpiresAt);
+
+  return sendSuccess(res, {
+    user: result.user,
+    accessToken: result.accessToken,
+    refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+    csrfToken,
+  });
 });
 
 /**
@@ -114,11 +197,30 @@ export const login = asyncHandler(async (req, res) => {
  * Rotate refresh token and issue new access token.
  */
 export const refresh = asyncHandler(async (req, res) => {
-  const { refreshToken } = req.validated.body;
+  const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
 
-  const result = await authService.refresh(refreshToken);
+  if (!refreshToken) {
+    throw new AppError(
+      'Refresh token is required',
+      HTTP_STATUS.UNAUTHORIZED,
+      'MISSING_REFRESH_TOKEN'
+    );
+  }
 
-  return sendSuccess(res, result);
+  try {
+    const result = await authService.refresh(refreshToken, getActivityContext(req));
+    const csrfToken = ensureCsrfToken(req, res);
+    setRefreshCookie(res, result.refreshToken, result.refreshTokenExpiresAt);
+
+    return sendSuccess(res, {
+      accessToken: result.accessToken,
+      refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+      csrfToken,
+    });
+  } catch (error) {
+    clearRefreshCookie(res);
+    throw error;
+  }
 });
 
 /**
@@ -126,13 +228,29 @@ export const refresh = asyncHandler(async (req, res) => {
  * Revoke refresh token (logout from current device).
  */
 export const logout = asyncHandler(async (req, res) => {
-  const { refreshToken } = req.validated.body;
+  const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
 
-  await authService.logout(refreshToken);
+  try {
+    if (refreshToken) {
+      await authService.logout(refreshToken, getActivityContext(req));
+    }
+  } catch (error) {
+    if (!(error instanceof AppError) || error.statusCode !== HTTP_STATUS.UNAUTHORIZED) {
+      throw error;
+    }
+  } finally {
+    clearRefreshCookie(res);
+    clearCsrfCookie(res);
+  }
 
   return sendSuccess(res, {
     message: 'Logged out successfully',
   });
+});
+
+export const getCsrfToken = asyncHandler(async (req, res) => {
+  const csrfToken = ensureCsrfToken(req, res);
+  return sendSuccess(res, { csrfToken });
 });
 
 /**
@@ -156,6 +274,15 @@ export const resendVerificationEmail = asyncHandler(async (req, res) => {
     if (!emailResult.success) {
       console.error(`[Auth] Failed to resend verification email to ${email}`);
     }
+
+    await recordActivity({
+      universityId,
+      actorId: result.user.id,
+      action: ACTIVITY_ACTIONS.EMAIL_VERIFICATION_REQUESTED,
+      entityType: 'User',
+      entityId: result.user.id,
+      context: getActivityContext(req),
+    });
   }
 
   // Always return generic success (prevents user enumeration)
@@ -185,6 +312,15 @@ export const forgotPassword = asyncHandler(async (req, res) => {
     if (!emailResult.success) {
       console.error(`[Auth] Failed to send password reset email to ${email}`);
     }
+
+    await recordActivity({
+      universityId,
+      actorId: result.user.id,
+      action: ACTIVITY_ACTIONS.PASSWORD_RESET_REQUESTED,
+      entityType: 'User',
+      entityId: result.user.id,
+      context: getActivityContext(req),
+    });
   }
 
   // Always return generic success (prevents user enumeration)
@@ -200,7 +336,10 @@ export const forgotPassword = asyncHandler(async (req, res) => {
 export const resetPassword = asyncHandler(async (req, res) => {
   const { token, newPassword } = req.validated.body;
 
-  const user = await authService.resetPassword({ token, newPassword });
+  const user = await authService.resetPassword(
+    { token, newPassword },
+    getActivityContext(req)
+  );
 
   // Send password changed notification (async, don't block response)
   const emailResult = await emailService.sendPasswordChangedNotification({
@@ -213,10 +352,163 @@ export const resetPassword = asyncHandler(async (req, res) => {
     console.error(`[Auth] Failed to send password changed notification to ${user.email}`);
   }
 
+  clearRefreshCookie(res);
+  clearCsrfCookie(res);
+
   return sendSuccess(res, {
     user,
     message: 'Password reset successful. Please log in with your new password.',
   });
+});
+
+export const changePassword = asyncHandler(async (req, res) => {
+  const { userId } = req.user;
+  const { currentPassword, newPassword } = req.validated.body;
+
+  const user = await authService.changePassword(
+    { userId, currentPassword, newPassword },
+    getActivityContext(req)
+  );
+
+  const emailResult = await emailService.sendPasswordChangedNotification({
+    email: user.email,
+    fullName: user.fullName,
+  });
+
+  if (!emailResult.success) {
+    console.error(`[Auth] Failed to send password changed notification to ${user.email}`);
+  }
+
+  clearRefreshCookie(res);
+  clearCsrfCookie(res);
+
+  return sendSuccess(res, {
+    message: 'Password changed successfully. Please log in again.',
+  });
+});
+
+export const requestAccountDeletion = asyncHandler(async (req, res) => {
+  const { userId } = req.user;
+  const { reason } = req.validated.body;
+
+  const request = await authService.requestAccountDeletion(
+    { userId, reason },
+    getActivityContext(req)
+  );
+
+  return sendSuccess(
+    res,
+    {
+      request,
+      message: 'Account deletion request submitted.',
+    },
+    HTTP_STATUS.CREATED
+  );
+});
+
+export const getAccountDeletionRequest = asyncHandler(async (req, res) => {
+  const { userId } = req.user;
+
+  const request = await authService.getAccountDeletionRequest(userId);
+
+  return sendSuccess(res, { request });
+});
+
+export const cancelAccountDeletionRequest = asyncHandler(async (req, res) => {
+  const { userId } = req.user;
+
+  const request = await authService.cancelAccountDeletionRequest(
+    userId,
+    getActivityContext(req)
+  );
+
+  return sendSuccess(res, {
+    request,
+    message: 'Account deletion request cancelled.',
+  });
+});
+
+export const startMfaEnrollment = asyncHandler(async (req, res) => {
+  const { mfaToken } = req.validated.body;
+
+  const result = await authService.startMfaEnrollment(
+    { mfaToken },
+    getActivityContext(req)
+  );
+
+  return sendSuccess(res, result);
+});
+
+export const confirmMfaEnrollment = asyncHandler(async (req, res) => {
+  const { mfaToken, code, deviceInfo } = req.validated.body;
+
+  const result = await authService.confirmMfaEnrollment(
+    { mfaToken, code, deviceInfo },
+    getActivityContext(req)
+  );
+
+  const csrfToken = ensureCsrfToken(req, res, { rotate: true });
+  setRefreshCookie(res, result.refreshToken, result.refreshTokenExpiresAt);
+
+  return sendSuccess(res, {
+    user: result.user,
+    accessToken: result.accessToken,
+    refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+    csrfToken,
+    recoveryCodes: result.recoveryCodes,
+  });
+});
+
+export const verifyMfaLogin = asyncHandler(async (req, res) => {
+  const { mfaToken, code, recoveryCode, deviceInfo } = req.validated.body;
+
+  const result = await authService.verifyMfaLogin(
+    { mfaToken, code, recoveryCode, deviceInfo },
+    getActivityContext(req)
+  );
+
+  const csrfToken = ensureCsrfToken(req, res, { rotate: true });
+  setRefreshCookie(res, result.refreshToken, result.refreshTokenExpiresAt);
+
+  return sendSuccess(res, {
+    user: result.user,
+    accessToken: result.accessToken,
+    refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+    csrfToken,
+  });
+});
+
+export const getMfaStatus = asyncHandler(async (req, res) => {
+  const { userId } = req.user;
+  const status = await authService.getMfaStatus(userId);
+  return sendSuccess(res, status);
+});
+
+export const disableMfa = asyncHandler(async (req, res) => {
+  const { userId } = req.user;
+  const { password, code, recoveryCode } = req.validated.body;
+
+  const result = await authService.disableMfa(
+    { userId, password, code, recoveryCode },
+    getActivityContext(req)
+  );
+
+  clearRefreshCookie(res);
+  clearCsrfCookie(res);
+
+  return sendSuccess(res, result);
+});
+
+export const regenerateMfaRecoveryCodes = asyncHandler(async (req, res) => {
+  const { userId } = req.user;
+  const { password, code, recoveryCode } = req.validated.body;
+
+  const result = await authService.regenerateMfaRecoveryCodes(
+    { userId, password, code, recoveryCode },
+    getActivityContext(req)
+  );
+
+  return sendSuccess(res, result);
 });
 
 /**
@@ -268,8 +560,19 @@ export const authController = {
   login,
   refresh,
   logout,
+  getCsrfToken,
   forgotPassword,
   resetPassword,
+  changePassword,
+  requestAccountDeletion,
+  getAccountDeletionRequest,
+  cancelAccountDeletionRequest,
+  startMfaEnrollment,
+  confirmMfaEnrollment,
+  verifyMfaLogin,
+  getMfaStatus,
+  disableMfa,
+  regenerateMfaRecoveryCodes,
   getCurrentUser,
   getPublicProfile,
   updateProfile,

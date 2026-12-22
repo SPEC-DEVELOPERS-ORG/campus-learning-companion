@@ -8,7 +8,8 @@
 import mongoose from 'mongoose';
 import { University } from './university.model.js';
 import { User } from '../auth/user.model.js';
-import { validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
+import * as authService from '../auth/auth.service.js';
+import { validateTestDatabase, getTestDatabaseUri } from '../../shared/utils/testDatabaseGuard.js';
 
 console.log('\n========================================');
 console.log('UNIVERSITY MODEL INTEGRATION TESTS');
@@ -35,7 +36,7 @@ async function runTests() {
     
     console.log('--- Test Database Guard ---\n');
     
-    const dbUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/campus-learning-test';
+    const dbUri = getTestDatabaseUri(process.env.MONGODB_URI);
     
     try {
       validateTestDatabase(dbUri);
@@ -52,9 +53,7 @@ async function runTests() {
     await mongoose.connect(dbUri);
     console.log('✅ Connected to test database\n');
 
-    // Clear test data
-    await University.deleteMany({});
-    await User.deleteMany({});
+    // No deleteMany - database is fresh per run
 
     // ========================================================================
     // CANONICAL SCHEMA TESTS
@@ -260,11 +259,12 @@ async function runTests() {
       'University email returns only matching university'
     );
 
-    // Test 19: Non-existent domain returns empty array
+    // Test 19: Non-existent domain falls back to personal-email universities
     const universitiesForUnknown = await University.findByEmailDomain('test@unknown.edu');
     assert(
-      universitiesForUnknown.length === 0,
-      'Non-existent university domain returns empty array'
+      universitiesForUnknown.length === expectedCount &&
+      universitiesForUnknown.every(u => u.settings.allowPersonalEmails === true),
+      `Non-existent university domain falls back to allowPersonalEmails=true universities (expected ${expectedCount}, got ${universitiesForUnknown.length})`
     );
 
     // Test 20: Invalid email returns empty array
@@ -307,8 +307,10 @@ async function runTests() {
     });
     const universitiesForInactive = await University.findByEmailDomain('test@inactive.edu');
     assert(
-      universitiesForInactive.length === 0,
-      'Inactive university not returned even with matching domain'
+      !universitiesForInactive.some(u => u.emailDomain === 'inactive.edu') &&
+      universitiesForInactive.length === expectedCount &&
+      universitiesForInactive.every(u => u.settings.allowPersonalEmails === true && u.isActive),
+      'Inactive university domain not matched; falls back to active personal-email universities'
     );
     const universitiesForPersonalAtInactive = await University.findByEmailDomain('test@gmail.com');
     assert(
@@ -429,28 +431,26 @@ async function runTests() {
       'Same Gmail can be registered at multiple universities (multi-tenancy)'
     );
 
-    // Test 26: checkEmail flow - existing email
-    const usersWithJohnEmail = await User.find({ email: 'john@gmail.com' }).select('universityId');
-    const universityIdsForJohn = [...new Set(usersWithJohnEmail.map(u => u.universityId.toString()))];
-    const universitiesForJohn = await University.find({
-      _id: { $in: universityIdsForJohn },
-      isActive: true,
-    });
-    
+    // Test 26: checkEmail does not reveal account existence
+    const resultForExistingEmail = await authService.checkEmail('john@gmail.com');
+    const expectedPersonalEmailCount = 4; // jimma, jimma2, stanford, aau all allow personal
     assert(
-      universitiesForJohn.length === 2 && // Stanford and Jimma
-      universitiesForJohn.some(u => u.emailDomain === 'stanford.edu') &&
-      universitiesForJohn.some(u => u.emailDomain === 'ju.edu.et'),
-      'checkEmail flow: existing email returns universities where user has accounts'
+      !Object.prototype.hasOwnProperty.call(resultForExistingEmail, 'exists') &&
+      resultForExistingEmail.universities.length === expectedPersonalEmailCount &&
+      resultForExistingEmail.universities.every(u => u.id && u.name),
+      `checkEmail flow: existing email returns only domain-eligible universities without exists flag (expected ${expectedPersonalEmailCount}, got ${resultForExistingEmail.universities.length})`
     );
 
-    // Test 27: checkEmail flow - new email
-    const universitiesForNewEmail = await University.findByEmailDomain('newuser@gmail.com');
-    const expectedNewEmailCount = 4; // jimma, jimma2, stanford, aau all allow personal
+    // Test 27: checkEmail discovers universities by domain policy (same for new email)
+    const resultForNewEmail = await authService.checkEmail('newuser@gmail.com');
+    const resultForUniversityEmail = await authService.checkEmail('jane@stanford.edu');
     assert(
-      universitiesForNewEmail.length === expectedNewEmailCount &&
-      universitiesForNewEmail.every(u => u.settings.allowPersonalEmails === true),
-      `checkEmail flow: new Gmail returns universities with allowPersonalEmails=true (expected ${expectedNewEmailCount}, got ${universitiesForNewEmail.length})`
+      !Object.prototype.hasOwnProperty.call(resultForNewEmail, 'exists') &&
+      resultForNewEmail.universities.length === expectedPersonalEmailCount &&
+      resultForNewEmail.universities.every(u => u.id) &&
+      resultForUniversityEmail.universities.length === 1 &&
+      resultForUniversityEmail.universities[0].name === 'Stanford University',
+      'checkEmail flow: university discovery depends only on domain policy'
     );
 
     // ========================================================================
