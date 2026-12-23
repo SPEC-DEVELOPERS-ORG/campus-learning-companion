@@ -199,9 +199,38 @@ function assert(condition, message) {
         requestId: 'activity-forgot-req',
       }).lean();
       assert(log, 'PASSWORD_RESET_REQUESTED log must exist');
-      assert(log.actorId.toString() === user._id.toString(), 'Actor must be user');
+      assert(!log.actorId, 'Unauthenticated reset request must not attach an actor');
+      assert(log.entityId === user._id.toString(), 'Reset request must target the account');
       assert(!JSON.stringify(log).includes(email), 'Log must not contain email PII');
       assert(!JSON.stringify(log).includes('passwordResetToken'), 'Log must not contain reset token');
+    });
+
+    await test('Resend-verification logs without attributing unauthenticated caller as actor', async () => {
+      const email = 'activity-resend@activity-test.edu';
+      const user = await User.create({
+        email,
+        password: 'SecurePass123!',
+        fullName: 'Activity Resend',
+        role: 'student',
+        universityId,
+        emailVerified: false,
+      });
+
+      await request(app)
+        .post('/api/v1/auth/resend-verification')
+        .set('x-request-id', 'activity-resend-req')
+        .send({ email, universityId: universityId.toString() })
+        .expect(200);
+
+      const log = await ActivityLog.findOne({
+        action: 'EMAIL_VERIFICATION_REQUESTED',
+        requestId: 'activity-resend-req',
+      }).lean();
+      assert(log, 'EMAIL_VERIFICATION_REQUESTED log must exist');
+      assert(!log.actorId, 'Unauthenticated resend request must not attach an actor');
+      assert(log.entityId === user._id.toString(), 'Resend request must target the account');
+      assert(!JSON.stringify(log).includes(email), 'Log must not contain email PII');
+      assert(!JSON.stringify(log).includes('verificationToken'), 'Log must not contain verification token');
     });
 
     await test('Oversized activity metadata is truncated to the schema limits', async () => {

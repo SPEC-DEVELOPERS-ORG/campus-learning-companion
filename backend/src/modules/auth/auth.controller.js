@@ -303,7 +303,7 @@ export const resendVerificationEmail = asyncHandler(async (req, res) => {
 
     await recordActivity({
       universityId,
-      actorId: result.user.id,
+      actorId: null,
       action: ACTIVITY_ACTIONS.EMAIL_VERIFICATION_REQUESTED,
       entityType: 'User',
       entityId: result.user.id,
@@ -341,7 +341,7 @@ export const forgotPassword = asyncHandler(async (req, res) => {
 
     await recordActivity({
       universityId,
-      actorId: result.user.id,
+      actorId: null,
       action: ACTIVITY_ACTIONS.PASSWORD_RESET_REQUESTED,
       entityType: 'User',
       entityId: result.user.id,
@@ -527,10 +527,10 @@ export const disableMfa = asyncHandler(async (req, res) => {
 
 export const regenerateMfaRecoveryCodes = asyncHandler(async (req, res) => {
   const { userId } = req.user;
-  const { password, code, recoveryCode } = req.validated.body;
+  const { password, code } = req.validated.body;
 
   const result = await authService.regenerateMfaRecoveryCodes(
-    { userId, password, code, recoveryCode },
+    { userId, password, code },
     getActivityContext(req)
   );
 

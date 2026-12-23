@@ -1251,7 +1251,7 @@ export async function disableMfa(
 }
 
 export async function regenerateMfaRecoveryCodes(
-  { userId, password, code, recoveryCode },
+  { userId, password, code },
   activityContext = {}
 ) {
   const user = await User.findById(userId).select(
@@ -1271,7 +1271,7 @@ export async function regenerateMfaRecoveryCodes(
     throw new AppError('Current password is incorrect', HTTP_STATUS.BAD_REQUEST, 'INVALID_CURRENT_PASSWORD');
   }
 
-  await verifyMfaCode(user, { code, recoveryCode }, activityContext);
+  await verifyMfaCode(user, { code }, activityContext);
 
   const recoveryCodes = generateRecoveryCodes();
   user.mfaRecoveryCodes = recoveryCodes.map(hashRecoveryCode);

@@ -150,15 +150,10 @@ export const authValidation = {
   }),
 
   regenerateMfaRecoveryCodes: z.object({
-    body: z
-      .object({
-        password: z.string().min(1, 'Password is required'),
-        code: z.string().trim().regex(/^\d{6}$/, 'MFA code must be 6 digits').optional(),
-        recoveryCode: z.string().trim().min(1, 'Recovery code is required').optional(),
-      })
-      .refine((data) => Boolean(data.code || data.recoveryCode), {
-        message: 'Either code or recoveryCode is required',
-      }),
+    body: z.object({
+      password: z.string().min(1, 'Password is required'),
+      code: z.string().trim().regex(/^\d{6}$/, 'MFA code must be 6 digits'),
+    }),
   }),
 
   requestAccountDeletion: z.object({

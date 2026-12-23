@@ -441,7 +441,7 @@ Success sets a newly rotated `refreshToken` cookie and returns the existing vali
 | 401 | `TOKEN_REVOKED` | Session invalidated (password change/reset, version mismatch) |
 | 401 | `USER_NOT_FOUND` | Account no longer exists |
 | 401 | `MFA_ENROLLMENT_REQUIRED` / `MFA_REQUIRED` | Admin account requires MFA |
-| 403 | `CSRF_TOKEN_MISSING` / `CSRF_TOKEN_INVALID` / `CSRF_ORIGIN_INVALID` | CSRF or origin check failed |
+| 403 | `CSRF_TOKEN_MISSING` / `CSRF_TOKEN_INVALID` / `CSRF_ORIGIN_REQUIRED` / `CSRF_ORIGIN_INVALID` | CSRF or origin check failed |
 | 500 | `INTERNAL_ERROR` | Unexpected server/infrastructure failure (generic message) |
 
 **Refresh Cookie Behavior**:
@@ -497,7 +497,7 @@ Cookie: refreshToken=<cookie>; csrfToken=<cookie>
 **Error Responses**:
 | Status | Error Code | Description |
 |--------|------------|-------------|
-| 403 | `CSRF_TOKEN_MISSING` / `CSRF_TOKEN_INVALID` / `CSRF_ORIGIN_INVALID` | CSRF or origin check failed before controller |
+| 403 | `CSRF_TOKEN_MISSING` / `CSRF_TOKEN_INVALID` / `CSRF_ORIGIN_REQUIRED` / `CSRF_ORIGIN_INVALID` | CSRF or origin check failed before controller |
 | 500 | `INTERNAL_ERROR` | Unexpected server failure (cookies are still cleared in `finally`) |
 
 **Behavior**:
@@ -819,9 +819,9 @@ Get a user's public profile. The authenticated user's own profile is served by `
 | POST | `/auth/mfa/verify` | MFA temp token | `{ mfaToken, code? , recoveryCode?, deviceInfo? }` | `{ user, accessToken, refreshTokenExpiresAt, csrfToken }` |
 | GET | `/auth/mfa/status` | Bearer | none | `{ enabled, recoveryCodesRemaining }` |
 | POST | `/auth/mfa/disable` | Bearer | `{ password, code? , recoveryCode? }` | `{ message }` |
-| POST | `/auth/mfa/recovery-codes/regenerate` | Bearer | `{ password, code? , recoveryCode? }` | `{ recoveryCodes }` |
+| POST | `/auth/mfa/recovery-codes/regenerate` | Bearer | `{ password, code }` | `{ recoveryCodes }` |
 
-`code` or `recoveryCode` is required for MFA verification, disable, and recovery-code regeneration. Recovery codes are returned once and are stored only as hashes.
+`code` is required for recovery-code regeneration and must be a current TOTP code; recovery codes cannot authorize regeneration. `code` or `recoveryCode` is required for MFA verification and disable. Recovery codes are returned once and are stored only as hashes. An administrator relying only on recovery codes should disable MFA (using password and a recovery code) and re-enroll rather than replace the set.
 
 Cookie attributes:
 - `refreshToken`: `HttpOnly`; `Path=/api/v1/auth`; `SameSite=Lax` in development and `SameSite=None; Secure` in production; expiry follows the refresh token.
@@ -841,7 +841,7 @@ Cookie attributes:
 - `POST /auth/refresh` and `POST /auth/logout` run CSRF protection.
 - Both require the `csrfToken` cookie and a matching `X-CSRF-Token` header (HMAC-validated double-submit token).
 - Both require an allowed `Origin` or `Referer` (`CLIENT_URL` or `DASHBOARD_URL`); in `NODE_ENV=test`, a missing origin is tolerated, but a present disallowed origin is rejected.
-- Missing CSRF data returns `403 CSRF_TOKEN_MISSING`; mismatch/invalid token returns `403 CSRF_TOKEN_INVALID`; disallowed/missing origin returns `403 CSRF_ORIGIN_INVALID` (or `CORS_ORIGIN_NOT_ALLOWED` at CORS layer).
+- Missing CSRF data returns `403 CSRF_TOKEN_MISSING`; mismatch/invalid token returns `403 CSRF_TOKEN_INVALID`; both `Origin` and `Referer` missing outside test mode returns `403 CSRF_ORIGIN_REQUIRED`; disallowed origin returns `403 CSRF_ORIGIN_INVALID` (or `CORS_ORIGIN_NOT_ALLOWED` at CORS layer).
 - CSRF failures occur before controller logic and do not clear the refresh cookie.
 
 ---
@@ -896,6 +896,7 @@ Canonical roles (`ROLES`): `student`, `moderator`, `admin`.
 - `FORBIDDEN` - Insufficient permissions (role-based)
 - `CSRF_TOKEN_MISSING` - CSRF token or cookie is missing
 - `CSRF_TOKEN_INVALID` - CSRF token is invalid
+- `CSRF_ORIGIN_REQUIRED` - Both `Origin` and `Referer` are missing outside test mode
 - `CSRF_ORIGIN_INVALID` - Origin/Referer is not allowed
 - `CORS_ORIGIN_NOT_ALLOWED` - CORS origin is not allowed
 
@@ -930,7 +931,8 @@ Canonical roles (`ROLES`): `student`, `moderator`, `admin`.
 - [ ] Clear auth state on logout
 - [ ] On definitive refresh 401 codes (`INVALID_REFRESH_TOKEN`, `TOKEN_REUSE_DETECTED`, `TOKEN_REVOKED`, `USER_NOT_FOUND`, etc.), force re-login and clear state
 - [ ] On refresh 5xx, do not assume the session is invalid; the backend preserves the refresh cookie
-- [ ] Handle `TOKEN_REVOKED`, `TOKEN_REUSE_DETECTED`, `EMAIL_NOT_VERIFIED`, and `USER_NOT_FOUND` on protected requests by forcing re-login and clearing state
+- [ ] On authentication failures (`TOKEN_REVOKED`, `TOKEN_REUSE_DETECTED`, `EMAIL_NOT_VERIFIED`, or `USER_NOT_FOUND` from a session endpoint such as `/auth/me`), force re-login and clear state
+- [ ] Treat `USER_NOT_FOUND` from a public-profile request (`GET /auth/users/:id/profile`) as a profile-not-found error; do not clear the requester's valid session
 
 ### API Client Setup
 

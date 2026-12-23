@@ -39,7 +39,7 @@ Registration validates the selected university's policy (`allowPersonalEmails=tr
 ## 📋 Test Credentials
 
 ### University
-- **ID**: `6b290ede6cea439ead2a3c2f`
+- **ID**: Use the `University ID` printed by `backend/seed-dev.js` when seeding, or the eligible university `id` returned by `POST /api/v1/auth/check-email`
 - **Name**: Jimma University
 - **Allows personal emails**: Yes
 
@@ -83,7 +83,7 @@ curl -X POST http://localhost:5000/api/v1/auth/check-email \
 ### 2. Login
 
 ```javascript
-// After getting universityId from check-email
+// Use UNIVERSITY_ID printed by backend/seed-dev.js or returned by check-email
 const response = await fetch('http://localhost:5000/api/v1/auth/login', {
   method: 'POST',
   credentials: 'include',
@@ -91,7 +91,7 @@ const response = await fetch('http://localhost:5000/api/v1/auth/login', {
   body: JSON.stringify({
     email: 'test@gmail.com',
     password: 'Password123!',
-    universityId: '6b290ede6cea439ead2a3c2f'
+    universityId: '<UNIVERSITY_ID>'
   })
 });
 
@@ -111,14 +111,14 @@ curl -X POST http://localhost:5000/api/v1/auth/login \
   -d '{
     "email": "test@gmail.com",
     "password": "Password123!",
-    "universityId": "6b290ede6cea439ead2a3c2f"
+    "universityId": "<UNIVERSITY_ID>"
   }'
 ```
 
 ### 3. Register New User
 
 ```javascript
-// After getting universityId from check-email
+// Use UNIVERSITY_ID printed by backend/seed-dev.js or returned by check-email
 const response = await fetch('http://localhost:5000/api/v1/auth/register', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -126,7 +126,7 @@ const response = await fetch('http://localhost:5000/api/v1/auth/register', {
     email: 'newuser@gmail.com',
     password: 'SecurePassword123!',
     fullName: 'New User',
-    universityId: '6b290ede6cea439ead2a3c2f'
+    universityId: '<UNIVERSITY_ID>'
   })
 });
 
@@ -142,7 +142,7 @@ curl -X POST http://localhost:5000/api/v1/auth/register \
     "email": "newuser@gmail.com",
     "password": "SecurePassword123!",
     "fullName": "New User",
-    "universityId": "6b290ede6cea439ead2a3c2f"
+    "universityId": "<UNIVERSITY_ID>"
   }'
 ```
 
@@ -167,7 +167,7 @@ const { user } = data;
 # First login to get token
 TOKEN=$(curl -s -X POST http://localhost:5000/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"test@gmail.com","password":"Password123!","universityId":"6b290ede6cea439ead2a3c2f"}' \
+  -d '{"email":"test@gmail.com","password":"Password123!","universityId":"<UNIVERSITY_ID>"}' \
   | jq -r '.data.accessToken')
 
 # Then use token
@@ -327,7 +327,7 @@ Use the curl commands above or import this Postman collection:
 
 **Base URL**: `http://localhost:5000/api/v1`
 
-**Collection**:
+**Collection** (replace `<UNIVERSITY_ID>` with the ID printed by `backend/seed-dev.js` or returned by `POST /api/v1/auth/check-email`):
 ```json
 {
   "info": { "name": "Campus Learning Companion Auth" },
@@ -350,7 +350,7 @@ Use the curl commands above or import this Postman collection:
         "url": "{{baseUrl}}/auth/login",
         "body": {
           "mode": "raw",
-          "raw": "{\"email\": \"test@gmail.com\", \"password\": \"Password123!\", \"universityId\": \"6b290ede6cea439ead2a3c2f\"}"
+          "raw": "{\"email\": \"test@gmail.com\", \"password\": \"Password123!\", \"universityId\": \"<UNIVERSITY_ID>\"}"
         }
       }
     }
@@ -407,9 +407,7 @@ npm run dev
 
 ### "Invalid universityId"
 
-Use the test university ID: `6b290ede6cea439ead2a3c2f`
-
-Or get it from:
+Use the `University ID` printed when you run `backend/seed-dev.js`, or get the eligible university `id` from:
 ```bash
 curl -X POST http://localhost:5000/api/v1/auth/check-email \
   -H "Content-Type: application/json" \

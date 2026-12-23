@@ -323,6 +323,34 @@ function nextTotp(secret) {
       assert(oldCode.body.error.code === 'INVALID_MFA_CODE', 'Old recovery code must be invalid');
     });
 
+    await runTest('Recovery-code regeneration rejects recovery-code proof and preserves the set', async () => {
+      const secret = generateTotpSecret();
+      const admin = await createAdmin('admin-regenerate-recovery@mfa-test.edu', {
+        withMfa: true,
+        secret,
+        recoveryCodes: [RECOVERY_CODE],
+      });
+      const loginRes = await login(admin.email).expect(200);
+      const verifyRes = await request(app)
+        .post('/api/v1/auth/mfa/verify')
+        .send({ mfaToken: loginRes.body.data.mfaToken, code: generateTotp(secret) })
+        .expect(200);
+
+      const regenerateRes = await request(app)
+        .post('/api/v1/auth/mfa/recovery-codes/regenerate')
+        .set('Authorization', `Bearer ${verifyRes.body.data.accessToken}`)
+        .send({ password: PASSWORD, recoveryCode: RECOVERY_CODE })
+        .expect(400);
+      assert(regenerateRes.body.error.code === 'VALIDATION_ERROR', 'Recovery code must not be accepted as proof');
+
+      const stored = await User.findById(admin._id).select('+mfaRecoveryCodes');
+      assert(stored.mfaRecoveryCodes.length === 1, 'Existing recovery codes must be preserved');
+      assert(
+        stored.mfaRecoveryCodes[0] === hashRecoveryCode(RECOVERY_CODE),
+        'Recovery code must not be consumed'
+      );
+    });
+
     await runTest('MFA disable requires password and MFA code and invalidates the session', async () => {
       const secret = generateTotpSecret();
       const admin = await createAdmin('admin-disable@mfa-test.edu', { withMfa: true, secret });
