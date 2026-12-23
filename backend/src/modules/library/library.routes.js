@@ -132,7 +132,7 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes, service }) {
           },
           signal: abortController.signal,
         })
-        .then((storedInfo) => {
+        .then(async (storedInfo) => {
           req._stagedRollbackInFlight = 0;
           req._beginStagedRollback = () => {
             req._stagedRollbackInFlight += 1;
@@ -162,6 +162,22 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes, service }) {
             detachResponseCleanup();
             releaseStagedClaim();
           };
+          if (typeof req._registerCompletedStagedUpload === 'function') {
+            const abortObserved = req._registerCompletedStagedUpload(storedInfo);
+            if (abortObserved) {
+              if (typeof req._rollbackStagedUploadOnce === 'function') {
+                await req._rollbackStagedUploadOnce(storedInfo);
+              }
+              cb(
+                new AppError(
+                  'Upload was aborted before completion',
+                  HTTP_STATUS.BAD_REQUEST,
+                  'UPLOAD_INTERRUPTED'
+                )
+              );
+              return;
+            }
+          }
           cb(null, storedInfo);
         })
         .catch((err) => {
@@ -175,10 +191,7 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes, service }) {
     },
 
     _removeFile(req, file, cb) {
-      const finalize = (err) => {
-        if (typeof req?._endStagedRollback === 'function') {
-          req._endStagedRollback();
-        }
+      const releaseOnly = (err) => {
         if (typeof req?._releaseStagedUploadClaim === 'function') {
           req._releaseStagedUploadClaim();
         }
@@ -186,7 +199,15 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes, service }) {
       };
 
       if (!file?.gridFsId || file.ownedByResource || file.ownershipUncertain) {
-        finalize(null);
+        releaseOnly(null);
+        return;
+      }
+
+      if (typeof req?._rollbackStagedUploadOnce === 'function') {
+        req
+          ._rollbackStagedUploadOnce(file)
+          .then(() => cb(null))
+          .catch((err) => cb(err));
         return;
       }
 
@@ -194,12 +215,18 @@ function createStreamingGridFsStorage({ storage, maxFileSizeBytes, service }) {
         req?._beginStagedRollback?.();
         service
           .discardStagedUpload(file)
-          .then(() => finalize(null))
-          .catch((err) => finalize(err));
+          .then(() => {
+            req?._endStagedRollback?.();
+            releaseOnly(null);
+          })
+          .catch((err) => {
+            req?._endStagedRollback?.();
+            releaseOnly(err);
+          });
         return;
       }
 
-      finalize(null);
+      releaseOnly(null);
     },
   };
 }
@@ -263,7 +290,100 @@ function createUploadMiddleware({ storage, maxFileSizeBytes, service }) {
   }).single('file');
 
   return (req, res, next) => {
+    let multerFinished = false;
+    let prematureDisconnectObserved = false;
+    const stagedFilesById = new Map();
+    const rollbackPromises = new Map();
+
+    req._registerCompletedStagedUpload = (storedInfo) => {
+      if (storedInfo?.gridFsId) {
+        stagedFilesById.set(String(storedInfo.gridFsId), storedInfo);
+      }
+      return prematureDisconnectObserved;
+    };
+
+    req._rollbackStagedUploadOnce = (file) => {
+      if (
+        !file?.gridFsId ||
+        file.ownedByResource ||
+        file.ownershipUncertain ||
+        req.libraryResourceCreated
+      ) {
+        return Promise.resolve({ deleted: false, preserved: Boolean(file?.gridFsId) });
+      }
+      const key = String(file.gridFsId);
+      if (rollbackPromises.has(key)) {
+        return rollbackPromises.get(key);
+      }
+      const work = (async () => {
+        if (typeof service?.discardStagedUpload !== 'function') {
+          return { deleted: false, preserved: true };
+        }
+        req._beginStagedRollback?.();
+        try {
+          return await service.discardStagedUpload(file);
+        } catch {
+          return { deleted: false, preserved: false };
+        } finally {
+          req._endStagedRollback?.();
+          if (typeof req._releaseStagedUploadClaim === 'function') {
+            req._releaseStagedUploadClaim();
+          }
+        }
+      })();
+      rollbackPromises.set(key, work);
+      return work;
+    };
+
+    const detachPrematureListeners = () => {
+      if (typeof req.removeListener === 'function') {
+        req.removeListener('aborted', onMulterPrematureClose);
+        req.removeListener('close', onMulterPrematureCloseIfIncomplete);
+      }
+    };
+
+    const onMulterPrematureClose = async () => {
+      if (multerFinished || prematureDisconnectObserved) {
+        return;
+      }
+      prematureDisconnectObserved = true;
+      if (stagedFilesById.size === 0) {
+        return;
+      }
+      await Promise.allSettled(
+        [...stagedFilesById.values()].map((staged) => req._rollbackStagedUploadOnce(staged))
+      );
+      if (!multerFinished) {
+        multerFinished = true;
+        detachPrematureListeners();
+        next(
+          new AppError(
+            'Upload was aborted before completion',
+            HTTP_STATUS.BAD_REQUEST,
+            'UPLOAD_INTERRUPTED'
+          )
+        );
+      }
+    };
+
+    const onMulterPrematureCloseIfIncomplete = () => {
+      const isIncomplete = typeof req.complete === 'boolean' ? !req.complete : !req.readableEnded;
+      if (isIncomplete) {
+        void onMulterPrematureClose();
+      }
+    };
+
+    if (typeof req.on === 'function') {
+      req.on('aborted', onMulterPrematureClose);
+      req.on('close', onMulterPrematureCloseIfIncomplete);
+    }
+
     uploader(req, res, (err) => {
+      if (multerFinished) {
+        return;
+      }
+      multerFinished = true;
+      detachPrematureListeners();
       if (err) {
         next(mapMulterError(err, maxFileSizeBytes));
         return;
@@ -290,22 +410,27 @@ export function createLibraryRouter(deps = {}) {
 
   const cleanupUploadedFileOnError = async (err, req, _res, next) => {
     const hasPendingFile = !req.libraryResourceCreated && Boolean(req.file?.gridFsId);
-    const hasRollbackService = hasPendingFile && typeof service?.discardStagedUpload === 'function';
-    if (hasRollbackService) {
-      req._beginStagedRollback?.();
-    }
-    try {
+    if (hasPendingFile && typeof req._rollbackStagedUploadOnce === 'function') {
+      await req._rollbackStagedUploadOnce(req.file).catch(() => {});
+    } else {
+      const hasRollbackService =
+        hasPendingFile && typeof service?.discardStagedUpload === 'function';
       if (hasRollbackService) {
-        await service.discardStagedUpload(req.file);
+        req._beginStagedRollback?.();
       }
-    } catch {
-      // Never delete files with uncertain ownership or mask the original error.
-    } finally {
-      if (hasRollbackService) {
-        req._endStagedRollback?.();
-      }
-      if (typeof req._releaseStagedUploadClaim === 'function') {
-        req._releaseStagedUploadClaim();
+      try {
+        if (hasRollbackService) {
+          await service.discardStagedUpload(req.file);
+        }
+      } catch {
+        // Never delete files with uncertain ownership or mask the original error.
+      } finally {
+        if (hasRollbackService) {
+          req._endStagedRollback?.();
+        }
+        if (typeof req._releaseStagedUploadClaim === 'function') {
+          req._releaseStagedUploadClaim();
+        }
       }
     }
     next(err);

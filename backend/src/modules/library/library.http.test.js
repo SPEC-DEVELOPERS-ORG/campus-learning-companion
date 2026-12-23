@@ -22,10 +22,36 @@ const STUDENT_B = '675f00000000000000000023';
 
 function createInMemoryBucket() {
   const files = new Map();
+  const openedUploadIds = [];
+  const abortedUploadIds = [];
+  const activeUploadStreams = new Map();
+  const openListeners = [];
+  const abortListeners = [];
+  const deleteListeners = [];
+
   return {
     files,
+    openedUploadIds,
+    abortedUploadIds,
+    activeUploadStreams,
+    waitForNextUploadOpen() {
+      return new Promise((resolve) => openListeners.push(resolve));
+    },
+    waitForAbort(id) {
+      const key = String(id);
+      if (abortedUploadIds.includes(key)) {
+        return Promise.resolve(key);
+      }
+      return new Promise((resolve) => abortListeners.push({ key, resolve }));
+    },
+    waitForDelete(id) {
+      const key = String(id);
+      return new Promise((resolve) => deleteListeners.push({ key, resolve }));
+    },
     openUploadStream(filename, options = {}) {
       const id = new mongoose.Types.ObjectId();
+      const key = String(id);
+      openedUploadIds.push(key);
       const chunks = [];
       let aborted = false;
       const writable = new Writable({
@@ -36,7 +62,7 @@ function createInMemoryBucket() {
         final(cb) {
           if (!aborted) {
             const buf = Buffer.concat(chunks);
-            files.set(String(id), {
+            files.set(key, {
               _id: id,
               filename,
               length: buf.length,
@@ -48,11 +74,24 @@ function createInMemoryBucket() {
         },
       });
       writable.id = id;
+      activeUploadStreams.set(key, writable);
+      writable.on('close', () => {
+        activeUploadStreams.delete(key);
+      });
       writable.abort = async () => {
         aborted = true;
-        files.delete(String(id));
+        abortedUploadIds.push(key);
+        files.delete(key);
         writable.destroy();
+        for (let i = abortListeners.length - 1; i >= 0; i -= 1) {
+          if (abortListeners[i].key === key) {
+            abortListeners.splice(i, 1)[0].resolve(key);
+          }
+        }
       };
+      while (openListeners.length > 0) {
+        openListeners.shift()(writable);
+      }
       return writable;
     },
     find(query) {
@@ -77,7 +116,13 @@ function createInMemoryBucket() {
       return Readable.from([entry.buffer]);
     },
     async delete(id) {
-      files.delete(String(id));
+      const key = String(id);
+      files.delete(key);
+      for (let i = deleteListeners.length - 1; i >= 0; i -= 1) {
+        if (deleteListeners[i].key === key) {
+          deleteListeners.splice(i, 1)[0].resolve(key);
+        }
+      }
     },
   };
 }
@@ -544,6 +589,10 @@ describe('Library HTTP routes', () => {
     const filesBefore = bucket.files.size;
     const port = server.address().port;
     const boundary = '----LibraryAbortTestBoundary';
+    const nextUploadPromise = bucket.waitForNextUploadOpen();
+
+    let abortWaitPromise;
+    let openedWritable;
 
     await new Promise((resolve) => {
       const req = http.request({
@@ -576,12 +625,17 @@ describe('Library HTTP routes', () => {
         'x'.repeat(100);
 
       req.write(headerPart);
-      setTimeout(() => {
+      void nextUploadPromise.then((writable) => {
+        openedWritable = writable;
+        abortWaitPromise = bucket.waitForAbort(writable.id);
         req.destroy();
-        setTimeout(resolve, 40);
-      }, 20);
+      });
     });
 
+    assert.ok(openedWritable, 'expected in-flight GridFS upload stream to open');
+    await abortWaitPromise;
+    assert.equal(bucket.abortedUploadIds.includes(String(openedWritable.id)), true);
+    assert.equal(openedWritable.destroyed, true);
     assert.equal(bucket.files.size, filesBefore);
   });
 
@@ -1419,5 +1473,259 @@ describe('Library HTTP routes', () => {
 
     assert.equal(abortCalls, 1);
     assert.equal(nextCalls, 1);
+  });
+
+  it('serves download response cleanly when req.destroyed is true (e.g. GET body consumed) while res.destroyed is false', async () => {
+    let streamClosed = false;
+    const { EventEmitter } = await import('node:events');
+    const mockStream = new PassThrough();
+    mockStream.on('close', () => {
+      streamClosed = true;
+    });
+
+    const controller = createLibraryController({
+      service: {
+        async getDownloadStream() {
+          await new Promise((resolve) => setImmediate(resolve));
+          req.destroyed = true;
+          return {
+            stream: mockStream,
+            fileName: 'live-response.pdf',
+            mimeType: 'application/pdf',
+            fileSize: 18,
+          };
+        },
+      },
+    });
+
+    const headers = {};
+    const written = [];
+    const res = new EventEmitter();
+    res.destroyed = false;
+    res.headersSent = false;
+    res.writableEnded = false;
+    res.setHeader = (k, v) => {
+      headers[k] = v;
+    };
+    res.write = (chunk) => {
+      written.push(Buffer.from(chunk));
+      return true;
+    };
+    res.end = () => {
+      res.writableEnded = true;
+    };
+
+    const req = {
+      params: { id: '675f00000000000000000099' },
+      user: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+      destroyed: false,
+    };
+
+    await controller.downloadResource(req, res, () => {
+      throw new Error('Unexpected next() call');
+    });
+    mockStream.end(Buffer.from('%PDF-1.7\nlive-data'));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(streamClosed, true);
+    assert.equal(res.writableEnded, true);
+    assert.equal(headers['Content-Type'], 'application/pdf');
+    assert.match(headers['Content-Disposition'], /live-response\.pdf/);
+    assert.equal(Buffer.concat(written).toString('utf8'), '%PDF-1.7\nlive-data');
+
+    // End-to-end HTTP check with express.json() consuming GET JSON body `{}`:
+    const jsonApp = express();
+    jsonApp.use(express.json());
+    jsonApp.use(
+      '/api/v1/library',
+      createLibraryRouter({
+        service: {
+          async getDownloadStream() {
+            await new Promise((resolve) => setImmediate(resolve));
+            return {
+              stream: Readable.from([Buffer.from('%PDF-1.7\nget-body')]),
+              fileName: 'get-body.pdf',
+              mimeType: 'application/pdf',
+              fileSize: 17,
+            };
+          },
+        },
+        authMiddleware: testAuthFromHeaders,
+      })
+    );
+    jsonApp.use(errorHandler);
+    const jsonServer = await new Promise((resolve) => {
+      const s = jsonApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const dlResult = await new Promise((resolve, reject) => {
+        const chunks = [];
+        const rq = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: jsonServer.address().port,
+            path: '/api/v1/library/resources/675f00000000000000000099/download',
+            method: 'GET',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': 2,
+              'x-test-user-id': STUDENT_A,
+              'x-test-university-id': UNIV_A,
+              'x-test-role': ROLES.STUDENT,
+            },
+          },
+          (rs) => {
+            rs.on('data', (c) => chunks.push(c));
+            rs.on('end', () =>
+              resolve({
+                status: rs.statusCode,
+                disposition: rs.headers['content-disposition'],
+                body: Buffer.concat(chunks).toString('utf8'),
+              })
+            );
+          }
+        );
+        rq.on('error', reject);
+        rq.write('{}');
+        rq.end();
+      });
+      assert.equal(dlResult.status, 200);
+      assert.match(dlResult.disposition, /get-body\.pdf/);
+      assert.equal(dlResult.body, '%PDF-1.7\nget-body');
+    } finally {
+      jsonServer.closeAllConnections?.();
+      await new Promise((resolve) => jsonServer.close(resolve));
+    }
+  });
+
+  it('cleans up staged GridFS upload once and releases claims when client disconnects during trailing multipart fields', async () => {
+    const localBucket = createInMemoryBucket();
+    const localStorage = createStorageAdapter({ getBucket: () => localBucket });
+    const baseDelete = localStorage.deleteFile.bind(localStorage);
+    let deleteFileCalls = 0;
+    localStorage.deleteFile = async (id) => {
+      deleteFileCalls += 1;
+      return baseDelete(id);
+    };
+
+    const activeClaims = new Set();
+    let discardCalls = 0;
+    const localResource = createInMemoryResourceModel();
+    const baseService = createLibraryService({
+      Resource: localResource,
+      storageAdapter: localStorage,
+      hooks: {
+        async verifyCourse({ courseId }) {
+          return { _id: courseId };
+        },
+      },
+    });
+    const trackedService = {
+      ...baseService,
+      registerActiveUpload(gridFsId) {
+        const token = baseService.registerActiveUpload(gridFsId);
+        activeClaims.add(String(gridFsId));
+        return token;
+      },
+      releaseActiveUpload(gridFsId, token) {
+        baseService.releaseActiveUpload(gridFsId, token);
+        if (!baseService.isUploadActive(gridFsId)) {
+          activeClaims.delete(String(gridFsId));
+        }
+      },
+      async discardStagedUpload(file) {
+        discardCalls += 1;
+        return baseService.discardStagedUpload(file);
+      },
+    };
+
+    const trailingApp = express();
+    trailingApp.use(
+      '/api/v1/library',
+      createLibraryRouter({
+        service: trackedService,
+        storageAdapter: localStorage,
+        authMiddleware: testAuthFromHeaders,
+        maxFileSizeBytes: 1024,
+      })
+    );
+    trailingApp.use(errorHandler);
+
+    const trailingServer = await new Promise((resolve) => {
+      const s = trailingApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const boundary = '----TrailingDisconnectBoundary';
+      const nextUploadPromise = localBucket.waitForNextUploadOpen();
+      const port = trailingServer.address().port;
+
+      let stagedId = null;
+      let deletedWaitPromise;
+
+      await new Promise((resolve) => {
+        let settled = false;
+        const finishClient = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        const rq = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/v1/library/resources',
+          method: 'POST',
+          headers: {
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'x-test-user-id': STUDENT_A,
+            'x-test-university-id': UNIV_A,
+            'x-test-role': ROLES.STUDENT,
+          },
+        });
+        rq.on('error', finishClient);
+        rq.on('close', finishClient);
+
+        // Write complete file part AND start a trailing text field without terminating boundary.
+        const initialBody =
+          `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="file"; filename="completed-before-drop.pdf"\r\n` +
+          `Content-Type: application/pdf\r\n\r\n` +
+          `%PDF-1.7\n${'A'.repeat(120)}\r\n` +
+          `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="title"\r\n\r\nIncomplete Trailing`;
+
+        void nextUploadPromise.then((writable) => {
+          stagedId = String(writable.id);
+          deletedWaitPromise = localBucket.waitForDelete(writable.id);
+          const triggerTrailingDisconnect = () => {
+            assert.equal(localBucket.files.size, 1);
+            setImmediate(() => {
+              rq.destroy();
+            });
+          };
+          if (writable.writableFinished) {
+            triggerTrailingDisconnect();
+          } else {
+            writable.once('finish', triggerTrailingDisconnect);
+          }
+        });
+
+        rq.write(initialBody);
+      });
+
+      assert.ok(stagedId, 'expected file part to finish writing into GridFS before disconnect');
+      await deletedWaitPromise;
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(localBucket.files.size, 0);
+      assert.equal(localResource.docs.length, 0);
+      assert.equal(discardCalls, 1);
+      assert.equal(deleteFileCalls, 1);
+      assert.equal(activeClaims.size, 0);
+    } finally {
+      trailingServer.closeAllConnections?.();
+      await new Promise((resolve) => trailingServer.close(resolve));
+    }
   });
 });

@@ -173,6 +173,25 @@ describe('Library validation', () => {
       () => splitScriptValidator.onChunk(Buffer.from('ipt>alert(1)</script>')),
       (err) => err.code === 'INVALID_FILE_CONTENT'
     );
+
+    // 5. 64-byte header ending on "<script" followed by "ure..." is valid plain text,
+    //    whereas reaching EOF with "<script" still rejects in onEnd().
+    const wordContinuation = Buffer.from(`${' '.repeat(57)}<scripture is a word`);
+    assert.doesNotThrow(() =>
+      inspectUploadedFileHeader('text/plain', wordContinuation.subarray(0, 64))
+    );
+    const wordStreamValidator = createUploadStreamValidator('text/plain');
+    wordStreamValidator.onChunk(wordContinuation.subarray(0, 64));
+    wordStreamValidator.onChunk(wordContinuation.subarray(64));
+    assert.doesNotThrow(() => wordStreamValidator.onEnd());
+
+    const truncatedScriptOnly = Buffer.from(`${' '.repeat(57)}<script`);
+    const eofScriptValidator = createUploadStreamValidator('text/plain');
+    eofScriptValidator.onChunk(truncatedScriptOnly);
+    assert.throws(
+      () => eofScriptValidator.onEnd(),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
   });
 
   it('rejects listResources page numbers above MAX_RESOURCE_PAGE', () => {

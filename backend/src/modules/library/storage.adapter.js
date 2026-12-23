@@ -27,9 +27,25 @@ function toObjectId(value, code = 'INVALID_FILE_ID') {
     : new mongoose.Types.ObjectId(String(value));
 }
 
+function truncateUtf16Safe(value, maxCodeUnits) {
+  if (value.length <= maxCodeUnits) {
+    return value;
+  }
+  let end = maxCodeUnits;
+  while (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return value.slice(0, end);
+}
+
 /**
  * Strip path traversal segments and control characters from uploaded filenames,
- * shortening long stems while preserving the validated file extension.
+ * shortening long stems while preserving the validated file extension and intact UTF-16 pairs.
  */
 export function sanitizeFileName(filename, fallback = 'resource') {
   const base = path.basename(String(filename || fallback));
@@ -49,14 +65,12 @@ export function sanitizeFileName(filename, fallback = 'resource') {
   const ext = path.extname(cleaned);
   if (ext && ext.length < MAX_FILENAME_LENGTH) {
     const stemMax = MAX_FILENAME_LENGTH - ext.length;
-    const stem = cleaned
-      .slice(0, cleaned.length - ext.length)
-      .slice(0, stemMax)
-      .trimEnd();
+    const rawStem = cleaned.slice(0, cleaned.length - ext.length);
+    const stem = truncateUtf16Safe(rawStem, stemMax).trimEnd();
     return `${stem || 'file'}${ext}`;
   }
 
-  return cleaned.slice(0, MAX_FILENAME_LENGTH);
+  return truncateUtf16Safe(cleaned, MAX_FILENAME_LENGTH).trimEnd() || fallback;
 }
 
 function getDefaultBucket(bucketName = LIBRARY_BUCKET_NAME) {
@@ -133,6 +147,14 @@ export function createStorageAdapter({
         );
       }
 
+      if (stream.destroyed || stream.readableEnded) {
+        throw new AppError(
+          'Upload stream closed before reaching end of file',
+          HTTP_STATUS.BAD_REQUEST,
+          'UPLOAD_INTERRUPTED'
+        );
+      }
+
       const bucket = getBucket();
       const safeFilename = sanitizeFileName(filename);
       const streamValidator =
@@ -141,7 +163,7 @@ export function createStorageAdapter({
       return new Promise((resolve, reject) => {
         let settled = false;
         let headerChecked = false;
-        let sourceEnded = Boolean(stream.readableEnded);
+        let sourceEnded = false;
         let bytesRead = 0;
         let headerChunks = [];
         let headerLength = 0;

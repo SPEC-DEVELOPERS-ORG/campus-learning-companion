@@ -102,7 +102,7 @@ export function createLibraryController({ service = libraryService } = {}) {
       actor: extractActor(req),
     });
 
-    if (res.destroyed || req.destroyed) {
+    if (res.destroyed) {
       closeDownloadStream(stream);
       return;
     }

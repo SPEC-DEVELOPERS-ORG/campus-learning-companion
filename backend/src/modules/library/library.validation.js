@@ -621,10 +621,10 @@ function isSafeUtf8Text(buffer) {
   }
   const validator = createUploadStreamValidator('text/plain');
   try {
-    // Use streaming decode during header inspection so multi-byte UTF-8 chars split
-    // across the header boundary are validated cleanly by `onEnd()` at EOF.
+    // Use streaming decode and streaming prefix checks during 64-byte header inspection
+    // so multi-byte UTF-8 chars and prefixes split across boundaries defer EOF checks to `onEnd()`.
     validator.onChunk(buffer);
-    return !FORBIDDEN_TEXT_PREFIX_EOF.test(buffer.toString('utf8').trimStart());
+    return true;
   } catch {
     return false;
   }

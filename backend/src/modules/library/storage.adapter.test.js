@@ -242,11 +242,31 @@ describe('GridFS storage adapter', () => {
     assert.equal(bucket.files.size, 0);
   });
 
-  it('preserves validated file extension when shortening overly long filenames', () => {
+  it('preserves validated file extension and UTF-16 surrogate pairs when shortening long filenames', () => {
     const longName = `${'chapter-notes-'.repeat(20)}.pdf`;
     const safe = sanitizeFileName(longName);
     assert.ok(safe.length <= 180);
     assert.ok(safe.endsWith('.pdf'));
+
+    // 175 ASCII chars + 2-unit emoji + 'b' + '.pdf': stemMax=176 would bisect '😀' at index 175.
+    const splitPairName = `${'a'.repeat(175)}😀b.pdf`;
+    const safeSplit = sanitizeFileName(splitPairName);
+    assert.ok(safeSplit.length <= 180);
+    assert.ok(safeSplit.endsWith('.pdf'));
+    assert.equal(safeSplit, `${'a'.repeat(175)}.pdf`);
+    assert.doesNotThrow(() => encodeURIComponent(safeSplit));
+
+    // 174 ASCII chars + 2-unit emoji + 'b' + '.pdf': full emoji fits inside stemMax=176.
+    const intactPairName = `${'a'.repeat(174)}😀b.pdf`;
+    const safeIntact = sanitizeFileName(intactPairName);
+    assert.equal(safeIntact, `${'a'.repeat(174)}😀.pdf`);
+    assert.doesNotThrow(() => encodeURIComponent(safeIntact));
+
+    // Extensionless supplementary Unicode name truncated cleanly without lone surrogates.
+    const noExtEmoji = '😀'.repeat(100);
+    const safeNoExt = sanitizeFileName(noExtEmoji);
+    assert.ok(safeNoExt.length <= 180);
+    assert.doesNotThrow(() => encodeURIComponent(safeNoExt));
   });
 
   it('aborts unfinished GridFS upload when source stream closes before EOF or signal aborts', async () => {
@@ -298,26 +318,51 @@ describe('GridFS storage adapter', () => {
     const bucket = createMockGridFsBucket();
     const adapter = createStorageAdapter({ getBucket: () => bucket });
 
-    // Valid UTF-8 char 'é' (0xC3 0xA9) spanning byte 63..64 across small chunks
-    const validText = Buffer.concat([
-      Buffer.from('a'.repeat(63)),
-      Buffer.from([0xc3, 0xa9]),
-      Buffer.from(' end'),
-    ]);
-    const chunks = [];
-    for (let i = 0; i < validText.length; i += 5) {
-      chunks.push(validText.subarray(i, i + 5));
-    }
+    // Valid UTF-8 char 'é' (0xC3 0xA9) split cleanly at offset 64:
+    // chunk 1 ends at byte 64 with 0xC3, chunk 2 starts with 0xA9.
+    const firstChunk = Buffer.concat([Buffer.from('a'.repeat(63)), Buffer.from([0xc3])]);
+    const secondChunk = Buffer.concat([Buffer.from([0xa9]), Buffer.from(' end')]);
+    assert.equal(firstChunk.length, 64);
 
     const uploaded = await adapter.uploadFromStream({
-      stream: Readable.from(chunks),
+      stream: Readable.from([firstChunk, secondChunk]),
       filename: 'utf8.txt',
       mimeType: 'text/plain',
       inspectHeader: (header) => inspectUploadedFileHeader('text/plain', header),
       createStreamValidator: () => createUploadStreamValidator('text/plain'),
     });
-    assert.equal(uploaded.size, validText.length);
+    assert.equal(uploaded.size, firstChunk.length + secondChunk.length);
     assert.equal(bucket.files.size, 1);
+
+    // 57 leading spaces + "<script" at header boundary 64 followed by "ure..." passes EOF check.
+    const validWordStream = Readable.from([
+      Buffer.from(`${' '.repeat(57)}<script`),
+      Buffer.from('ure is a word'),
+    ]);
+    const wordUploaded = await adapter.uploadFromStream({
+      stream: validWordStream,
+      filename: 'scripture.txt',
+      mimeType: 'text/plain',
+      inspectHeader: (header) => inspectUploadedFileHeader('text/plain', header),
+      createStreamValidator: () => createUploadStreamValidator('text/plain'),
+    });
+    assert.equal(wordUploaded.size, 77);
+    assert.equal(bucket.files.size, 2);
+
+    // Standalone 57 spaces + "<script" ending at EOF still rejects at onEnd() and cleans up GridFS.
+    const eofForbidden = Readable.from([Buffer.from(`${' '.repeat(57)}<script`)]);
+    await assert.rejects(
+      () =>
+        adapter.uploadFromStream({
+          stream: eofForbidden,
+          filename: 'eof-script.txt',
+          mimeType: 'text/plain',
+          inspectHeader: (header) => inspectUploadedFileHeader('text/plain', header),
+          createStreamValidator: () => createUploadStreamValidator('text/plain'),
+        }),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+    assert.equal(bucket.files.size, 2);
 
     // Late NUL byte after 80 valid ASCII bytes must abort and remove GridFS upload
     const badText = Readable.from([Buffer.from('A'.repeat(80)), Buffer.from('bad\x00byte')]);
@@ -332,7 +377,51 @@ describe('GridFS storage adapter', () => {
         }),
       (err) => err.code === 'INVALID_FILE_CONTENT'
     );
-    assert.equal(bucket.files.size, 1);
+    assert.equal(bucket.files.size, 2);
+  });
+
+  it('rejects source streams that are already ended or destroyed before opening GridFS upload', async () => {
+    const baseBucket = createMockGridFsBucket();
+    let openCalls = 0;
+    const bucket = {
+      ...baseBucket,
+      openUploadStream(...args) {
+        openCalls += 1;
+        return baseBucket.openUploadStream(...args);
+      },
+    };
+    const adapter = createStorageAdapter({ getBucket: () => bucket });
+
+    const destroyedStream = new PassThrough();
+    destroyedStream.destroy();
+    await assert.rejects(
+      () =>
+        adapter.uploadFromStream({
+          stream: destroyedStream,
+          filename: 'destroyed.pdf',
+          mimeType: 'application/pdf',
+          inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+        }),
+      (err) => err.code === 'UPLOAD_INTERRUPTED'
+    );
+
+    const endedStream = Readable.from([Buffer.from('%PDF-1.7\nhello')]);
+    endedStream.resume();
+    await new Promise((resolve) => endedStream.once('end', resolve));
+    assert.equal(endedStream.readableEnded, true);
+    await assert.rejects(
+      () =>
+        adapter.uploadFromStream({
+          stream: endedStream,
+          filename: 'ended.pdf',
+          mimeType: 'application/pdf',
+          inspectHeader: (header) => inspectUploadedFileHeader('application/pdf', header),
+        }),
+      (err) => err.code === 'UPLOAD_INTERRUPTED'
+    );
+
+    assert.equal(openCalls, 0);
+    assert.equal(baseBucket.files.size, 0);
   });
 
   it('aborts and cleans up GridFS upload when source stream stalls past inactivityTimeoutMs', async () => {
