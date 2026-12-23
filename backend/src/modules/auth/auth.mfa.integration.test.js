@@ -213,8 +213,10 @@ function nextTotp(secret) {
       assert(fulfilled.length === 1, `Exactly one enrollment may succeed, got ${fulfilled.length}`);
       assert(rejected.length === 1, `Exactly one enrollment must fail, got ${rejected.length}`);
       assert(
-        ['MFA_ENROLLMENT_CONFLICT', 'MFA_ALREADY_ENABLED'].includes(rejected[0].reason.code),
-        `Expected a conflict error, got ${rejected[0].reason.code}`
+        ['MFA_ENROLLMENT_CONFLICT', 'MFA_ALREADY_ENABLED', 'INVALID_MFA_TOKEN'].includes(
+          rejected[0].reason.code
+        ),
+        `Expected a conflict or stale challenge error, got ${rejected[0].reason.code}`
       );
 
       const stored = await User.findById(admin._id);

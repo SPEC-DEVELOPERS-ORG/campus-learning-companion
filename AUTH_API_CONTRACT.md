@@ -946,31 +946,55 @@ axios.interceptors.request.use((config) => {
   return config;
 });
 
+let refreshPromise = null;
+
+async function refreshSession() {
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      // Do not read the csrfToken cookie from a frontend page at `/` (its path is `/api/v1/auth`).
+      // Obtain it from the login/refresh response or a credentialed GET /api/v1/auth/csrf-token request.
+      let csrfToken = getCsrfToken();
+      if (!csrfToken) {
+        const csrfRes = await axios.get('/api/v1/auth/csrf-token', { withCredentials: true });
+        csrfToken = csrfRes.data.data.csrfToken;
+        setCsrfToken(csrfToken);
+      }
+
+      const { data } = await axios.post(
+        '/api/v1/auth/refresh',
+        {},
+        {
+          withCredentials: true,
+          headers: { 'X-CSRF-Token': csrfToken },
+        }
+      );
+
+      setAccessToken(data.data.accessToken);
+      setCsrfToken(data.data.csrfToken);
+      return data.data;
+    })().finally(() => {
+      refreshPromise = null;
+    });
+  }
+
+  return refreshPromise;
+}
+
 axios.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config;
-    
-    if (error.response?.status === 401 && 
-        error.response?.data?.error?.code === 'INVALID_ACCESS_TOKEN' &&
-        !originalRequest._retry) {
+
+    if (
+      error.response?.status === 401 &&
+      error.response?.data?.error?.code === 'INVALID_ACCESS_TOKEN' &&
+      !originalRequest._retry
+    ) {
       originalRequest._retry = true;
-      
+
       try {
-        const csrfToken = getCsrfToken(); // from login/refresh response or GET /auth/csrf-token
-        const { data } = await axios.post(
-          '/api/v1/auth/refresh',
-          {},
-          {
-            withCredentials: true,
-            headers: { 'X-CSRF-Token': csrfToken },
-          }
-        );
-
-        setAccessToken(data.data.accessToken);
-        setCsrfToken(data.data.csrfToken);
-
-        originalRequest.headers.Authorization = `Bearer ${data.data.accessToken}`;
+        const refreshed = await refreshSession();
+        originalRequest.headers.Authorization = `Bearer ${refreshed.accessToken}`;
         return axios(originalRequest);
       } catch (refreshError) {
         if (refreshError.response?.status === 401) {
@@ -981,7 +1005,7 @@ axios.interceptors.response.use(
         return Promise.reject(refreshError);
       }
     }
-    
+
     return Promise.reject(error);
   }
 );

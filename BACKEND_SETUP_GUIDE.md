@@ -89,7 +89,7 @@ node seed-dev.js                 # requires an empty database
 SEED_FORCE=WIPE node seed-dev.js  # explicit destructive wipe (development only)
 ```
 
-It only runs with `NODE_ENV=development`, against a local MongoDB host, and a database whose name contains `dev` or `test`. Without `SEED_FORCE=WIPE` it refuses to touch a populated database. It creates Jimma University and Addis Ababa University plus `test@gmail.com` (student) and `admin@gmail.com` (admin), both with password `Password123!` and already-verified email addresses.
+It only runs with `NODE_ENV=development`, against a local MongoDB host, and a database whose name contains `dev` or `test`. Without `SEED_FORCE=WIPE`, the guard checks `User` and `University` counts and refuses to run if either collection already contains records. It creates Jimma University and Addis Ababa University plus `test@gmail.com` (student) and `admin@gmail.com` (admin), both with password `Password123!` and already-verified email addresses.
 
 **Save the university ID** printed in the output - you'll need it for testing.
 
