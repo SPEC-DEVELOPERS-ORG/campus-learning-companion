@@ -130,6 +130,9 @@ function createMemoryResourceModel() {
       const now = new Date();
       const record = {
         _id: new mongoose.Types.ObjectId(),
+        vectorCleanupPending: false,
+        vectorCleanupVersion: 0,
+        approvalDeliveryVersion: 0,
         ...input,
         createdAt: now,
         updatedAt: now,
@@ -149,9 +152,15 @@ function createMemoryResourceModel() {
         return null;
       }
       const next = { ...docs[idx], updatedAt: new Date() };
-      const patch = update?.$set ? update.$set : !update?.$unset ? update : null;
+      const hasOperator = Object.keys(update || {}).some((key) => key.startsWith('$'));
+      const patch = update?.$set ? update.$set : !hasOperator ? update : null;
       if (patch) {
         Object.assign(next, patch);
+      }
+      if (update?.$inc) {
+        for (const [field, delta] of Object.entries(update.$inc)) {
+          next[field] = (Number(next[field]) || 0) + Number(delta);
+        }
       }
       if (update?.$unset) {
         for (const field of Object.keys(update.$unset)) {
@@ -2239,5 +2248,700 @@ describe('Library service business rules and isolation', () => {
     assert.equal(second.orphansCleared, 1);
     assert.equal(storageAdapter.files.has(String(ids[2])), false);
     assert.equal(second.nextCursor, null);
+  });
+
+  it('bounds examined reconciliation candidates separately across owned batches without re-scanning', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const aged = new Date(Date.now() - 10 * 60 * 1000);
+    const seenOwnerLookups = [];
+
+    const origFindOne = Resource.findOne.bind(Resource);
+    Resource.findOne = async (filter) => {
+      if (filter?.gridFsId) {
+        seenOwnerLookups.push(String(filter.gridFsId));
+      }
+      return origFindOne(filter);
+    };
+
+    // Seed 15 owned files followed by 2 orphans (17 total).
+    const allIds = Array.from(
+      { length: 17 },
+      (_, idx) =>
+        new mongoose.Types.ObjectId(`675f0000000000000005${idx.toString(16).padStart(4, '0')}`)
+    );
+    for (let i = 0; i < allIds.length; i += 1) {
+      storageAdapter.seedFile(allIds[i], `%PDF-1.7\nbudget-${i}`, 'application/pdf', {
+        uploadDate: aged,
+      });
+      if (i < 15) {
+        Resource.docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          universityId: UNIV_A,
+          courseId: COURSE_A1,
+          uploaderId: STUDENT_A,
+          type: 'notes',
+          title: `Owned Budget ${i}`,
+          status: 'approved',
+          gridFsId: allIds[i],
+          fileHash: `e${i.toString(16).padStart(63, '0')}`,
+        });
+      }
+    }
+
+    const service = createLibraryService({ Resource, storageAdapter });
+    const pass1 = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 5,
+      maxOrphans: 5,
+      maxCandidates: 8,
+    });
+    assert.equal(pass1.scannedCandidates, 8);
+    assert.equal(pass1.orphansCleared, 0);
+    assert.equal(String(pass1.nextCursor), String(allIds[7]));
+    assert.equal(seenOwnerLookups.length, 8);
+
+    seenOwnerLookups.length = 0;
+    const pass2 = await service.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 5,
+      maxOrphans: 5,
+      maxCandidates: 12,
+      afterId: pass1.nextCursor,
+    });
+    assert.equal(pass2.scannedCandidates, 9);
+    assert.equal(pass2.orphansCleared, 2);
+    assert.equal(pass2.nextCursor, null);
+    assert.equal(storageAdapter.files.has(String(allIds[15])), false);
+    assert.equal(storageAdapter.files.has(String(allIds[16])), false);
+    // Owned files from pass1 were never re-examined in pass2.
+    for (let i = 0; i < 8; i += 1) {
+      assert.equal(seenOwnerLookups.includes(String(allIds[i])), false);
+    }
+
+    // Default maxCandidates bounds large all-owned runs even when orphansCleared stays 0.
+    const BulkResource = createMemoryResourceModel();
+    const bulkStorage = createMemoryStorage();
+    for (let i = 0; i < 250; i += 1) {
+      const id = new mongoose.Types.ObjectId(
+        `675f0000000000000006${i.toString(16).padStart(4, '0')}`
+      );
+      bulkStorage.seedFile(id, '%PDF-1.7\nbulk', 'application/pdf', { uploadDate: aged });
+      BulkResource.docs.push({
+        _id: new mongoose.Types.ObjectId(),
+        universityId: UNIV_A,
+        courseId: COURSE_A1,
+        uploaderId: STUDENT_A,
+        type: 'notes',
+        title: `Bulk Owned ${i}`,
+        status: 'approved',
+        gridFsId: id,
+        fileHash: `d${i.toString(16).padStart(63, '0')}`,
+      });
+    }
+    const bulkService = createLibraryService({
+      Resource: BulkResource,
+      storageAdapter: bulkStorage,
+    });
+    const bulkPass1 = await bulkService.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 50,
+    });
+    assert.equal(bulkPass1.scannedCandidates, 200);
+    assert.equal(bulkPass1.orphansCleared, 0);
+    assert.ok(bulkPass1.nextCursor);
+
+    const bulkPass2 = await bulkService.reconcileLibraryStorage({
+      graceWindowMs: 60_000,
+      limit: 50,
+      afterId: bulkPass1.nextCursor,
+    });
+    assert.equal(bulkPass2.scannedCandidates, 50);
+    assert.equal(bulkPass2.nextCursor, null);
+  });
+
+  it('returns completed in retryApprovalDelivery when another worker finishes before claim acquisition', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+        async onResourceApproved() {},
+      },
+    });
+
+    const gid = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gid, '%PDF-1.7\nretry-race');
+    const pending = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Retry Completion Race' },
+      file: {
+        gridFsId: gid,
+        fileHash: 'r'.repeat(63) + '1',
+        filename: 'retry-race.pdf',
+        mimeType: 'application/pdf',
+        size: 18,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    // Simulate failed initial delivery awaiting retry.
+    const approved = await Resource.findOneAndUpdate(
+      { _id: pending.id, universityId: UNIV_A },
+      {
+        $set: {
+          status: 'approved',
+          approvalDeliveryPending: true,
+          approvalDeliveryState: 'pending',
+          approvalDeliveryAttempts: 1,
+        },
+      }
+    );
+    assert.equal(approved.status, 'approved');
+
+    // Race 1: Concurrent worker finishes delivery just before Worker B executes its claim update.
+    const origFindOneAndUpdate = Resource.findOneAndUpdate.bind(Resource);
+    let injectCompletedOnce = true;
+    Resource.findOneAndUpdate = async (filter, update, options) => {
+      if (
+        injectCompletedOnce &&
+        filter?.status === 'approved' &&
+        filter?.approvalDeliveryPending === true &&
+        update?.$set?.approvalDeliveryState === 'delivering'
+      ) {
+        injectCompletedOnce = false;
+        await origFindOneAndUpdate(
+          { _id: pending.id, universityId: UNIV_A },
+          {
+            $set: {
+              approvalDeliveryPending: false,
+              approvalDeliveryState: 'completed',
+              approvalDeliveredAt: new Date(),
+            },
+          }
+        );
+      }
+      return origFindOneAndUpdate(filter, update, options);
+    };
+
+    const completedRace = await service.retryApprovalDelivery({
+      resourceId: pending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(completedRace.approvalDeliveryStatus, 'completed');
+
+    // Race 2: Concurrent worker holds an active unexpired 'delivering' claim -> returns 'in_progress'.
+    const activeGid = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(activeGid, '%PDF-1.7\nin-progress-race');
+    const activePending = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Retry Active Race' },
+      file: {
+        gridFsId: activeGid,
+        fileHash: 'r'.repeat(63) + '2',
+        filename: 'active-race.pdf',
+        mimeType: 'application/pdf',
+        size: 20,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    await origFindOneAndUpdate(
+      { _id: activePending.id, universityId: UNIV_A },
+      {
+        $set: {
+          status: 'approved',
+          approvalDeliveryPending: true,
+          approvalDeliveryState: 'pending',
+        },
+      }
+    );
+    let injectDeliveringOnce = true;
+    Resource.findOneAndUpdate = async (filter, update, options) => {
+      if (
+        injectDeliveringOnce &&
+        filter?.status === 'approved' &&
+        filter?.approvalDeliveryPending === true &&
+        update?.$set?.approvalDeliveryState === 'delivering'
+      ) {
+        injectDeliveringOnce = false;
+        await origFindOneAndUpdate(
+          { _id: activePending.id, universityId: UNIV_A },
+          {
+            $set: {
+              approvalDeliveryPending: true,
+              approvalDeliveryState: 'delivering',
+              approvalDeliveringAt: new Date(),
+            },
+          }
+        );
+      }
+      return origFindOneAndUpdate(filter, update, options);
+    };
+
+    const inProgressRace = await service.retryApprovalDelivery({
+      resourceId: activePending.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(inProgressRace.approvalDeliveryStatus, 'in_progress');
+  });
+
+  it('prevents concurrent or zombie post-approval vector writes from surviving unpublish cleanup', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const vectorStore = new Set();
+    let releaseFirstApproveHook;
+    let firstApproveGate = new Promise((resolve) => {
+      releaseFirstApproveHook = resolve;
+    });
+    let approveCallCount = 0;
+    let failCleanupOnce = false;
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      approvalDeliveryLockTtlMs: 30,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+        async onResourceApproved({ resource }) {
+          approveCallCount += 1;
+          if (approveCallCount <= 2) {
+            await firstApproveGate;
+          }
+          vectorStore.add(String(resource._id));
+        },
+        async onResourceUnpublished({ resource }) {
+          if (failCleanupOnce) {
+            failCleanupOnce = false;
+            throw new Error('Transient vector store outage');
+          }
+          vectorStore.delete(String(resource._id));
+        },
+      },
+    });
+
+    // Scenario A: Worker 1 is paused in onResourceApproved while Worker 2 unpublishes;
+    // Worker 1 then writes vectors late and triggers compensating cleanup without leaving dirty state.
+    const gidA = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gidA, '%PDF-1.7\ncleanup-race-a');
+    const resA = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Race Cleanup A' },
+      file: {
+        gridFsId: gidA,
+        fileHash: 'c'.repeat(63) + '1',
+        filename: 'race-a.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    const approvePromiseA = service.approveResourceForModeration({
+      resourceId: resA.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    await Promise.resolve();
+
+    const unpublishResA = await service.unpublishResourceForModeration({
+      resourceId: resA.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      reason: 'Copyright claim',
+    });
+    assert.equal(unpublishResA.status, 'unpublished');
+    assert.equal(unpublishResA.vectorCleanupStatus, 'pending_cleanup');
+    assert.equal(Resource.docs[0].vectorCleanupPending, true);
+
+    releaseFirstApproveHook();
+    await approvePromiseA;
+
+    assert.equal(vectorStore.has(resA.id), false);
+    assert.equal(Resource.docs[0].vectorCleanupPending, false);
+    assert.equal(Resource.docs[0].approvalDeliveryPending, false);
+    assert.equal(Resource.docs[0].approvalDeliveryState, 'not_applicable');
+
+    // Scenario B: Zombie Worker 1 resumes AFTER TTL expiry & reconcilePendingVectorCleanups already ran;
+    // compensating cleanup fails once, keeping vectorCleanupPending true until next reconcile retry clears vectors.
+    firstApproveGate = new Promise((resolve) => {
+      releaseFirstApproveHook = resolve;
+    });
+    const gidB = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gidB, '%PDF-1.7\ncleanup-race-b');
+    const resB = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Race Cleanup B' },
+      file: {
+        gridFsId: gidB,
+        fileHash: 'c'.repeat(63) + '2',
+        filename: 'race-b.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+
+    const approvePromiseB = service.approveResourceForModeration({
+      resourceId: resB.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+
+    await service.unpublishResourceForModeration({
+      resourceId: resB.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      reason: 'Delayed cleanup reconcile',
+    });
+    let docB = Resource.docs.find((d) => String(d._id) === resB.id);
+    assert.equal(docB.vectorCleanupPending, false);
+
+    failCleanupOnce = true;
+    releaseFirstApproveHook();
+    await approvePromiseB;
+
+    docB = Resource.docs.find((d) => String(d._id) === resB.id);
+    // Late vector write happened while compensating cleanup failed: durable flag must stay true!
+    assert.equal(vectorStore.has(resB.id), true);
+    assert.equal(docB.vectorCleanupPending, true);
+
+    const reconB = await service.reconcilePendingVectorCleanups({ limit: 10 });
+    assert.equal(reconB.succeeded, 1);
+    docB = Resource.docs.find((d) => String(d._id) === resB.id);
+    assert.equal(vectorStore.has(resB.id), false);
+    assert.equal(docB.vectorCleanupPending, false);
+
+    // Scenario C: Dormant pending delivery is cancelled when unpublished so reconcilePendingApprovalDeliveries skips it.
+    const gidC = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(gidC, '%PDF-1.7\ncleanup-race-c');
+    const resC = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Dormant Delivery Unpublish' },
+      file: {
+        gridFsId: gidC,
+        fileHash: 'c'.repeat(63) + '3',
+        filename: 'race-c.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    await Resource.findOneAndUpdate(
+      { _id: resC.id, universityId: UNIV_A },
+      {
+        $set: {
+          status: 'approved',
+          approvalDeliveryPending: true,
+          approvalDeliveryState: 'pending',
+        },
+      }
+    );
+    const prevApproveCalls = approveCallCount;
+    await service.unpublishResourceForModeration({
+      resourceId: resC.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    const docC = Resource.docs.find((d) => String(d._id) === resC.id);
+    assert.equal(docC.approvalDeliveryPending, false);
+    assert.equal(docC.approvalDeliveryState, 'not_applicable');
+
+    const reconApproval = await service.reconcilePendingApprovalDeliveries({ limit: 10 });
+    assert.equal(reconApproval.processed, 0);
+    assert.equal(approveCallCount, prevApproveCalls);
+  });
+
+  it('handles simultaneous unpublish, concurrent cleanup workers, ABA re-arming, active delivery reconcile, and DB/cleanup failures', async () => {
+    const Resource = createMemoryResourceModel();
+    const storageAdapter = createMemoryStorage();
+    const vectorStore = new Set();
+    let unpublishHookCount = 0;
+    let releasePauseUnpublish;
+    let pauseUnpublishGate = null;
+    let failCleanupError = false;
+    let approveHookGate = null;
+    let releaseApproveHook;
+    let receivedFencing = null;
+
+    const service = createLibraryService({
+      Resource,
+      storageAdapter,
+      approvalDeliveryLockTtlMs: 25,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+        async onResourceApproved({ resource, fencing }) {
+          receivedFencing = fencing;
+          if (approveHookGate) {
+            await approveHookGate;
+          }
+          vectorStore.add(String(resource._id));
+        },
+        async onResourceUnpublished({ resource }) {
+          unpublishHookCount += 1;
+          if (pauseUnpublishGate) {
+            await pauseUnpublishGate;
+          }
+          if (failCleanupError) {
+            throw new Error('Vector cleanup endpoint unreachable');
+          }
+          vectorStore.delete(String(resource._id));
+        },
+      },
+    });
+
+    // 1. Simultaneous unpublish calls + cleanup hook failure and retry:
+    const g1 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g1, '%PDF-1.7\nsim-unpub');
+    const pending1 = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Simultaneous Unpublish' },
+      file: {
+        gridFsId: g1,
+        fileHash: 's'.repeat(63) + '1',
+        filename: 'sim-unpub.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    await service.approveResourceForModeration({
+      resourceId: pending1.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(receivedFencing.approvalDeliveryVersion, 1);
+    assert.equal(vectorStore.has(pending1.id), true);
+
+    failCleanupError = true;
+    const [uErr1, uErr2] = await Promise.allSettled([
+      service.unpublishResourceForModeration({
+        resourceId: pending1.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+      service.unpublishResourceForModeration({
+        resourceId: pending1.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+    ]);
+    assert.equal(uErr1.status, 'rejected');
+    assert.equal(uErr2.status, 'rejected');
+    let d1 = Resource.docs.find((d) => String(d._id) === pending1.id);
+    assert.equal(d1.status, 'unpublished');
+    assert.equal(d1.vectorCleanupPending, true);
+    assert.equal(d1.vectorCleanupVersion, 1);
+
+    // Retry cleanup via two simultaneous reconcilePendingVectorCleanups workers:
+    failCleanupError = false;
+    const [rec1, rec2] = await Promise.all([
+      service.reconcilePendingVectorCleanups({ limit: 10 }),
+      service.reconcilePendingVectorCleanups({ limit: 10 }),
+    ]);
+    assert.equal(rec1.succeeded + rec2.succeeded, 1);
+    d1 = Resource.docs.find((d) => String(d._id) === pending1.id);
+    assert.equal(d1.vectorCleanupPending, false);
+    assert.equal(vectorStore.has(pending1.id), false);
+
+    // Subsequent simultaneous unpublish calls after cleanup already completed stay idempotent:
+    const [idemp1, idemp2] = await Promise.all([
+      service.unpublishResourceForModeration({
+        resourceId: pending1.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+      service.unpublishResourceForModeration({
+        resourceId: pending1.id,
+        universityId: UNIV_A,
+        actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+      }),
+    ]);
+    assert.equal(idemp1.vectorCleanupStatus, 'completed');
+    assert.equal(idemp2.vectorCleanupStatus, 'completed');
+
+    // 2. ABA lost-update guard: Cleanup Worker 1 runs onResourceUnpublished (v1),
+    // pauses while stale Worker A recreates vectors and bumps vectorCleanupVersion -> 2;
+    // Cleanup Worker 1 finishing with observed v1 must NOT clear vectorCleanupPending!
+    const g2 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g2, '%PDF-1.7\naba-guard');
+    const pending2 = await service.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'ABA Vector Guard' },
+      file: {
+        gridFsId: g2,
+        fileHash: 's'.repeat(63) + '2',
+        filename: 'aba.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    approveHookGate = new Promise((resolve) => {
+      releaseApproveHook = resolve;
+    });
+    const slowApprove2 = service.approveResourceForModeration({
+      resourceId: pending2.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    await Promise.resolve();
+
+    // Unpublish transitions status -> unpublished (vectorCleanupVersion: 1),
+    // then Worker B pauses inside onResourceUnpublished before trying to finalize.
+    pauseUnpublishGate = new Promise((resolve) => {
+      releasePauseUnpublish = resolve;
+    });
+    const stalledUnpub = service.unpublishResourceForModeration({
+      resourceId: pending2.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Reconcile worker sees vectorCleanupPending: true; let both cleanup hooks pause, then make
+    // stale Worker A recreate vectors while compensating cleanup temporarily fails (arms v2):
+    const reconcilePromise = service.reconcilePendingVectorCleanups({ limit: 10 });
+    await Promise.resolve();
+
+    failCleanupError = true;
+    pauseUnpublishGate = null;
+    releaseApproveHook();
+    await slowApprove2;
+
+    let d2 = Resource.docs.find((d) => String(d._id) === pending2.id);
+    assert.equal(d2.vectorCleanupPending, true);
+    assert.equal(d2.vectorCleanupVersion, 2);
+
+    // Release earlier cleanup workers holding observedCleanupVersion === 1:
+    // Because version is now 2, neither stalled cleanup worker clears vectorCleanupPending!
+    failCleanupError = false;
+    releasePauseUnpublish();
+    const [stalledUnpubRes, reconcileRes] = await Promise.all([stalledUnpub, reconcilePromise]);
+    assert.equal(stalledUnpubRes.vectorCleanupStatus, 'pending_cleanup');
+    assert.equal(reconcileRes.succeeded, 0);
+    d2 = Resource.docs.find((d) => String(d._id) === pending2.id);
+    assert.equal(d2.vectorCleanupPending, true);
+
+    // Final retry with version 2 deletes recreated vectors cleanly:
+    const finalRecon = await service.reconcilePendingVectorCleanups({ limit: 10 });
+    assert.equal(finalRecon.succeeded, 1);
+    d2 = Resource.docs.find((d) => String(d._id) === pending2.id);
+    assert.equal(d2.vectorCleanupPending, false);
+    assert.equal(vectorStore.has(pending2.id), false);
+
+    // 3. Reconciling while unexpired approval delivery is active keeps vectorCleanupPending true:
+    const g3 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g3, '%PDF-1.7\nactive-recon');
+    const serviceLongTtl = createLibraryService({
+      Resource,
+      storageAdapter,
+      approvalDeliveryLockTtlMs: 5000,
+      hooks: {
+        async verifyCourse({ courseId, universityId }) {
+          return { _id: courseId, universityId };
+        },
+        async onResourceApproved({ resource }) {
+          if (approveHookGate) {
+            await approveHookGate;
+          }
+          vectorStore.add(String(resource._id));
+        },
+        async onResourceUnpublished({ resource }) {
+          vectorStore.delete(String(resource._id));
+        },
+      },
+    });
+    const pending3 = await serviceLongTtl.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Active Delivery Reconcile' },
+      file: {
+        gridFsId: g3,
+        fileHash: 's'.repeat(63) + '3',
+        filename: 'active-recon.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    approveHookGate = new Promise((resolve) => {
+      releaseApproveHook = resolve;
+    });
+    const activeApprove = serviceLongTtl.approveResourceForModeration({
+      resourceId: pending3.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    await Promise.resolve();
+
+    const activeUnpub = await serviceLongTtl.unpublishResourceForModeration({
+      resourceId: pending3.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    assert.equal(activeUnpub.vectorCleanupStatus, 'pending_cleanup');
+
+    const duringActiveRecon = await serviceLongTtl.reconcilePendingVectorCleanups({ limit: 10 });
+    assert.equal(duringActiveRecon.succeeded, 0);
+    let d3 = Resource.docs.find((d) => String(d._id) === pending3.id);
+    assert.equal(d3.vectorCleanupPending, true);
+    assert.equal(d3.approvalDeliveryState, 'delivering');
+
+    releaseApproveHook();
+    await activeApprove;
+    d3 = Resource.docs.find((d) => String(d._id) === pending3.id);
+    assert.equal(d3.vectorCleanupPending, false);
+    assert.equal(vectorStore.has(pending3.id), false);
+
+    // 4. DB failure on completion update combined with concurrent unpublish:
+    const g4 = new mongoose.Types.ObjectId();
+    storageAdapter.seedFile(g4, '%PDF-1.7\ndb-fail-unpub');
+    const pending4 = await serviceLongTtl.createResource({
+      payload: { courseId: COURSE_A1, type: 'notes', title: 'Step2 DB Failure Race' },
+      file: {
+        gridFsId: g4,
+        fileHash: 's'.repeat(63) + '4',
+        filename: 'db-fail-unpub.pdf',
+        mimeType: 'application/pdf',
+        size: 19,
+      },
+      actor: { userId: STUDENT_A, universityId: UNIV_A, role: ROLES.STUDENT },
+    });
+    approveHookGate = new Promise((resolve) => {
+      releaseApproveHook = resolve;
+    });
+    const step2FailApprove = serviceLongTtl.approveResourceForModeration({
+      resourceId: pending4.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+    await Promise.resolve();
+
+    await serviceLongTtl.unpublishResourceForModeration({
+      resourceId: pending4.id,
+      universityId: UNIV_A,
+      actor: { userId: MOD_A, universityId: UNIV_A, role: ROLES.MODERATOR },
+    });
+
+    const origFindOneAndUpdate = Resource.findOneAndUpdate.bind(Resource);
+    let failStep2Once = true;
+    Resource.findOneAndUpdate = async (filter, update, options) => {
+      if (failStep2Once && update?.$set?.approvalDeliveryState === 'completed') {
+        failStep2Once = false;
+        throw new Error('Primary replica stepdown');
+      }
+      return origFindOneAndUpdate(filter, update, options);
+    };
+    releaseApproveHook();
+    await step2FailApprove;
+    Resource.findOneAndUpdate = origFindOneAndUpdate;
+
+    const d4 = Resource.docs.find((d) => String(d._id) === pending4.id);
+    assert.equal(d4.status, 'unpublished');
+    assert.equal(d4.vectorCleanupPending, false);
+    assert.equal(vectorStore.has(pending4.id), false);
+    assert.ok(unpublishHookCount >= 5);
   });
 });

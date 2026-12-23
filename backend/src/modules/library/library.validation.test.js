@@ -636,6 +636,125 @@ describe('Library validation', () => {
     ]);
     assert.doesNotThrow(() => runStream(docxMime, dataDescDocx, 7));
 
+    // Bit-3 data descriptor trailing forbidden entry after positive proof still rejects
+    const trailingDataDescForbidden = buildZipBuffer([
+      ['[Content_Types].xml', '<Types></Types>', 0x0008],
+      ['word/document.xml', '<w:document>ok</w:document>', 0x0008],
+      ['word/media/chart.bin', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0]), 0x0008],
+      ['ppt/presentation.xml', '<p:presentation/>', 0x0008],
+    ]);
+    assert.throws(
+      () => runStream(docxMime, trailingDataDescForbidden, 13),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    const trailingDataDescEncrypted = buildZipBuffer([
+      ['[Content_Types].xml', '<Types></Types>', 0x0008],
+      ['word/document.xml', '<w:document>ok</w:document>', 0x0008],
+      ['EncryptedPackage', 'cipher', 0x0008],
+    ]);
+    assert.throws(
+      () => runStream(docxMime, trailingDataDescEncrypted, 11),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Trailing forbidden entry hidden only in Central Directory (PK\x01\x02) also rejects
+    const cdForbiddenName = Buffer.from('EncryptionInfo', 'utf8');
+    const cdForbiddenRecord = Buffer.alloc(46 + cdForbiddenName.length);
+    cdForbiddenRecord.writeUInt32LE(0x02014b50, 0);
+    cdForbiddenRecord.writeUInt16LE(20, 4);
+    cdForbiddenRecord.writeUInt16LE(20, 6);
+    cdForbiddenRecord.writeUInt16LE(0x0008, 8);
+    cdForbiddenRecord.writeUInt16LE(0, 10);
+    cdForbiddenRecord.writeUInt16LE(cdForbiddenName.length, 28);
+    cdForbiddenName.copy(cdForbiddenRecord, 46);
+    const bit3WithCdForbidden = Buffer.concat([
+      buildZipBuffer([
+        ['[Content_Types].xml', '<Types></Types>', 0x0008],
+        ['word/document.xml', '<w:document>ok</w:document>', 0x0008],
+      ]),
+      cdForbiddenRecord,
+    ]);
+    assert.throws(
+      () => runStream(docxMime, bit3WithCdForbidden, 9),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Bit-3 forbidden entry with huge extraLen (>32 KiB) must still inspect filename and reject
+    const bigExtraName = Buffer.from('ppt/presentation.xml', 'utf8');
+    const bigExtraLen = 40000;
+    const bigExtraHeader = Buffer.alloc(30);
+    bigExtraHeader.writeUInt32LE(0x04034b50, 0);
+    bigExtraHeader.writeUInt16LE(20, 4);
+    bigExtraHeader.writeUInt16LE(0x0008, 6);
+    bigExtraHeader.writeUInt16LE(0, 8);
+    bigExtraHeader.writeUInt16LE(bigExtraName.length, 26);
+    bigExtraHeader.writeUInt16LE(bigExtraLen, 28);
+    const bit3BigExtraForbidden = Buffer.concat([
+      buildZipBuffer([
+        ['[Content_Types].xml', '<Types></Types>', 0x0008],
+        ['word/document.xml', '<w:document>ok</w:document>', 0x0008],
+      ]),
+      bigExtraHeader,
+      bigExtraName,
+      Buffer.alloc(bigExtraLen, 0x41),
+    ]);
+    assert.throws(
+      () => runStream(docxMime, bit3BigExtraForbidden, 4096),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Trailing forbidden entry placed AFTER MAX_OOXML_ENTRIES (512) rejects
+    const overEntryLimitForbidden = [
+      ['[Content_Types].xml', '<Types/>'],
+      ['word/document.xml', '<w:document/>'],
+    ];
+    for (let i = 0; i < 512; i += 1) {
+      overEntryLimitForbidden.push([`word/media/ok-${i}.bin`, 'x']);
+    }
+    overEntryLimitForbidden.push(['ppt/presentation.xml', '<p:presentation/>']);
+    assert.throws(
+      () => runStream(docxMime, buildZipBuffer(overEntryLimitForbidden), 1024),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Trailing forbidden entry placed AFTER MAX_OOXML_HEADER_BYTES (256 KiB) rejects
+    function buildZipBufferWithExtra(entries) {
+      const parts = [];
+      for (const [name, content, extraLen = 0] of entries) {
+        const nameBuf = Buffer.from(name, 'utf8');
+        const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+        const header = Buffer.alloc(30 + extraLen);
+        header.writeUInt32LE(0x04034b50, 0);
+        header.writeUInt16LE(20, 4);
+        header.writeUInt32LE(dataBuf.length, 18);
+        header.writeUInt32LE(dataBuf.length, 22);
+        header.writeUInt16LE(nameBuf.length, 26);
+        header.writeUInt16LE(extraLen, 28);
+        parts.push(header.subarray(0, 30), nameBuf, header.subarray(30), dataBuf);
+      }
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0);
+      parts.push(cd);
+      return Buffer.concat(parts);
+    }
+
+    const hugeMetadataEntries = [
+      ['[Content_Types].xml', '<Types/>'],
+      ['word/document.xml', '<w:document/>'],
+    ];
+    for (let i = 0; i < 18; i += 1) {
+      hugeMetadataEntries.push([`word/meta-${i}.bin`, 'x', 16000]);
+    }
+    const hugeValidDocx = buildZipBufferWithExtra(hugeMetadataEntries);
+    assert.doesNotThrow(() => runStream(docxMime, hugeValidDocx, 8192));
+
+    hugeMetadataEntries.push(['xl/workbook.xml', '<workbook/>', 0]);
+    assert.throws(
+      () => runStream(docxMime, buildZipBufferWithExtra(hugeMetadataEntries), 8192),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
     // Malformed / cross-format bit-3 data descriptor ZIP rejects cleanly
     const badDataDescZip = buildZipBuffer([
       ['[Content_Types].xml', '<Types></Types>', 0x0008],
@@ -750,8 +869,7 @@ describe('Library validation', () => {
       (err) => err.code === 'INVALID_FILE_CONTENT'
     );
 
-    // Ordering constraint: Dir0 before FAT0 followed by Dir1 after FAT0 passes;
-    // Dir1 physically before FAT0 cannot be revisited in bounded single-pass streaming and rejects.
+    // Ordering flexibility: both Dir1 after FAT0 and Dir1 physically before FAT0 are valid MS-CFB layouts.
     const makeOrderedOle = ({ dir0, dir1, fat0 }) => {
       const small = Buffer.alloc(5 * S, 0);
       Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(small, 0);
@@ -792,8 +910,66 @@ describe('Library validation', () => {
     assert.doesNotThrow(() => runOle(docMime, dir0BeforeFatDir1After, 64));
 
     const dir1BeforeFat = makeOrderedOle({ dir0: 0, dir1: 1, fat0: 3 });
+    assert.doesNotThrow(() => runOle(docMime, dir1BeforeFat, 64));
+    assert.doesNotThrow(() => runOle(docMime, dir1BeforeFat, 13));
     assert.throws(
-      () => runOle(docMime, dir1BeforeFat, 64),
+      () => runOle(pptMime, dir1BeforeFat, 64),
+      (err) => err.code === 'INVALID_FILE_CONTENT'
+    );
+
+    // Chained late-discovered directory sectors dir0 -> dir1 -> dir2 appearing before fat0 preserve logical order.
+    const makeThreeDirBeforeFat = ({ dir0Entries, dir1Entries, dir2Entries }) => {
+      const small = Buffer.alloc(5 * S, 0);
+      Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(small, 0);
+      small.writeUInt16LE(0x003e, 24);
+      small.writeUInt16LE(0x0003, 26);
+      small.writeUInt16LE(0xfffe, 28);
+      small.writeUInt16LE(9, 30);
+      small.writeUInt16LE(6, 32);
+      small.writeUInt32LE(1, 44);
+      small.writeUInt32LE(0, 48); // dir0 = 0
+      small.writeUInt32LE(4096, 56);
+      small.writeUInt32LE(0xfffffffe, 60);
+      small.writeUInt32LE(0xfffffffe, 68);
+      small.writeUInt32LE(3, 76); // fat0 = 3
+      for (let i = 1; i < 109; i += 1) small.writeUInt32LE(0xffffffff, 76 + i * 4);
+
+      const writeSmallDir = (sec, entries) => {
+        entries.forEach(([name, type], idx) => {
+          const off = (sec + 1) * S + idx * 128;
+          const u = Buffer.from(`${name}\0`, 'utf16le');
+          u.copy(small, off, 0, Math.min(64, u.length));
+          small.writeUInt16LE(u.length, off + 64);
+          small.writeUInt8(type, off + 66);
+          small.writeUInt8(1, off + 67);
+        });
+      };
+
+      const fatOff = (3 + 1) * S;
+      small.fill(0xff, fatOff, fatOff + S);
+      small.writeUInt32LE(1, fatOff + 0 * 4); // dir0 (0) -> dir1 (1)
+      small.writeUInt32LE(2, fatOff + 1 * 4); // dir1 (1) -> dir2 (2)
+      small.writeUInt32LE(0xfffffffe, fatOff + 2 * 4);
+      writeSmallDir(0, dir0Entries);
+      writeSmallDir(1, dir1Entries);
+      writeSmallDir(2, dir2Entries);
+      return small;
+    };
+
+    const validThreeDir = makeThreeDirBeforeFat({
+      dir0Entries: [['Root Entry', 5]],
+      dir1Entries: [['1Table', 2]],
+      dir2Entries: [['WordDocument', 2]],
+    });
+    assert.doesNotThrow(() => runOle(docMime, validThreeDir, 128));
+
+    const spoofBeforeExpectedThreeDir = makeThreeDirBeforeFat({
+      dir0Entries: [['Root Entry', 5]],
+      dir1Entries: [['PowerPoint Document', 2]],
+      dir2Entries: [['WordDocument', 2]],
+    });
+    assert.throws(
+      () => runOle(docMime, spoofBeforeExpectedThreeDir, 128),
       (err) => err.code === 'INVALID_FILE_CONTENT'
     );
   });

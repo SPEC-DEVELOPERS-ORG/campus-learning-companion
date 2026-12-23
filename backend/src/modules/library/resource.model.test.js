@@ -210,6 +210,8 @@ describe('Resource Mongoose model', () => {
       approvalDeliveryAttempts: 1,
       approvalDeliveryLastError: 'Transient AI timeout',
       approvalDeliveringAt: new Date(),
+      vectorCleanupVersion: 1,
+      approvalDeliveryVersion: 2,
     });
 
     await doc.validate();
@@ -220,5 +222,17 @@ describe('Resource Mongoose model', () => {
     assert.equal('approvalDeliveryAttempts' in json, false);
     assert.equal('approvalDeliveryLastError' in json, false);
     assert.equal('approvalDeliveringAt' in json, false);
+    assert.equal('vectorCleanupVersion' in json, false);
+    assert.equal('approvalDeliveryVersion' in json, false);
+  });
+
+  it('defines a single sparse index on gridFsId for reconciliation owner lookups without duplicate indexes', () => {
+    const indexes = Resource.schema.indexes();
+    const gridFsIndexes = indexes.filter(
+      ([fields]) => Object.keys(fields).length === 1 && fields.gridFsId === 1
+    );
+    assert.equal(gridFsIndexes.length, 1);
+    const [, options] = gridFsIndexes[0];
+    assert.equal(options.sparse, true);
   });
 });

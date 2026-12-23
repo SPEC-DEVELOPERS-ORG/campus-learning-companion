@@ -357,6 +357,109 @@ export function createLibraryService(deps = {}) {
     const claimAt = new Date();
     const staleCutoff = new Date(claimAt.getTime() - approvalDeliveryLockTtlMs);
 
+    async function handlePostApprovalOnUnpublished({ nextAttempts, errorSummary }) {
+      const ownLockPatch = {
+        vectorCleanupPending: true,
+        approvalDeliveryPending: false,
+        approvalDeliveryState: 'not_applicable',
+      };
+      if (Number.isInteger(nextAttempts) && nextAttempts >= 0) {
+        ownLockPatch.approvalDeliveryAttempts = nextAttempts;
+      }
+      if (errorSummary) {
+        ownLockPatch.approvalDeliveryLastError = errorSummary;
+      }
+
+      let flaggedDoc = null;
+      let flagUpdateFailed = false;
+      try {
+        // Prefer claim-scoped release so a stale worker never clears a newer worker's active lock.
+        flaggedDoc = await ResourceModel.findOneAndUpdate(
+          {
+            _id: resourceId,
+            universityId,
+            status: RESOURCE_STATUSES.UNPUBLISHED,
+            approvalDeliveryState: 'delivering',
+            approvalDeliveringAt: claimAt,
+          },
+          {
+            $set: ownLockPatch,
+            $inc: { vectorCleanupVersion: 1 },
+            $unset: { approvalDeliveringAt: 1 },
+          },
+          { new: true }
+        );
+
+        if (!flaggedDoc) {
+          flaggedDoc = await ResourceModel.findOneAndUpdate(
+            {
+              _id: resourceId,
+              universityId,
+              status: RESOURCE_STATUSES.UNPUBLISHED,
+            },
+            {
+              $set: {
+                vectorCleanupPending: true,
+                ...(errorSummary ? { approvalDeliveryLastError: errorSummary } : {}),
+              },
+              $inc: { vectorCleanupVersion: 1 },
+            },
+            { new: true }
+          );
+        }
+      } catch (flagErr) {
+        flagUpdateFailed = true;
+        logger.error(
+          'Failed to persist compensating vectorCleanupPending flag after unpublish race; attempting best-effort cleanup',
+          {
+            resourceId: String(resourceId),
+            message: formatErrorMessage(flagErr),
+          }
+        );
+      }
+
+      const unpublishHook = hooks.onResourceUnpublished;
+      const hookConfiguredAtCall = vectorCleanupHookConfigured;
+      if (
+        (flaggedDoc || flagUpdateFailed) &&
+        hookConfiguredAtCall &&
+        typeof unpublishHook === 'function'
+      ) {
+        try {
+          await unpublishHook({ resource: flaggedDoc || resource, actor });
+          if (flaggedDoc) {
+            const armedVersion = flaggedDoc.vectorCleanupVersion ?? 0;
+            const clearCutoff = new Date(Date.now() - approvalDeliveryLockTtlMs);
+            await ResourceModel.findOneAndUpdate(
+              {
+                _id: resourceId,
+                universityId,
+                status: RESOURCE_STATUSES.UNPUBLISHED,
+                vectorCleanupPending: true,
+                vectorCleanupVersion: armedVersion,
+                $or: [
+                  { approvalDeliveryState: { $ne: 'delivering' } },
+                  { approvalDeliveringAt: { $lte: clearCutoff } },
+                ],
+              },
+              { $set: { vectorCleanupPending: false } },
+              { new: true }
+            );
+          }
+        } catch (cleanupErr) {
+          logger.warn(
+            'Compensating vector cleanup after late approval delivery failed; keeping vectorCleanupPending true',
+            {
+              resourceId: String(resourceId),
+              message: formatErrorMessage(cleanupErr),
+            }
+          );
+        }
+      }
+
+      return { delivered: false, status: 'superseded' };
+    }
+
     let claimedDoc = resource;
     if (canAtomicClaim && resourceId) {
       try {
@@ -379,6 +482,7 @@ export function createLibraryService(deps = {}) {
               approvalDeliveryState: 'delivering',
               approvalDeliveringAt: claimAt,
             },
+            $inc: { approvalDeliveryVersion: 1 },
           },
           { new: true }
         );
@@ -401,10 +505,17 @@ export function createLibraryService(deps = {}) {
       claimedDoc.approvalDeliveryAttempts >= 0
         ? claimedDoc.approvalDeliveryAttempts + 1
         : 1;
+    const fencing = {
+      resourceId: resourceId ? String(resourceId) : undefined,
+      status: RESOURCE_STATUSES.APPROVED,
+      approvalDeliveryVersion: Number.isInteger(claimedDoc.approvalDeliveryVersion)
+        ? claimedDoc.approvalDeliveryVersion
+        : 0,
+    };
 
     // Step 1: Execute the downstream hook independently of DB completion persistence.
     try {
-      await hookFn({ resource: claimedDoc, actor });
+      await hookFn({ resource: claimedDoc, actor, fencing });
     } catch (hookErr) {
       const errorSummary = sanitizeErrorSummary(hookErr);
       logger.warn('Post-approval integration hook failed', {
@@ -414,10 +525,11 @@ export function createLibraryService(deps = {}) {
 
       if (canAtomicClaim && resourceId) {
         try {
-          await ResourceModel.findOneAndUpdate(
+          const released = await ResourceModel.findOneAndUpdate(
             {
               _id: resourceId,
               universityId,
+              status: RESOURCE_STATUSES.APPROVED,
               approvalDeliveryState: 'delivering',
               approvalDeliveringAt: claimAt,
             },
@@ -432,6 +544,15 @@ export function createLibraryService(deps = {}) {
             },
             { new: true }
           );
+          if (!released && typeof ResourceModel.findOne === 'function') {
+            const latestState = await ResourceModel.findOne({
+              _id: resourceId,
+              universityId,
+            }).catch(() => null);
+            if (latestState?.status === RESOURCE_STATUSES.UNPUBLISHED) {
+              return handlePostApprovalOnUnpublished({ nextAttempts, errorSummary });
+            }
+          }
         } catch (releaseErr) {
           logger.warn('Failed to release approval delivery claim lock', {
             resourceId: String(resourceId),
@@ -443,14 +564,15 @@ export function createLibraryService(deps = {}) {
       return { delivered: false, status: 'pending_retry', error: errorSummary };
     }
 
-    // Step 2: Persist completion separately so completion DB failures are never
-    // misclassified as downstream hook failures.
+    // Step 2: Persist completion separately only if still approved, so completion DB failures
+    // never misclassify hooks and unpublish races trigger durable compensating vector cleanup.
     if (canAtomicClaim && resourceId) {
       try {
         const completedDoc = await ResourceModel.findOneAndUpdate(
           {
             _id: resourceId,
             universityId,
+            status: RESOURCE_STATUSES.APPROVED,
             approvalDeliveryState: 'delivering',
             approvalDeliveringAt: claimAt,
           },
@@ -473,6 +595,9 @@ export function createLibraryService(deps = {}) {
               () => null
             );
           }
+          if (latestState?.status === RESOURCE_STATUSES.UNPUBLISHED) {
+            return handlePostApprovalOnUnpublished({ nextAttempts });
+          }
           if (latestState?.approvalDeliveryState === 'completed') {
             return { delivered: true, status: 'completed' };
           }
@@ -491,10 +616,11 @@ export function createLibraryService(deps = {}) {
           }
         );
         try {
-          await ResourceModel.findOneAndUpdate(
+          const released = await ResourceModel.findOneAndUpdate(
             {
               _id: resourceId,
               universityId,
+              status: RESOURCE_STATUSES.APPROVED,
               approvalDeliveryState: 'delivering',
               approvalDeliveringAt: claimAt,
             },
@@ -508,8 +634,20 @@ export function createLibraryService(deps = {}) {
             },
             { new: true }
           );
-        } catch {
-          // Leave lock to expire via approvalDeliveryLockTtlMs if release also fails.
+          if (!released && typeof ResourceModel.findOne === 'function') {
+            const latestState = await ResourceModel.findOne({
+              _id: resourceId,
+              universityId,
+            }).catch(() => null);
+            if (latestState?.status === RESOURCE_STATUSES.UNPUBLISHED) {
+              return handlePostApprovalOnUnpublished({ nextAttempts });
+            }
+          }
+        } catch (releaseErr) {
+          logger.warn('Failed to release approval delivery lock after completion DB error', {
+            resourceId: String(resourceId),
+            message: formatErrorMessage(releaseErr),
+          });
         }
         return { delivered: false, status: 'completion_persist_failed', error: errorSummary };
       }
@@ -1064,7 +1202,10 @@ export function createLibraryService(deps = {}) {
           universityId: String(universityId),
           status: RESOURCE_STATUSES.APPROVED,
         },
-        { $set: { status: RESOURCE_STATUSES.UNPUBLISHED, vectorCleanupPending: true } },
+        {
+          $set: { status: RESOURCE_STATUSES.UNPUBLISHED, vectorCleanupPending: true },
+          $inc: { vectorCleanupVersion: 1 },
+        },
         { new: true }
       );
 
@@ -1092,6 +1233,30 @@ export function createLibraryService(deps = {}) {
         resource = existing;
       }
 
+      // Cancel any dormant unclaimed approval delivery while preserving active 'delivering' locks
+      // so concurrent workers finish or trigger compensating cleanup without silent vector resurrection.
+      if (resource.approvalDeliveryState === 'pending') {
+        const cancelled = await ResourceModel.findOneAndUpdate(
+          {
+            _id: resourceId,
+            universityId: String(universityId),
+            status: RESOURCE_STATUSES.UNPUBLISHED,
+            approvalDeliveryState: 'pending',
+          },
+          {
+            $set: {
+              approvalDeliveryPending: false,
+              approvalDeliveryState: 'not_applicable',
+            },
+          },
+          { new: true }
+        );
+        if (cancelled) {
+          resource = cancelled;
+        }
+      }
+
+      const observedCleanupVersion = resource.vectorCleanupVersion ?? 0;
       const unpublishHook = hooks.onResourceUnpublished;
       const hookConfiguredAtCall = vectorCleanupHookConfigured;
       await unpublishHook({ resource, actor, reason });
@@ -1103,20 +1268,64 @@ export function createLibraryService(deps = {}) {
         };
       }
 
-      const finalized = await ResourceModel.findOneAndUpdate(
+      const staleCutoff = new Date(Date.now() - approvalDeliveryLockTtlMs);
+      let finalized = await ResourceModel.findOneAndUpdate(
         {
           _id: resourceId,
           universityId: String(universityId),
           status: RESOURCE_STATUSES.UNPUBLISHED,
           vectorCleanupPending: true,
+          vectorCleanupVersion: observedCleanupVersion,
+          approvalDeliveryState: { $ne: 'delivering' },
         },
         { $set: { vectorCleanupPending: false } },
         { new: true }
       );
 
+      if (!finalized) {
+        finalized = await ResourceModel.findOneAndUpdate(
+          {
+            _id: resourceId,
+            universityId: String(universityId),
+            status: RESOURCE_STATUSES.UNPUBLISHED,
+            vectorCleanupPending: true,
+            vectorCleanupVersion: observedCleanupVersion,
+            approvalDeliveryState: 'delivering',
+            approvalDeliveringAt: { $lte: staleCutoff },
+          },
+          {
+            $set: {
+              vectorCleanupPending: false,
+              approvalDeliveryPending: false,
+              approvalDeliveryState: 'not_applicable',
+            },
+            $unset: { approvalDeliveringAt: 1 },
+          },
+          { new: true }
+        );
+      }
+
+      if (finalized) {
+        return {
+          ...serializeResource(finalized),
+          vectorCleanupStatus: 'completed',
+        };
+      }
+
+      const latest = await ResourceModel.findOne({
+        _id: resourceId,
+        universityId: String(universityId),
+      }).catch(() => null);
+      if (latest && latest.vectorCleanupPending === false) {
+        return {
+          ...serializeResource(latest),
+          vectorCleanupStatus: 'completed',
+        };
+      }
+
       return {
-        ...serializeResource(finalized || resource),
-        vectorCleanupStatus: 'completed',
+        ...serializeResource(latest || resource),
+        vectorCleanupStatus: 'pending_cleanup',
       };
     },
 
@@ -1129,11 +1338,17 @@ export function createLibraryService(deps = {}) {
       graceWindowMs = DEFAULT_STAGED_GRACE_WINDOW_MS,
       limit = 50,
       maxOrphans = limit,
+      maxCandidates,
       afterId,
     } = {}) {
       const batchLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
       const effectiveMaxOrphans =
         Number.isInteger(maxOrphans) && maxOrphans >= 0 ? maxOrphans : batchLimit;
+      const defaultMaxCandidates = Math.min(Math.max(batchLimit * 4, effectiveMaxOrphans), 2000);
+      const effectiveMaxCandidates =
+        Number.isInteger(maxCandidates) && maxCandidates >= 0
+          ? Math.min(maxCandidates, 5000)
+          : defaultMaxCandidates;
       let tombstonesCleared = 0;
       let orphansCleared = 0;
       let scannedCandidates = 0;
@@ -1204,13 +1419,15 @@ export function createLibraryService(deps = {}) {
 
       if (typeof storage.listUploadCandidatesOlderThan === 'function') {
         const cutoff = new Date(Date.now() - graceWindowMs);
-        const examinedCandidateIds = new Set();
+        let lastPageIds = new Set();
 
-        while (orphansCleared < effectiveMaxOrphans) {
+        while (orphansCleared < effectiveMaxOrphans && scannedCandidates < effectiveMaxCandidates) {
+          const remainingCandidateBudget = effectiveMaxCandidates - scannedCandidates;
+          const pageLimit = Math.min(batchLimit, remainingCandidateBudget);
           const candidates = await storage.listUploadCandidatesOlderThan({
             olderThan: cutoff,
             afterId: scanCursor,
-            limit: batchLimit,
+            limit: pageLimit,
           });
 
           if (!Array.isArray(candidates) || candidates.length === 0) {
@@ -1218,10 +1435,15 @@ export function createLibraryService(deps = {}) {
             break;
           }
 
-          // Guard against custom test mocks that ignore `afterId` pagination.
-          const unseenCandidates = candidates.filter(
-            (fileDoc) => !examinedCandidateIds.has(String(fileDoc._id))
-          );
+          const currentPageIds = new Set();
+          // Guard against custom test mocks that ignore `afterId` pagination without retaining unbounded Sets.
+          const unseenCandidates = candidates.filter((fileDoc) => {
+            const idKey = String(fileDoc._id);
+            const seen = lastPageIds.has(idKey) || currentPageIds.has(idKey);
+            currentPageIds.add(idKey);
+            return !seen;
+          });
+          lastPageIds = currentPageIds;
           if (unseenCandidates.length === 0) {
             hasMore = hasErroredInRun;
             break;
@@ -1231,7 +1453,6 @@ export function createLibraryService(deps = {}) {
           for (let idx = 0; idx < unseenCandidates.length; idx += 1) {
             const fileDoc = unseenCandidates[idx];
             const fileKey = String(fileDoc._id);
-            examinedCandidateIds.add(fileKey);
             scannedCandidates += 1;
             scanCursor = fileDoc._id;
 
@@ -1239,60 +1460,60 @@ export function createLibraryService(deps = {}) {
               if (!hasErroredInRun) {
                 safeResumeCursor = fileDoc._id;
               }
-              continue;
-            }
-
-            if (isUploadActive(fileDoc._id)) {
-              // Do not advance the resumable cursor past an active or deferred upload.
+            } else if (isUploadActive(fileDoc._id)) {
+              // Do not advance the resumable cursor past an active upload.
               hasErroredInRun = true;
-              continue;
-            }
-
-            if (deferredAmbiguousUploads.has(fileKey)) {
+            } else if (deferredAmbiguousUploads.has(fileKey)) {
               preservedUncertain += 1;
               if (!hasErroredInRun) {
                 safeResumeCursor = fileDoc._id;
               }
-              continue;
+            } else {
+              try {
+                const owner = await ResourceModel.findOne({ gridFsId: fileDoc._id });
+                if (owner) {
+                  deferredAmbiguousUploads.delete(fileKey);
+                  if (!hasErroredInRun) {
+                    safeResumeCursor = fileDoc._id;
+                  }
+                } else {
+                  await storage.deleteFile(fileDoc._id);
+                  deferredAmbiguousUploads.delete(fileKey);
+                  orphansCleared += 1;
+                  if (!hasErroredInRun) {
+                    safeResumeCursor = fileDoc._id;
+                  }
+                }
+              } catch (err) {
+                // Never delete a GridFS file or advance the resumable cursor past a failed candidate.
+                failedCandidates += 1;
+                hasErroredInRun = true;
+                logger.warn('Skipping GridFS candidate during reconciliation', {
+                  gridFsId: fileKey,
+                  message: formatErrorMessage(err),
+                });
+              }
             }
 
-            try {
-              const owner = await ResourceModel.findOne({ gridFsId: fileDoc._id });
-              if (owner) {
-                deferredAmbiguousUploads.delete(fileKey);
-                if (!hasErroredInRun) {
-                  safeResumeCursor = fileDoc._id;
-                }
-                continue;
-              }
-              await storage.deleteFile(fileDoc._id);
-              deferredAmbiguousUploads.delete(fileKey);
-              orphansCleared += 1;
-              if (!hasErroredInRun) {
-                safeResumeCursor = fileDoc._id;
-              }
-              if (orphansCleared >= effectiveMaxOrphans) {
-                brokeEarlyInBatch = idx < unseenCandidates.length - 1;
-                break;
-              }
-            } catch (err) {
-              // Never delete a GridFS file or advance the resumable cursor past a failed candidate.
-              failedCandidates += 1;
-              hasErroredInRun = true;
-              logger.warn('Skipping GridFS candidate during reconciliation', {
-                gridFsId: fileKey,
-                message: formatErrorMessage(err),
-              });
+            if (
+              orphansCleared >= effectiveMaxOrphans ||
+              scannedCandidates >= effectiveMaxCandidates
+            ) {
+              brokeEarlyInBatch = idx < unseenCandidates.length - 1;
+              break;
             }
           }
 
-          if (candidates.length < batchLimit && !brokeEarlyInBatch) {
-            hasMore = hasErroredInRun;
+          if (
+            orphansCleared >= effectiveMaxOrphans ||
+            scannedCandidates >= effectiveMaxCandidates
+          ) {
+            hasMore = brokeEarlyInBatch || candidates.length >= pageLimit || hasErroredInRun;
             break;
           }
 
-          if (orphansCleared >= effectiveMaxOrphans) {
-            hasMore = true;
+          if (candidates.length < pageLimit && !brokeEarlyInBatch) {
+            hasMore = hasErroredInRun;
             break;
           }
         }
@@ -1390,11 +1611,27 @@ export function createLibraryService(deps = {}) {
         _id: resourceId,
         universityId: String(universityId),
       });
+      const currentState = refreshed || existing;
+
+      let approvalDeliveryStatus = outcome.status;
+      if (!approvalDeliveryStatus && outcome.skipped) {
+        if (currentState.status !== RESOURCE_STATUSES.APPROVED) {
+          approvalDeliveryStatus = 'superseded';
+        } else if (
+          currentState.approvalDeliveryState === 'completed' ||
+          !currentState.approvalDeliveryPending
+        ) {
+          approvalDeliveryStatus = 'completed';
+        } else if (currentState.approvalDeliveryState === 'pending') {
+          approvalDeliveryStatus = 'pending_retry';
+        } else {
+          approvalDeliveryStatus = 'in_progress';
+        }
+      }
 
       return {
-        ...serializeResource(refreshed || existing),
-        approvalDeliveryStatus:
-          outcome.status || (outcome.skipped ? 'in_progress' : 'pending_retry'),
+        ...serializeResource(currentState),
+        approvalDeliveryStatus: approvalDeliveryStatus || 'pending_retry',
       };
     },
 
@@ -1425,18 +1662,53 @@ export function createLibraryService(deps = {}) {
           break;
         }
         try {
+          const observedCleanupVersion = doc.vectorCleanupVersion ?? 0;
           await unpublishHook({ resource: doc });
-          await ResourceModel.findOneAndUpdate(
+          const staleCutoff = new Date(Date.now() - approvalDeliveryLockTtlMs);
+          let cleared = await ResourceModel.findOneAndUpdate(
             {
               _id: doc._id,
               universityId: String(doc.universityId),
               status: RESOURCE_STATUSES.UNPUBLISHED,
               vectorCleanupPending: true,
+              vectorCleanupVersion: observedCleanupVersion,
+              approvalDeliveryState: { $ne: 'delivering' },
             },
-            { $set: { vectorCleanupPending: false } },
+            {
+              $set: {
+                vectorCleanupPending: false,
+                ...(doc.approvalDeliveryState === 'pending'
+                  ? { approvalDeliveryPending: false, approvalDeliveryState: 'not_applicable' }
+                  : {}),
+              },
+            },
             { new: true }
           );
-          succeeded += 1;
+          if (!cleared) {
+            cleared = await ResourceModel.findOneAndUpdate(
+              {
+                _id: doc._id,
+                universityId: String(doc.universityId),
+                status: RESOURCE_STATUSES.UNPUBLISHED,
+                vectorCleanupPending: true,
+                vectorCleanupVersion: observedCleanupVersion,
+                approvalDeliveryState: 'delivering',
+                approvalDeliveringAt: { $lte: staleCutoff },
+              },
+              {
+                $set: {
+                  vectorCleanupPending: false,
+                  approvalDeliveryPending: false,
+                  approvalDeliveryState: 'not_applicable',
+                },
+                $unset: { approvalDeliveringAt: 1 },
+              },
+              { new: true }
+            );
+          }
+          if (cleared) {
+            succeeded += 1;
+          }
         } catch (err) {
           failed += 1;
           logger.warn('Vector cleanup reconciliation attempt failed', {

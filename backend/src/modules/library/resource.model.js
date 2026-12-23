@@ -107,6 +107,11 @@ const resourceSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    vectorCleanupVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     // Internal outbox-style delivery state for post-approval hooks (AI indexing / Request fulfillment).
     approvalDeliveryPending: {
       type: Boolean,
@@ -131,6 +136,11 @@ const resourceSchema = new mongoose.Schema(
     },
     approvalDeliveringAt: {
       type: Date,
+    },
+    approvalDeliveryVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
   },
   {
@@ -197,18 +207,23 @@ resourceSchema.index({ universityId: 1, status: 1, type: 1, examYear: 1, created
 // Outbox query index for retrying durable post-approval deliveries without full collection scans.
 resourceSchema.index({ status: 1, approvalDeliveryPending: 1, updatedAt: 1 });
 
+// Supports fast owner checks during GridFS orphan reconciliation without scanning full collection.
+resourceSchema.index({ gridFsId: 1 }, { sparse: true });
+
 resourceSchema.set('toJSON', {
   transform(_doc, ret) {
     ret.id = String(ret._id);
     delete ret._id;
     delete ret.__v;
     delete ret.vectorCleanupPending;
+    delete ret.vectorCleanupVersion;
     delete ret.approvalDeliveryPending;
     delete ret.approvalDeliveryState;
     delete ret.approvalDeliveredAt;
     delete ret.approvalDeliveryAttempts;
     delete ret.approvalDeliveryLastError;
     delete ret.approvalDeliveringAt;
+    delete ret.approvalDeliveryVersion;
     return ret;
   },
 });
