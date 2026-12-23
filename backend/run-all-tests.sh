@@ -85,7 +85,7 @@ run_suite() {
     failed=$(extract_number "$output" 'ℹ fail [0-9]+')
   fi
   if [ -z "$failed" ]; then
-    failed=$(extract_number "$output" '([0-9]+) test\(s\) failed')
+    failed=$(extract_number "$output" '([0-9]+) test\(s\) [Ff][Aa][Ii][Ll][Ee][Dd]')
   fi
 
   if [ -z "$total" ] && [ -n "$passed" ] && [ -n "$failed" ]; then
@@ -145,6 +145,7 @@ run_suite "Auth Lifecycle Integration Tests" node src/modules/auth/auth.lifecycl
 run_suite "Auth Cookie and CSRF Integration Tests" node src/modules/auth/auth.cookie.integration.test.js
 run_suite "TOTP Unit Tests" node src/modules/auth/totp.test.js
 run_suite "Auth MFA Integration Tests" node src/modules/auth/auth.mfa.integration.test.js
+run_suite "Email Service Tests" node src/shared/services/email.service.test.js
 run_suite "Auth HTTP Integration Tests" node src/modules/auth/auth.http.test.js
 run_suite "Auth Rate Limiting Tests" node src/modules/auth/auth.ratelimit.test.js
 run_suite "Academic Unit Tests" node --test tests/academic.test.js

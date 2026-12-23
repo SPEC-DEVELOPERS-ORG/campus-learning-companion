@@ -4,6 +4,7 @@ import {
   resolveSeedMode,
   resolveSeedTarget,
   assertDatabaseState,
+  WIPE_ORDER,
 } from './seed-dev.js';
 
 let passed = 0;
@@ -123,6 +124,41 @@ test('assertDatabaseState allows non-empty database only in WIPE mode', () => {
   assert.doesNotThrow(() =>
     assertDatabaseState({ universityCount: 3, userCount: 5, seedMode: 'wipe' })
   );
+});
+
+test('WIPE_ORDER deletes dependent records before their parents', () => {
+  const names = WIPE_ORDER.map((Model) => Model.modelName);
+  const indexOf = (name) => {
+    const index = names.indexOf(name);
+    assert.notStrictEqual(index, -1, `${name} must be part of WIPE_ORDER`);
+    return index;
+  };
+
+  const dependencies = [
+    ['RequestVote', 'Request'],
+    ['RequestVote', 'User'],
+    ['Request', 'Course'],
+    ['Request', 'User'],
+    ['Request', 'University'],
+    ['Curriculum', 'Department'],
+    ['Curriculum', 'Course'],
+    ['Curriculum', 'University'],
+    ['Course', 'University'],
+    ['Term', 'University'],
+    ['Department', 'University'],
+    ['RefreshToken', 'User'],
+    ['RefreshTokenFamily', 'User'],
+    ['ActivityLog', 'User'],
+    ['ActivityLog', 'University'],
+    ['User', 'University'],
+  ];
+
+  for (const [child, parent] of dependencies) {
+    assert.ok(
+      indexOf(child) < indexOf(parent),
+      `${child} must be deleted before ${parent}`
+    );
+  }
 });
 
 console.log(`\nTotal: ${passed + failed} | Passed: ${passed} | Failed: ${failed}`);

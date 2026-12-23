@@ -5,6 +5,7 @@ import { env } from '../../config/env.js';
 import { University } from '../academic/university.model.js';
 import { User } from './user.model.js';
 import { ActivityLog } from '../../shared/models/activityLog.model.js';
+import { recordActivity } from '../../shared/services/activityLog.service.js';
 import { getTestDatabaseUri, validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
 
 let passed = 0;
@@ -201,6 +202,27 @@ function assert(condition, message) {
       assert(log.actorId.toString() === user._id.toString(), 'Actor must be user');
       assert(!JSON.stringify(log).includes(email), 'Log must not contain email PII');
       assert(!JSON.stringify(log).includes('passwordResetToken'), 'Log must not contain reset token');
+    });
+
+    await test('Oversized activity metadata is truncated to the schema limits', async () => {
+      const entityId = 'e'.repeat(200);
+      const log = await recordActivity({
+        universityId,
+        action: 'USER_REGISTERED',
+        entityType: 'User',
+        entityId,
+        context: {
+          ipAddress: 'i'.repeat(150),
+          userAgent: 'u'.repeat(600),
+          requestId: 'r'.repeat(150),
+        },
+      });
+
+      assert(log, 'Oversized metadata must not drop the audit event');
+      assert(log.entityId.length === 128, `entityId must be truncated to 128, got ${log.entityId.length}`);
+      assert(log.ipAddress.length === 100, `ipAddress must be truncated to 100, got ${log.ipAddress.length}`);
+      assert(log.userAgent.length === 500, `userAgent must be truncated to 500, got ${log.userAgent.length}`);
+      assert(log.requestId.length === 100, `requestId must be truncated to 100, got ${log.requestId.length}`);
     });
   } catch (error) {
     console.error('Fatal error:', error);

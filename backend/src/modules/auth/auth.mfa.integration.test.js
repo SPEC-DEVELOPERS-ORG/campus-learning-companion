@@ -192,6 +192,37 @@ function nextTotp(secret) {
       assert(json.mfaRecoveryCodes === undefined, 'Recovery codes must not be serialized');
     });
 
+    await runTest('Concurrent MFA enrollment confirmation enables MFA exactly once', async () => {
+      const admin = await createAdmin('admin-concurrent@mfa-test.edu');
+      const loginRes = await login(admin.email).expect(200);
+      const mfaToken = loginRes.body.data.mfaToken;
+
+      const startRes = await request(app)
+        .post('/api/v1/auth/mfa/enroll')
+        .send({ mfaToken })
+        .expect(200);
+
+      const code = generateTotp(startRes.body.data.secret);
+      const results = await Promise.allSettled([
+        authService.confirmMfaEnrollment({ mfaToken, code }),
+        authService.confirmMfaEnrollment({ mfaToken, code }),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r) => r.status === 'rejected');
+      assert(fulfilled.length === 1, `Exactly one enrollment may succeed, got ${fulfilled.length}`);
+      assert(rejected.length === 1, `Exactly one enrollment must fail, got ${rejected.length}`);
+      assert(
+        ['MFA_ENROLLMENT_CONFLICT', 'MFA_ALREADY_ENABLED'].includes(rejected[0].reason.code),
+        `Expected a conflict error, got ${rejected[0].reason.code}`
+      );
+
+      const stored = await User.findById(admin._id);
+      assert(stored.mfaEnabled === true, 'MFA must be enabled');
+      const activeTokens = await RefreshToken.countDocuments({ userId: admin._id, isRevoked: false });
+      assert(activeTokens === 1, `Exactly one active session expected, got ${activeTokens}`);
+    });
+
     await runTest('Admin with MFA receives a verification challenge, not tokens', async () => {
       const secret = generateTotpSecret();
       const admin = await createAdmin('admin-login@mfa-test.edu', { withMfa: true, secret });

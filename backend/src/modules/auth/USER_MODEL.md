@@ -350,16 +350,18 @@ const user = await User.findOne({ email: 'fuad@ju.edu.et' }); // ❌ SECURITY RI
 
 ### Verify Password During Login
 ```javascript
+// The login route is public - req.user is not populated yet.
+// Use the validated universityId from the login input instead.
 const user = await User.findOne({
-  universityId: req.user.universityId,
-  email: req.body.email
+  universityId: validatedBody.universityId,
+  email: validatedBody.email
 }).select('+password'); // Explicitly include password for verification
 
 if (!user) {
   throw new AppError('Invalid credentials', 401, 'INVALID_CREDENTIALS');
 }
 
-const isValid = await user.verifyPassword(req.body.password);
+const isValid = await user.verifyPassword(validatedBody.password);
 if (!isValid) {
   throw new AppError('Invalid credentials', 401, 'INVALID_CREDENTIALS');
 }
@@ -371,6 +373,11 @@ if (!isValid) {
 ```javascript
 const user = await User.findById(userId);
 
+// Enforce university isolation (multi-tenancy)
+if (!user || user.universityId.toString() !== req.user.universityId) {
+  throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+}
+
 if (!user.profileVisibility) {
   throw new AppError('Profile is hidden', 403, 'PROFILE_HIDDEN');
 }
@@ -380,6 +387,8 @@ res.json({
   data: user.getPublicProfile() // Safe for other users
 });
 ```
+
+Alternatively, call `authService.getPublicProfile(userId, req.user.universityId)`, which performs the university and visibility checks.
 
 ### Return Authenticated Profile to User
 ```javascript

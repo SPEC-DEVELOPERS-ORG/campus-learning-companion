@@ -2,12 +2,36 @@ import mongoose from 'mongoose';
 import dotenv from 'dotenv';
 import { pathToFileURL } from 'url';
 import { University } from './src/modules/academic/university.model.js';
+import { Department } from './src/modules/academic/department.model.js';
+import { Term } from './src/modules/academic/term.model.js';
+import { Course } from './src/modules/academic/course.model.js';
+import { Curriculum } from './src/modules/academic/curriculum.model.js';
 import { User } from './src/modules/auth/user.model.js';
 import { RefreshToken } from './src/modules/auth/refreshToken.model.js';
 import { RefreshTokenFamily } from './src/modules/auth/refreshTokenFamily.model.js';
+import { Request } from './src/modules/request/request.model.js';
+import { RequestVote } from './src/modules/request/requestVote.model.js';
 import { ActivityLog } from './src/shared/models/activityLog.model.js';
 
 dotenv.config();
+
+/**
+ * Destructive WIPE order: dependent records must be deleted before the
+ * documents they reference.
+ */
+export const WIPE_ORDER = Object.freeze([
+  RequestVote,
+  Request,
+  Curriculum,
+  Course,
+  Term,
+  Department,
+  RefreshToken,
+  RefreshTokenFamily,
+  ActivityLog,
+  User,
+  University,
+]);
 
 /**
  * Extract database name and host from URI for logging (without credentials).
@@ -116,11 +140,10 @@ async function seed() {
       // Explicit wipe mode: log warning and proceed
       console.warn('⚠️  WIPE MODE: Destructive seeding enabled. All existing data will be deleted.');
       console.warn('⚠️  This operation cannot be undone.');
-      await University.deleteMany({});
-      await User.deleteMany({});
-      await RefreshToken.deleteMany({});
-      await RefreshTokenFamily.deleteMany({});
-      await ActivityLog.deleteMany({});
+      // Clear dependent records before their parents to avoid orphaned data.
+      for (const Model of WIPE_ORDER) {
+        await Model.deleteMany({});
+      }
       console.log('✅ Cleared existing data');
     }
 

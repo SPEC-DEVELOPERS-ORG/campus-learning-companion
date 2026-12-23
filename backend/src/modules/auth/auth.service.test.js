@@ -25,6 +25,7 @@ import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 import { User } from './user.model.js';
 import { RefreshToken } from './refreshToken.model.js';
+import { RefreshTokenFamily } from './refreshTokenFamily.model.js';
 import { University } from '../academic/university.model.js';
 import * as authService from './auth.service.js';
 import { env } from '../../config/env.js';
@@ -35,6 +36,7 @@ let testUniversityId;
 // === TEST RUNNER ===
 (async function runTests() {
   let failureCount = 0;
+  let totalCount = 0;
 
   try {
     // Validate test database before connecting (SAFETY GUARD)
@@ -72,6 +74,7 @@ let testUniversityId;
     await test9_Refresh_RevokesFamily_OnTokenReuse();
     await test9b_Refresh_HandlesDeletedUser();
     await test10_Logout_RevokesToken();
+    await test10b_Logout_RevokesFamily_InvalidatesSuccessor();
     await test11_ForgotPassword_GeneratesResetToken();
     await test11b_ForgotPassword_ReturnsGenericSuccessForNonExistentUser();
     await test11c_ResendVerification_GeneratesNewToken_ForUnverifiedUser();
@@ -83,7 +86,7 @@ let testUniversityId;
 
     // Summary
     if (failureCount === 0) {
-      console.log('\n✅ All 17 tests passed');
+      console.log(`\n✅ All ${totalCount} tests passed`);
       process.exitCode = 0;
     } else {
       console.log(`\n❌ ${failureCount} test(s) failed`);
@@ -102,6 +105,7 @@ let testUniversityId;
    * Test helper: Run a single test and track failures.
    */
   async function runTest(name, fn) {
+    totalCount++;
     try {
       await fn();
       console.log(`✓ ${name}`);
@@ -498,6 +502,60 @@ let testUniversityId;
       // Cleanup
       await User.deleteMany({ email: 'test10@university.edu' });
       await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test10b_Logout_RevokesFamily_InvalidatesSuccessor() {
+    await runTest('Test 10b: Logout revokes the family and invalidates the rotated successor', async () => {
+      await User.deleteMany({ email: 'test10b@university.edu' });
+      await RefreshToken.deleteMany({});
+      await RefreshTokenFamily.deleteMany({});
+
+      const { verificationToken } = await authService.register({
+        email: 'test10b@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Test User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken);
+      const loginResult = await authService.login({
+        email: 'test10b@university.edu',
+        password: 'SecurePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      // Rotate once so a live successor exists while the client still holds the predecessor.
+      const rotated = await authService.refresh(loginResult.refreshToken);
+      const successorPayload = jwt.verify(rotated.refreshToken, env.jwtRefreshSecret);
+      const successorBefore = await RefreshToken.findOne({ tokenId: successorPayload.jti });
+      if (!successorBefore || successorBefore.isRevoked) {
+        throw new Error('Successor token should be active before logout');
+      }
+
+      // Logging out with the predecessor must end the whole session.
+      await authService.logout(loginResult.refreshToken);
+
+      const familyDoc = await RefreshTokenFamily.findOne({ familyId: successorBefore.family });
+      if (!familyDoc || !familyDoc.revokedAt) {
+        throw new Error('Logout must authoritatively revoke the token family');
+      }
+
+      const successorDoc = await RefreshToken.findOne({ tokenId: successorPayload.jti });
+      if (!successorDoc || !successorDoc.isRevoked) {
+        throw new Error('Logout must revoke the active successor token');
+      }
+
+      try {
+        await authService.refresh(rotated.refreshToken);
+        throw new Error('Successor token must not refresh after logout');
+      } catch (err) {
+        if (err.code !== 'TOKEN_REUSE_DETECTED') throw err;
+      }
+
+      // Cleanup
+      await User.deleteMany({ email: 'test10b@university.edu' });
+      await RefreshToken.deleteMany({});
+      await RefreshTokenFamily.deleteMany({});
     });
   }
 

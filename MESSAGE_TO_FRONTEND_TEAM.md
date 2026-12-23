@@ -2,7 +2,7 @@
 
 Hi team! 👋
 
-Great news - the backend is fully set up and running. All 391 backend tests are passing and the API is ready for integration.
+Great news - the backend is fully set up and running. All 403 backend tests are passing and the API is ready for integration.
 
 ## ✅ Backend is Running
 
@@ -62,7 +62,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/check-email', {
   body: JSON.stringify({ email: 'test@gmail.com' })
 });
 
-const { universities } = await response.json();
+const { data } = await response.json();
+const { universities } = data;
 
 // universities: [{ id: "6b290ede6cea439ead2a3c2f", name: "Jimma University", shortName: "JU" }]
 ```
@@ -80,6 +81,7 @@ curl -X POST http://localhost:5000/api/v1/auth/check-email \
 // After getting universityId from check-email
 const response = await fetch('http://localhost:5000/api/v1/auth/login', {
   method: 'POST',
+  credentials: 'include',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
     email: 'test@gmail.com',
@@ -88,7 +90,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/login', {
   })
 });
 
-const { user, accessToken, csrfToken } = await response.json();
+const { data } = await response.json();
+const { user, accessToken, csrfToken } = data;
 
 // Keep the access token in memory. The backend sets the HttpOnly refresh cookie.
 // Never store the refresh token in localStorage or sessionStorage.
@@ -122,7 +125,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/register', {
   })
 });
 
-const { user, message } = await response.json();
+const { data } = await response.json();
+const { user, message } = data;
 ```
 
 **Try it now:**
@@ -149,7 +153,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/me', {
   }
 });
 
-const { user } = await response.json();
+const { data } = await response.json();
+const { user } = data;
 ```
 
 **Try it now:**
@@ -176,7 +181,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/refresh', {
   headers: { 'X-CSRF-Token': csrfToken }
 });
 
-const { accessToken: newAccessToken, csrfToken: newCsrfToken } = await response.json();
+const { data } = await response.json();
+const { accessToken: newAccessToken, csrfToken: newCsrfToken } = data;
 
 // Update only the in-memory access token and CSRF token.
 setAccessToken(newAccessToken);
@@ -239,7 +245,7 @@ setCsrfToken(newCsrfToken);
    ↓
 5. Call /register with universityId
    ↓
-6. Store tokens → Redirect to dashboard
+6. Show "Check your email to verify your account" → user verifies → go to login
 ```
 
 ### Login Flow
@@ -325,14 +331,14 @@ Use the curl commands above or import this Postman collection:
 ```
 
 ### Automated Testing
-Backend has 391 passing tests. Run `bash backend/run-all-tests.sh` for the complete suite.
+Backend has 403 passing tests. Run `bash backend/run-all-tests.sh` for the complete suite.
 
 ---
 
 ## ⚠️ Important Notes
 
 ### Email Verification
-Email verification is enforced before login. In test mode the email adapter is mocked; verification tokens must be obtained from the database or service layer during tests.
+Email verification is enforced before login. In test mode the email adapter is mocked; capture the raw `verificationToken` from the service result (e.g. `authService.register()` / `resendVerification()`) during tests. The database stores only the token hash, so it cannot be used directly.
 
 For real delivery, configure `RESEND_API_KEY`, `EMAIL_FROM`, and `EMAIL_FROM_NAME` in `backend/.env`.
 
@@ -410,7 +416,7 @@ const response = await fetch('http://localhost:5000/api/v1/auth/refresh', {
 ✅ Email-first authentication implemented
 ✅ Personal emails (Gmail, etc.) supported
 ✅ No manual universityId entry needed
-✅ 115 tests passing
+✅ 403 tests passing
 ✅ Security hardened (5 critical fixes)
 ✅ Ready for frontend integration
 

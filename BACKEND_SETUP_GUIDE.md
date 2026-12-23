@@ -82,114 +82,14 @@ openssl rand -base64 32
 
 ### 5. Seed the Database
 
-Create `backend/seed-dev.js`:
+The development seeder ships with the repo at `backend/seed-dev.js`. Run it from `backend/`:
 
-```javascript
-import mongoose from 'mongoose';
-import { University } from './src/modules/academic/university.model.js';
-import { User } from './src/modules/auth/user.model.js';
-import dotenv from 'dotenv';
-
-dotenv.config();
-
-async function seed() {
-  try {
-    await mongoose.connect(process.env.MONGODB_URI);
-    console.log('✅ Connected to MongoDB');
-
-    // Clear existing data (dev only!)
-    if (process.env.NODE_ENV === 'development') {
-      await University.deleteMany({});
-      await User.deleteMany({});
-      console.log('✅ Cleared existing data');
-    }
-
-    // Create universities
-    const universities = await University.insertMany([
-      {
-        name: 'Jimma University',
-        shortName: 'JU',
-        emailDomains: ['ju.edu.et', 'ju2.edu.et'],
-        country: 'Ethiopia',
-        website: 'https://www.ju.edu.et',
-        isActive: true,
-        settings: {
-          allowPersonalEmails: true, // Allow Gmail, Yahoo, etc.
-          requireEmailVerification: false, // For dev testing
-          allowedRoles: ['student', 'instructor'],
-        },
-      },
-      {
-        name: 'Addis Ababa University',
-        shortName: 'AAU',
-        emailDomains: ['aau.edu.et'],
-        country: 'Ethiopia',
-        website: 'https://www.aau.edu.et',
-        isActive: true,
-        settings: {
-          allowPersonalEmails: true,
-          requireEmailVerification: false,
-          allowedRoles: ['student', 'instructor'],
-        },
-      },
-    ]);
-
-    console.log('✅ Created universities:', universities.map(u => u.name));
-
-    // Create test users
-    const jimmaUniversity = universities[0];
-
-    const testUser = new User({
-      email: 'test@gmail.com',
-      password: 'Password123!', // Will be hashed automatically
-      fullName: 'Test User',
-      universityId: jimmaUniversity._id,
-      role: 'student',
-      emailVerified: true, // Skip verification for dev
-    });
-
-    await testUser.save();
-    console.log('✅ Created test user: test@gmail.com');
-
-    const testInstructor = new User({
-      email: 'instructor@gmail.com',
-      password: 'Password123!',
-      fullName: 'Test Instructor',
-      universityId: jimmaUniversity._id,
-      role: 'instructor',
-      emailVerified: true,
-    });
-
-    await testInstructor.save();
-    console.log('✅ Created test instructor: instructor@gmail.com');
-
-    console.log('\n📋 TEST CREDENTIALS:');
-    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-    console.log('University ID:', jimmaUniversity._id.toString());
-    console.log('University Name:', jimmaUniversity.name);
-    console.log('\nStudent Account:');
-    console.log('  Email: test@gmail.com');
-    console.log('  Password: Password123!');
-    console.log('\nInstructor Account:');
-    console.log('  Email: instructor@gmail.com');
-    console.log('  Password: Password123!');
-    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
-
-    await mongoose.disconnect();
-    console.log('✅ Seed complete');
-  } catch (error) {
-    console.error('❌ Seed failed:', error);
-    process.exit(1);
-  }
-}
-
-seed();
-```
-
-Run the seed script:
 ```bash
-node seed-dev.js
+node seed-dev.js                 # requires an empty database
+SEED_FORCE=WIPE node seed-dev.js  # explicit destructive wipe (development only)
 ```
+
+It only runs with `NODE_ENV=development`, against a local MongoDB host, and a database whose name contains `dev` or `test`. Without `SEED_FORCE=WIPE` it refuses to touch a populated database. It creates Jimma University and Addis Ababa University plus `test@gmail.com` (student) and `admin@gmail.com` (admin), both with password `Password123!` and already-verified email addresses.
 
 **Save the university ID** printed in the output - you'll need it for testing.
 
@@ -247,7 +147,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/check-email', {
   body: JSON.stringify({ email })
 });
 
-const { universities } = await response.json();
+const { data } = await response.json();
+const { universities } = data;
 
 if (universities.length === 0) {
   showError('No universities allow this email domain.');
@@ -285,7 +186,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/check-email', {
   body: JSON.stringify({ email })
 });
 
-const { universities } = await response.json();
+const { data } = await response.json();
+const { universities } = data;
 
 if (universities.length === 0) {
   showError('No universities allow this email domain.');
@@ -387,7 +289,7 @@ const response = await fetch('http://localhost:5000/api/v1/auth/refresh', {
   headers: { 'X-CSRF-Token': getCsrfToken() }
 });
 
-const { accessToken } = await response.json();
+const { accessToken } = (await response.json()).data;
 
 // Keep the access token in memory only. The refresh token stays in the
 // backend-managed HttpOnly cookie and must never be stored in browser storage.
@@ -455,18 +357,12 @@ Update your frontend API URL accordingly.
 
 ### Email verification blocking registration
 
-The seed script creates users with `emailVerified: true`. If you register new users through the API and verification is required, you'll need to:
+The seed script creates users with `emailVerified: true`. New users registered through the API start unverified, and login rejects unverified accounts regardless of university settings (`settings.requireEmailVerification` does not bypass this check). To work with freshly registered users:
 
-1. **Disable verification for dev** (already done in seed script):
-   ```javascript
-   settings: {
-     requireEmailVerification: false
-   }
-   ```
-
-2. **Or configure Resend** (optional):
+1. **Use the verified seed accounts** (`test@gmail.com` / `admin@gmail.com`), or
+2. **Configure email delivery** and complete verification:
    - Sign up at [resend.com](https://resend.com)
-   - Get API key
+   - Get an API key
    - Add to `.env`: `RESEND_API_KEY=re_your_key`
 
 ---
@@ -503,22 +399,26 @@ After running the seed script, use these credentials:
 - Password: `Password123!`
 - Role: `student`
 
-**Instructor Account:**
-- Email: `instructor@gmail.com`
+**Admin Account:**
+- Email: `admin@gmail.com`
 - Password: `Password123!`
-- Role: `instructor`
+- Role: `admin`
 
 ---
 
 ## Rate Limiting (Development)
 
-Rate limiting is **disabled in development** for easier testing. In production, the following limits apply:
+Rate limiting is active in development as well as production. Default limits (configurable via `RATE_LIMIT_<NAME>_MAX` and `RATE_LIMIT_<NAME>_WINDOW_MIN` environment variables):
 
 - `/auth/login`: 5 requests per 15 minutes
-- `/auth/register`: 3 requests per 15 minutes
-- `/auth/resend-verification`: 5 requests per 60 minutes
-- `/auth/forgot-password`: 3 requests per 15 minutes
+- `/auth/register`: 5 requests per 60 minutes
 - `/auth/refresh`: 10 requests per 15 minutes
+- `/auth/verify-email`: 5 requests per 15 minutes
+- `/auth/resend-verification`: 5 requests per 60 minutes
+- `/auth/forgot-password`: 5 requests per 60 minutes
+- `/auth/reset-password`: 5 requests per 60 minutes
+
+In test mode the limiter keys on the request payload (email/token) instead of IP so suites stay isolated.
 
 ---
 

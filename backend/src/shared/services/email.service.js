@@ -50,9 +50,8 @@ function getResendClient() {
     return {
       emails: {
         send: async () => ({
-          id: 'mock-email-id',
-          from: env.emailFrom,
-          to: 'test@example.com',
+          data: { id: 'mock-email-id' },
+          error: null,
         }),
       },
     };
@@ -67,6 +66,26 @@ function getResendClient() {
   }
 
   return resendClient;
+}
+
+/**
+ * Normalize a Resend send response.
+ * The SDK resolves with { data, error } and does not throw for API failures.
+ *
+ * @param {{ data?: { id?: string } | null, error?: { message?: string } | null } | null} result
+ * @returns {{ success: boolean, messageId?: string, error?: string }}
+ */
+export function normalizeSendResult(result) {
+  if (result?.error) {
+    return { success: false, error: result.error.message || 'Email delivery failed' };
+  }
+
+  const messageId = result?.data?.id;
+  if (!messageId) {
+    return { success: false, error: 'Email provider returned no message ID' };
+  }
+
+  return { success: true, messageId };
 }
 
 /**
@@ -179,13 +198,16 @@ export async function sendVerificationEmail({ email, fullName, verificationToken
       `,
     });
 
-    // Log success (without token)
-    console.log(`[Email] Verification email sent to ${email} (ID: ${result.id})`);
+    const sendResult = normalizeSendResult(result);
+    if (!sendResult.success) {
+      console.error(`[Email] Failed to send verification email to ${email}:`, sendResult.error);
+      return sendResult;
+    }
 
-    return {
-      success: true,
-      messageId: result.id,
-    };
+    // Log success (without token)
+    console.log(`[Email] Verification email sent to ${email} (ID: ${sendResult.messageId})`);
+
+    return sendResult;
   } catch (error) {
     // Log error (without token)
     console.error(`[Email] Failed to send verification email to ${email}:`, error.message);
@@ -310,13 +332,16 @@ export async function sendPasswordResetEmail({ email, fullName, resetToken }) {
       `,
     });
 
-    // Log success (without token)
-    console.log(`[Email] Password reset email sent to ${email} (ID: ${result.id})`);
+    const sendResult = normalizeSendResult(result);
+    if (!sendResult.success) {
+      console.error(`[Email] Failed to send password reset email to ${email}:`, sendResult.error);
+      return sendResult;
+    }
 
-    return {
-      success: true,
-      messageId: result.id,
-    };
+    // Log success (without token)
+    console.log(`[Email] Password reset email sent to ${email} (ID: ${sendResult.messageId})`);
+
+    return sendResult;
   } catch (error) {
     // Log error (without token)
     console.error(`[Email] Failed to send password reset email to ${email}:`, error.message);
@@ -412,13 +437,16 @@ export async function sendPasswordChangedNotification({ email, fullName }) {
       `,
     });
 
-    // Log success
-    console.log(`[Email] Password changed notification sent to ${email} (ID: ${result.id})`);
+    const sendResult = normalizeSendResult(result);
+    if (!sendResult.success) {
+      console.error(`[Email] Failed to send password changed notification to ${email}:`, sendResult.error);
+      return sendResult;
+    }
 
-    return {
-      success: true,
-      messageId: result.id,
-    };
+    // Log success
+    console.log(`[Email] Password changed notification sent to ${email} (ID: ${sendResult.messageId})`);
+
+    return sendResult;
   } catch (error) {
     // Log error
     console.error(`[Email] Failed to send password changed notification to ${email}:`, error.message);

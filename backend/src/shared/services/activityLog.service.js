@@ -33,6 +33,18 @@ export function getActivityContext(req) {
   };
 }
 
+/**
+ * Coerce an optional value to a string bounded by the schema limit.
+ * Oversized request metadata must never invalidate the audit event.
+ */
+function boundedString(value, maxLength) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const text = String(value);
+  return text.length > maxLength ? text.slice(0, maxLength) : text;
+}
+
 export async function recordActivity({
   universityId,
   actorId = null,
@@ -52,11 +64,11 @@ export async function recordActivity({
       actorId: actorId || null,
       action,
       entityType,
-      entityId: entityId !== null && entityId !== undefined ? String(entityId) : null,
+      entityId: boundedString(entityId, 128),
       metadata,
-      ipAddress: context.ipAddress || null,
-      userAgent: context.userAgent || null,
-      requestId: context.requestId || null,
+      ipAddress: boundedString(context.ipAddress, 100),
+      userAgent: boundedString(context.userAgent, 500),
+      requestId: boundedString(context.requestId, 100),
     });
   } catch (error) {
     logger.error('Failed to record activity log', {

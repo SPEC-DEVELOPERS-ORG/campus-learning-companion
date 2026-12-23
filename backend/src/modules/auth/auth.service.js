@@ -499,15 +499,17 @@ export async function refresh(token, activityContext = {}) {
 }
 
 /**
- * Logout user by revoking refresh token.
+ * Logout user by revoking the refresh-token session (family).
  *
- * @param {string} token - Refresh token to revoke
+ * @param {string} token - Refresh token identifying the session
  * @returns {Promise<void>}
  * @throws {AppError} 401 - If token not found
  *
  * SECURITY:
- * - Revokes single token only (not entire family)
- * - Allows user to logout from one device without affecting others
+ * - Revokes the whole token family for this device session, not just the
+ *   presented credential. Rotation issues a successor token, so revoking only
+ *   the presented token would leave the active successor usable.
+ * - Other devices use separate families and remain logged in.
  */
 export async function logout(token, activityContext = {}) {
   // Verify JWT signature
@@ -520,13 +522,14 @@ export async function logout(token, activityContext = {}) {
 
   const { jti: tokenId } = payload;
 
-  // Find and revoke token
+  // Find token
   const tokenDoc = await RefreshToken.findOne({ tokenId });
   if (!tokenDoc) {
     throw new AppError('Refresh token not found', HTTP_STATUS.UNAUTHORIZED, 'REFRESH_TOKEN_NOT_FOUND');
   }
 
-  await tokenDoc.revoke();
+  // End the session: revoke the family so the rotated successor is invalidated too.
+  await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
 
   await recordActivity({
     universityId: payload.universityId,
@@ -741,6 +744,8 @@ export async function changePassword(
     {
       $set: { password: hashedPassword },
       $inc: { tokenVersion: 1 },
+      // Invalidate any outstanding password-reset link for this account.
+      $unset: { passwordResetToken: 1, passwordResetExpires: 1 },
     },
     {
       new: true,
@@ -1057,20 +1062,40 @@ export async function confirmMfaEnrollment(
   }
 
   const recoveryCodes = generateRecoveryCodes();
-  user.mfaEnabled = true;
-  user.mfaSecret = user.mfaPendingSecret;
-  user.mfaPendingSecret = null;
-  user.mfaRecoveryCodes = recoveryCodes.map(hashRecoveryCode);
-  user.mfaEnabledAt = new Date();
-  user.mfaLastUsedTimeStep = timeStep;
-  await user.save();
 
-  const updatedUser = await User.findByIdAndUpdate(
-    user._id,
-    { $inc: { tokenVersion: 1 } },
+  // Atomically enable MFA and bump the token version. Exactly one concurrent
+  // enrollment can win this compare-and-set, so a session can never be issued
+  // from a stale enrollment state after another request invalidated it.
+  const updatedUser = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      mfaEnabled: false,
+      mfaPendingSecret: user.mfaPendingSecret,
+      tokenVersion: normalizeStoredTokenVersion(user.tokenVersion),
+    },
+    {
+      $set: {
+        mfaEnabled: true,
+        mfaSecret: user.mfaPendingSecret,
+        mfaPendingSecret: null,
+        mfaRecoveryCodes: recoveryCodes.map(hashRecoveryCode),
+        mfaEnabledAt: new Date(),
+        mfaLastUsedTimeStep: timeStep,
+      },
+      $inc: { tokenVersion: 1 },
+    },
     { new: true }
   );
-  await RefreshToken.revokeAllUserTokens(user._id);
+
+  if (!updatedUser) {
+    throw new AppError(
+      'MFA enrollment could not be completed. Please restart enrollment.',
+      HTTP_STATUS.CONFLICT,
+      'MFA_ENROLLMENT_CONFLICT'
+    );
+  }
+
+  await RefreshToken.revokeAllUserTokens(updatedUser._id);
 
   const { accessToken, refreshToken, refreshTokenDoc } = await generateTokenPair(
     updatedUser,

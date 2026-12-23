@@ -11,7 +11,7 @@
 - Request validation (Zod schemas)
 - JWT authentication middleware
 - Role-based authorization
-- 391 tests passing (models, services, HTTP integration)
+- 403 tests passing (models, services, HTTP integration)
 
 ## Recent Changes (v2.1)
 
@@ -35,9 +35,7 @@
 
 3. **Rate Limiting**: Rate limiting is enforced with express-rate-limit on authentication and sensitive endpoints.
 
-4. **CSRF Protection**: No CSRF tokens or double-submit cookies. CORS is configured but does not prevent CSRF attacks. Use SameSite cookie attributes when cookies are implemented.
-
-5. **HttpOnly Cookies**: Refresh tokens are transported in HttpOnly cookies. Access tokens remain in JSON and should be kept in memory. CSRF protection is required for cookie-authenticated state-changing requests.
+4. **HttpOnly Cookies**: Refresh tokens are transported in HttpOnly cookies. Access tokens remain in JSON and should be kept in memory. CSRF protection (double-submit cookie + origin check) is required for cookie-authenticated state-changing requests.
 
 ---
 
@@ -61,9 +59,9 @@
 **Frontend Configuration**:
 - Development: `http://localhost:5173` is allowed by default
 - Production: Set `CLIENT_URL` environment variable on backend to match frontend origin
-- **Current state**: Tokens are in request/response bodies (JSON), NOT cookies
-- **Do NOT set** `credentials: 'include'` or `withCredentials: true` - not needed for current implementation
-- **Future**: When httpOnly cookies are implemented, `credentials: true` will be required
+- **Current state**: Refresh tokens are HttpOnly cookies; access tokens are returned in JSON.
+- **Set** `credentials: 'include'` (fetch) or `withCredentials: true` (Axios) for login, MFA completion, CSRF-token retrieval, refresh, and logout so cookies are stored and sent.
+- Cross-origin cookie flows also require `X-CSRF-Token` on refresh/logout (see CSRF sections).
 
 ---
 
@@ -489,7 +487,7 @@ Content-Type: application/json
 
 **Security**:
 - Always returns success (does not leak user existence)
-- Reset token valid for 1 hour
+- Reset token valid for 15 minutes
 - Token stored as SHA-256 hash in database
 
 **Limitations**:
@@ -553,7 +551,7 @@ Content-Type: application/json
 - Password hashed with Argon2id
 
 **Notes**:
-- Token valid for 1 hour
+- Token valid for 15 minutes
 - After reset, redirect user to login page
 
 ---
@@ -801,12 +799,18 @@ axios.interceptors.response.use(
       originalRequest._retry = true;
       
       try {
-        const refreshToken = getRefreshToken(); // from storage
-        const { data } = await axios.post('/api/v1/auth/refresh', { refreshToken });
-        
+        const csrfToken = getCsrfToken(); // from the readable CSRF cookie or /auth/csrf-token
+        const { data } = await axios.post(
+          '/api/v1/auth/refresh',
+          {},
+          {
+            withCredentials: true,
+            headers: { 'X-CSRF-Token': csrfToken },
+          }
+        );
+
         setAccessToken(data.data.accessToken);
-        setRefreshToken(data.data.refreshToken);
-        
+
         originalRequest.headers.Authorization = `Bearer ${data.data.accessToken}`;
         return axios(originalRequest);
       } catch (refreshError) {
@@ -918,28 +922,28 @@ curl -X PATCH http://localhost:5000/api/v1/auth/profile \
 # Refresh token (cookie jar must contain the HttpOnly refreshToken cookie)
 curl -X POST http://localhost:5000/api/v1/auth/refresh \
   -b cookies.txt -c cookies.txt \
+  -H "Origin: http://localhost:5173" \
   -H "X-CSRF-Token: CSRF_TOKEN"
 
 # Logout
 curl -X POST http://localhost:5000/api/v1/auth/logout \
   -b cookies.txt -c cookies.txt \
+  -H "Origin: http://localhost:5173" \
   -H "X-CSRF-Token: CSRF_TOKEN"
 ```
 
 ### Automated Tests
 
-Backend test runner: `bash backend/run-all-tests.sh` (currently 391 passing tests).
-- 14 Auth service tests
-- 23 HTTP integration tests
+Backend test runner: `bash backend/run-all-tests.sh` (sets `NODE_ENV=test`, an isolated `campus-learning-test-<UUID>` database, and test secrets).
+- 20 Auth service tests
+- 38 HTTP integration tests
 
 Run tests:
 ```bash
-cd backend
-node src/modules/auth/user.model.test.js
-node src/modules/auth/refreshToken.model.test.js
-node src/modules/auth/auth.service.test.js
-node src/modules/auth/auth.http.test.js
+bash backend/run-all-tests.sh
 ```
+
+Running a suite file directly (for example `node src/modules/auth/auth.service.test.js`) requires the same isolation: `NODE_ENV=test` and a `campus-learning-test-<UUID>` MongoDB URI. The test-database guard rejects development configuration.
 
 ---
 

@@ -41,69 +41,16 @@ The RefreshToken model implements secure refresh token management with token rot
 
 ## Token Rotation Workflow
 
+Refresh tokens are signed JWTs with a `jti` claim, and all lifecycle operations go through `auth.service.js` (`login`, `refresh`, `logout`). That service performs the atomic claim, reuse detection, family revocation, and tokenVersion checks. Do not reimplement this workflow with `RefreshToken.create()` directly - the model requires fields such as `tokenId` and `mfaVerified`, and rotation must be atomic.
+
 ### 1. Login (New Token Family)
-```javascript
-const family = RefreshToken.generateFamily();
-const plainToken = crypto.randomBytes(32).toString('hex');
-const tokenHash = RefreshToken.hashToken(plainToken);
-
-await RefreshToken.create({
-  userId: user._id,
-  tokenHash,
-  family,
-  expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
-});
-
-// Send plainToken to client in HttpOnly cookie
-```
+Handled by `authService.login()`: it signs the access/refresh JWT pair and stores the refresh-token document with the required fields.
 
 ### 2. Token Refresh (Rotation)
-```javascript
-// Receive token from client cookie
-const hashedReceived = RefreshToken.hashToken(receivedToken);
+Handled by `authService.refresh(token)`: it atomically revokes the presented token, detects reuse (revoking the whole family), and issues the successor in the same family.
 
-// Find token
-const oldToken = await RefreshToken.findOne({ tokenHash: hashedReceived })
-  .select('+tokenHash');
-
-if (!oldToken || !oldToken.isValid()) {
-  throw new Error('Invalid token');
-}
-
-// Check for reuse (token already used)
-if (oldToken.isRevoked) {
-  // REUSE DETECTED - Revoke entire family
-  await RefreshToken.revokeFamily(oldToken.family);
-  throw new Error('Token reuse detected');
-}
-
-// Revoke old token
-await oldToken.revoke();
-
-// Create new token in same family
-const newPlainToken = crypto.randomBytes(32).toString('hex');
-const newTokenHash = RefreshToken.hashToken(newPlainToken);
-
-await RefreshToken.create({
-  userId: oldToken.userId,
-  tokenHash: newTokenHash,
-  family: oldToken.family, // Same family
-  expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-});
-
-// Send newPlainToken to client
-```
-
-### 3. Logout (Revoke Single Token)
-```javascript
-const hashedToken = RefreshToken.hashToken(receivedToken);
-const token = await RefreshToken.findOne({ tokenHash: hashedToken })
-  .select('+tokenHash');
-
-if (token) {
-  await token.revoke();
-}
-```
+### 3. Logout (Revoke Session)
+Handled by `authService.logout(token)`: it revokes the token family for the current device session, so a rotated successor cannot be reused.
 
 ### 4. Logout All (Revoke All User Tokens)
 ```javascript

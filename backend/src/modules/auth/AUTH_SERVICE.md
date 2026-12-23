@@ -3,7 +3,7 @@
 **Module**: Authentication & Profile
 **File**: `auth.service.js`
 **Developer**: Fuad.S (Engineering Lead)
-**Status**: ✅ Complete (14/14 tests passing)
+**Status**: ✅ Complete (20/20 tests passing)
 
 ---
 
@@ -256,7 +256,7 @@ Reuse of old token → ENTIRE FAMILY REVOKED (security breach detected)
 **Security:**
 - Token stored as SHA-256 hash
 - Raw token returned to caller (must be sent via email)
-- Token expires in 1 hour
+- Token expires in 15 minutes
 - University-scoped (prevents cross-university password reset)
 
 **Errors:**
@@ -288,7 +288,7 @@ Reuse of old token → ENTIRE FAMILY REVOKED (security breach detected)
 
 **Security:**
 - Token hashed and compared via MongoDB query
-- Token expiry enforced (1 hour from request)
+- Token expiry enforced (15 minutes from request)
 - Token cleared after successful reset (single-use)
 - Password hashed with Argon2id before storage
 - **ALL refresh tokens revoked** (force re-login on all devices)
@@ -457,7 +457,7 @@ const updatedUser = await authService.resetPassword({
 ## Testing
 
 **Test File**: `auth.service.test.js`
-**Coverage**: 14 tests, all passing
+**Coverage**: 20 tests, all passing
 
 **Test Cases:**
 1. ✅ Register creates user and returns verification token
@@ -473,16 +473,18 @@ const updatedUser = await authService.resetPassword({
 11. ✅ ForgotPassword generates reset token
 12. ✅ ResetPassword updates password and revokes all tokens
 13. ✅ VerifyAccessToken decodes valid token
-14. ✅ Token rotation maintains same family
+20. ✅ Token rotation maintains same family
 
 **Run Tests:**
 ```bash
-node backend/src/modules/auth/auth.service.test.js
+bash backend/run-all-tests.sh
 ```
+
+This sets `NODE_ENV=test` and an isolated test database. Running a suite file directly (for example `node backend/src/modules/auth/auth.service.test.js`) fails the test-database guard with the normal development configuration.
 
 **Expected Output:**
 ```
-✅ All 14 tests passed
+✅ All 20 tests passed
 Exit Code: 0
 ```
 
@@ -562,7 +564,7 @@ Exit Code: 0
 
 Before submitting for team review:
 
-- [x] All 14 tests passing
+- [x] All 20 tests passing
 - [x] No whitespace issues
 - [x] JWT secrets configured
 - [x] Token rotation working

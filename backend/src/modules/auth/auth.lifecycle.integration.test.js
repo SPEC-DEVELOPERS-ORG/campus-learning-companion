@@ -173,6 +173,40 @@ async function setup() {
       }
     });
 
+    await runTest('Password change invalidates an outstanding password reset token', async () => {
+      const user = await createTestUser('password-change-reset@lifecycle-test.edu', 'SecurePass123!');
+      const loginResult = await login(user.email, 'SecurePass123!');
+
+      const { resetToken } = await authService.forgotPassword({
+        email: user.email,
+        universityId: universityId.toString(),
+      });
+      assert(typeof resetToken === 'string' && resetToken.length === 64, 'Reset token expected');
+
+      const storedWithToken = await User.findById(user._id).select('+passwordResetToken');
+      assert(storedWithToken.passwordResetToken, 'Reset token hash must be stored first');
+
+      const changeRes = await request(app)
+        .post('/api/v1/auth/change-password')
+        .set('Authorization', `Bearer ${loginResult.accessToken}`)
+        .send({
+          currentPassword: 'SecurePass123!',
+          newPassword: 'NewSecurePass123!',
+        });
+      assert(changeRes.status === 200, `Expected 200, got ${changeRes.status}`);
+
+      const storedAfter = await User.findById(user._id).select('+passwordResetToken +passwordResetExpires');
+      assert(!storedAfter.passwordResetToken, 'Reset token hash must be cleared');
+      assert(!storedAfter.passwordResetExpires, 'Reset expiry must be cleared');
+
+      try {
+        await authService.resetPassword({ token: resetToken, newPassword: 'AnotherPass123!' });
+        throw new Error('Reset with the pre-change token should fail');
+      } catch (err) {
+        assert(err.code === 'INVALID_RESET_TOKEN', `Expected INVALID_RESET_TOKEN, got ${err.code}`);
+      }
+    });
+
     await runTest('Account deletion request is null before creation', async () => {
       const user = await createTestUser('deletion-get@lifecycle-test.edu', 'SecurePass123!');
       const loginResult = await login(user.email, 'SecurePass123!');
