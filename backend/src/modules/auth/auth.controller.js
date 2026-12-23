@@ -15,6 +15,7 @@
 import * as authService from './auth.service.js';
 import * as emailService from '../../shared/services/email.service.js';
 import { sendSuccess } from '../../shared/utils/response.js';
+import { logger } from '../../shared/utils/logger.js';
 import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
 import { AppError } from '../../shared/errors/AppError.js';
 import {
@@ -193,6 +194,15 @@ export const login = asyncHandler(async (req, res) => {
 });
 
 /**
+ * Only definitive authentication failures should discard the refresh cookie.
+ * Transient infrastructure or unexpected 5xx failures must preserve it so a
+ * temporary outage does not sign the user out.
+ */
+function isDefinitiveRefreshFailure(error) {
+  return error instanceof AppError && error.statusCode === HTTP_STATUS.UNAUTHORIZED;
+}
+
+/**
  * POST /auth/refresh
  * Rotate refresh token and issue new access token.
  */
@@ -218,7 +228,23 @@ export const refresh = asyncHandler(async (req, res) => {
       csrfToken,
     });
   } catch (error) {
-    clearRefreshCookie(res);
+    if (isDefinitiveRefreshFailure(error)) {
+      clearRefreshCookie(res);
+      throw error;
+    }
+
+    if (!(error instanceof AppError)) {
+      logger.error('Unexpected error while refreshing session', {
+        requestId: req.requestId,
+        errorName: error?.name,
+      });
+      throw new AppError(
+        'Unable to refresh session',
+        HTTP_STATUS.INTERNAL_SERVER_ERROR,
+        'INTERNAL_ERROR'
+      );
+    }
+
     throw error;
   }
 });

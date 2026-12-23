@@ -6,6 +6,7 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import app from '../../app.js';
 import { User } from './user.model.js';
+import { RefreshToken } from './refreshToken.model.js';
 import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
 import { getTestDatabaseUri, validateTestDatabase } from '../../shared/utils/testDatabaseGuard.js';
@@ -35,6 +36,11 @@ function extractCookie(setCookie, name) {
 function findSetCookie(setCookie, name) {
   const cookies = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
   return cookies.find((cookie) => cookie.startsWith(`${name}=`)) || null;
+}
+
+function hasClearingRefreshCookie(res) {
+  const cookie = findSetCookie(res.headers['set-cookie'], 'refreshToken');
+  return Boolean(cookie && cookie.startsWith('refreshToken=;'));
 }
 
 async function runTest(name, fn) {
@@ -208,9 +214,53 @@ function refreshRequest(refreshCookie, csrf, origin = ORIGIN) {
         .expect(200);
 
       const newCookie = extractCookie(res.headers['set-cookie'], 'refreshToken');
+      const newSetCookie = findSetCookie(res.headers['set-cookie'], 'refreshToken');
       assert(res.body.data.refreshToken === undefined, 'Refresh token must not be in JSON');
       assert(typeof res.body.data.accessToken === 'string', 'Access token must be returned');
       assert(newCookie && newCookie !== oldCookie, 'Refresh cookie must rotate');
+      assert(!hasClearingRefreshCookie(res), 'Successful refresh must not clear the cookie');
+      assert(newSetCookie && newSetCookie.includes('HttpOnly'), 'Rotated cookie must remain HttpOnly');
+      assert(
+        newSetCookie && newSetCookie.includes(`Path=${AUTH_COOKIE_PATH}`),
+        'Rotated cookie path must remain restricted'
+      );
+    });
+
+    await runTest('Transient 5xx refresh failure preserves the existing refresh cookie', async () => {
+      const user = await createUser('transient-refresh@cookie-test.edu');
+      const session = await loginAgent(user.email);
+      const originalFindOneAndUpdate = RefreshToken.findOneAndUpdate;
+
+      RefreshToken.findOneAndUpdate = async () => {
+        const error = new Error('synthetic transient database failure');
+        error.name = 'MongoNetworkError';
+        throw error;
+      };
+
+      let res;
+      try {
+        res = await session.agent
+          .post('/api/v1/auth/refresh')
+          .set('origin', ORIGIN)
+          .set('x-csrf-token', session.csrfToken)
+          .expect(500);
+      } finally {
+        RefreshToken.findOneAndUpdate = originalFindOneAndUpdate;
+      }
+
+      assert(!hasClearingRefreshCookie(res), 'Transient 5xx must not clear the refresh cookie');
+      assert(res.body.error.code === 'INTERNAL_ERROR', 'Expected INTERNAL_ERROR');
+      assert(
+        !res.body.error.message.includes('synthetic transient'),
+        'Internal error details must not be leaked to the client'
+      );
+
+      const retry = await session.agent
+        .post('/api/v1/auth/refresh')
+        .set('origin', ORIGIN)
+        .set('x-csrf-token', session.csrfToken)
+        .expect(200);
+      assert(typeof retry.body.data.accessToken === 'string', 'Preserved cookie must still refresh');
     });
 
     await runTest('Reusing an old refresh cookie revokes the family', async () => {
@@ -229,6 +279,7 @@ function refreshRequest(refreshCookie, csrf, origin = ORIGIN) {
 
       const reuse = await refreshRequest(oldCookie, csrf).expect(401);
       assert(reuse.body.error.code === 'TOKEN_REUSE_DETECTED', 'Expected TOKEN_REUSE_DETECTED');
+      assert(hasClearingRefreshCookie(reuse), 'Revoked/reused token must clear refresh cookie');
 
       const afterRevocation = await refreshRequest(newCookie, csrf).expect(401);
       assert(
@@ -306,11 +357,12 @@ function refreshRequest(refreshCookie, csrf, origin = ORIGIN) {
       assert(meAfterDelete.body.error.code === 'INVALID_ACCESS_TOKEN', 'Deleted user access token must fail');
     });
 
-    await runTest('Invalid and expired refresh cookies are rejected', async () => {
+    await runTest('Invalid and expired refresh cookies are rejected and cleared', async () => {
       const csrf = await csrfPair();
 
       const invalid = await refreshRequest('refreshToken=not-a-jwt', csrf).expect(401);
       assert(invalid.body.error.code === 'INVALID_REFRESH_TOKEN', 'Expected INVALID_REFRESH_TOKEN');
+      assert(hasClearingRefreshCookie(invalid), 'Invalid refresh token must clear cookie');
 
       const user = await createUser('expired-cookie@cookie-test.edu');
       const expiredToken = jwt.sign(
@@ -326,6 +378,7 @@ function refreshRequest(refreshCookie, csrf, origin = ORIGIN) {
 
       const expired = await refreshRequest(`refreshToken=${expiredToken}`, csrf).expect(401);
       assert(expired.body.error.code === 'INVALID_REFRESH_TOKEN', 'Expected INVALID_REFRESH_TOKEN');
+      assert(hasClearingRefreshCookie(expired), 'Expired refresh token must clear cookie');
     });
   } catch (error) {
     console.error('Fatal error:', error);

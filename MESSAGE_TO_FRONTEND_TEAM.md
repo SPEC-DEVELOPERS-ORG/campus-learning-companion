@@ -2,7 +2,7 @@
 
 Hi team! 👋
 
-Great news - the backend is fully set up and running. All 403 backend tests are passing and the API is ready for integration.
+Great news - the backend is fully set up and running. The authentication, CSRF/cookie, role, and MFA test suites pass. The API is ready for integration.
 
 ## ✅ Backend is Running
 
@@ -15,14 +15,18 @@ Great news - the backend is fully set up and running. All 403 backend tests are 
 
 ## 🎯 YES - You Can Use Normal Email Authentication!
 
-**You don't need to manually enter universityId!** We've implemented a simplified email-first flow that automatically determines universities from email addresses.
+**Users don't need to know their university's ObjectId.** We've implemented a simplified email-first flow that discovers eligible universities from the email address.
 
 ### How It Works:
 
-1. **User enters email** → Frontend calls `/check-email`
-2. **Backend returns universities allowed for the email domain**
+1. **User enters email** → Frontend calls `POST /auth/check-email`
+2. **Backend discovers eligible active universities**:
+   - If an active university has an exact matching `emailDomain`, only exact match(es) are returned.
+   - Otherwise, all active universities with `settings.allowPersonalEmails=true` are returned.
 3. **User selects university** → (auto-select if only one)
-4. **Complete auth** → Register or login with the universityId
+4. **Complete auth** → Register or login with the returned `universityId`
+
+Registration validates the selected university's policy (`allowPersonalEmails=true` accepts any email; `false` requires an exact `emailDomain` match).
 
 **This supports:**
 - ✅ Personal emails (Gmail, Yahoo, Outlook, etc.)
@@ -65,7 +69,8 @@ const response = await fetch('http://localhost:5000/api/v1/auth/check-email', {
 const { data } = await response.json();
 const { universities } = data;
 
-// universities: [{ id: "6b290ede6cea439ead2a3c2f", name: "Jimma University", shortName: "JU" }]
+// universities: [{ id, name, shortName?, logo? }]
+// Use university.id as universityId for /register and /login
 ```
 
 **Try it now:**
@@ -173,7 +178,7 @@ curl -X GET http://localhost:5000/api/v1/auth/me \
 ### 5. Refresh Token
 
 ```javascript
-const csrfToken = getCsrfToken();
+const csrfToken = getCsrfToken(); // from login/refresh response or GET /auth/csrf-token
 
 const response = await fetch('http://localhost:5000/api/v1/auth/refresh', {
   method: 'POST',
@@ -188,6 +193,35 @@ const { accessToken: newAccessToken, csrfToken: newCsrfToken } = data;
 setAccessToken(newAccessToken);
 setCsrfToken(newCsrfToken);
 ```
+
+- Refresh and logout require the `csrfToken` cookie plus matching `X-CSRF-Token` header, and an allowed `Origin` or `Referer` (the browser sends `Origin` automatically).
+- After a page reload, call `GET /api/v1/auth/csrf-token` with `credentials: 'include'` to obtain `csrfToken` in JSON. Do not rely on `document.cookie`, because the CSRF cookie path is `/api/v1/auth`.
+- On a successful refresh the backend sets a rotated HttpOnly `refreshToken` cookie. On definitive 401 failures it clears that cookie. On transient/5xx failures it preserves the existing cookie, so only force logout on definitive 401 responses.
+
+### 6. Public Profile
+
+Own profile (authenticated):
+
+```javascript
+const response = await fetch('http://localhost:5000/api/v1/auth/me', {
+  headers: { Authorization: `Bearer ${getAccessToken()}` }
+});
+const { data } = await response.json();
+const { user } = data;
+```
+
+Other users' public profiles (authenticated, same university, public visibility only):
+
+```javascript
+const response = await fetch(
+  `http://localhost:5000/api/v1/auth/users/${userId}/profile`,
+  { headers: { Authorization: `Bearer ${getAccessToken()}` } }
+);
+const { data } = await response.json();
+// data.profile: { id, fullName, role, universityId, profileVisibility, createdAt }
+```
+
+Cross-university or private profiles return `404 USER_NOT_FOUND` (same response as a missing user).
 
 ---
 
@@ -235,7 +269,7 @@ setCsrfToken(newCsrfToken);
 ```
 1. User enters email
    ↓
-2. Call /check-email
+2. Call POST /check-email
    ↓
 3. If no universities are allowed → Show "No universities allow this email domain"
    If 1 university → Auto-select, continue to form
@@ -243,7 +277,7 @@ setCsrfToken(newCsrfToken);
    ↓
 4. User fills: fullName, password
    ↓
-5. Call /register with universityId
+5. Call POST /register with the selected universityId
    ↓
 6. Show "Check your email to verify your account" → user verifies → go to login
 ```
@@ -253,7 +287,7 @@ setCsrfToken(newCsrfToken);
 ```
 1. User enters email
    ↓
-2. Call /check-email
+2. Call POST /check-email
    ↓
 3. If no universities are allowed → Show "No universities allow this email domain"
    If 1 university → Auto-select, continue
@@ -261,31 +295,28 @@ setCsrfToken(newCsrfToken);
    ↓
 4. User enters password
    ↓
-5. Call /login with universityId
+5. Call POST /login with universityId and credentials: 'include'
    ↓
-6. Store tokens → Redirect to dashboard
+6. Store accessToken and csrfToken in memory → Redirect to dashboard
+   (Admin accounts receive mfaToken instead and must complete MFA)
 ```
 
 ---
 
 ## 🔐 Security Features Implemented
 
-✅ **5 Critical Security Fixes** (from CodeRabbit review):
-1. HTML injection prevention in emails
-2. Token rotation race condition fixed
-3. Password reset race condition fixed
-4. URI parsing bypass prevention
-5. Test database guard with strict validation
-
-✅ **Other Security Measures**:
+✅ **Security Measures**:
 - Password hashing with Argon2id
-- JWT access tokens (15min expiry)
-- JWT refresh tokens (7d expiry, stored in DB)
-- Token family tracking (detects token reuse attacks)
-- Rate limiting (5 login attempts per 15min)
+- JWT access tokens (15min expiry, in-memory)
+- JWT refresh tokens (7d expiry, SHA-256 hashed in DB, delivered only via HttpOnly cookie)
+- Token family tracking (detects token reuse attacks and revokes the family)
+- CSRF protection on refresh/logout (`csrfToken` cookie + `X-CSRF-Token` + allowed origin)
+- Admin MFA (TOTP enrollment/verification required for admin sessions)
+- Role hierarchy enforced on backend (`admin` inherits `moderator`; `moderator` does not inherit `admin`) per DEC-02/03/16
+- Rate limiting on authentication and sensitive endpoints
 - Account enumeration prevention
-- CORS configured for localhost:5173
-- University-scoped authentication
+- CORS configured for `CLIENT_URL` (default `http://localhost:5173`) and `DASHBOARD_URL` (default `http://localhost:5174`)
+- University-scoped authentication and profile isolation
 
 ---
 
@@ -331,7 +362,7 @@ Use the curl commands above or import this Postman collection:
 ```
 
 ### Automated Testing
-Backend has 403 passing tests. Run `bash backend/run-all-tests.sh` for the complete suite.
+Run `bash backend/run-all-tests.sh` for the complete backend suite (it reports per-suite and final pass/fail counts).
 
 ---
 
@@ -345,13 +376,17 @@ For real delivery, configure `RESEND_API_KEY`, `EMAIL_FROM`, and `EMAIL_FROM_NAM
 ### Rate Limiting
 Rate limiting is enabled. Limits are configurable through the `RATE_LIMIT_*` environment variables.
 
-### Token Storage
-**Keep the access token in memory only.** The backend manages the HttpOnly refresh cookie. Never store refresh tokens in browser storage. Send `X-CSRF-Token` for refresh/logout.
+### Token Storage and CSRF
+- **Keep the access token in memory only.** Never store access or refresh tokens in `localStorage` or `sessionStorage`.
+- The backend manages the HttpOnly `refreshToken` cookie (`Path=/api/v1/auth`). Use `credentials: 'include'` on login, MFA completion, CSRF-token retrieval, refresh, and logout.
+- Obtain `csrfToken` from the login/MFA/refresh JSON response or from `GET /api/v1/auth/csrf-token` (JSON). Send `X-CSRF-Token` on `/auth/refresh` and `/auth/logout`. Do not rely on reading the `csrfToken` cookie with `document.cookie` because its path is `/api/v1/auth`.
+- Refresh and logout also require an allowed `Origin` or `Referer`; browsers send `Origin` automatically for these cross-origin requests.
+- Refresh cookie behavior: success sets a rotated cookie; definitive 401 failures clear it; transient/5xx failures preserve it (do not force logout on 5xx).
 
 ### CORS
-Backend accepts requests from:
-- `http://localhost:5173` (frontend)
-- `http://localhost:5174` (dashboard)
+Backend accepts credentialed requests from:
+- `http://localhost:5173` (frontend, `CLIENT_URL`)
+- `http://localhost:5174` (dashboard, `DASHBOARD_URL`)
 
 If you use a different port, update `backend/.env`:
 ```env
@@ -376,7 +411,7 @@ Use the test university ID: `6b290ede6cea439ead2a3c2f`
 
 Or get it from:
 ```bash
-curl http://localhost:5000/api/v1/auth/check-email \
+curl -X POST http://localhost:5000/api/v1/auth/check-email \
   -H "Content-Type: application/json" \
   -d '{"email": "test@gmail.com"}'
 ```
@@ -389,13 +424,19 @@ Use test credentials:
 
 ### "Token expired"
 
-Access tokens expire after 15 minutes. Use refresh token:
+Access tokens expire after 15 minutes. Get a CSRF token if you do not already have one, then refresh:
 ```javascript
+const csrfRes = await fetch('http://localhost:5000/api/v1/auth/csrf-token', {
+  credentials: 'include'
+});
+const { data: { csrfToken } } = await csrfRes.json();
+
 const response = await fetch('http://localhost:5000/api/v1/auth/refresh', {
   method: 'POST',
   credentials: 'include',
-  headers: { 'X-CSRF-Token': getCsrfToken() }
+  headers: { 'X-CSRF-Token': csrfToken }
 });
+const { data } = await response.json();
 ```
 
 ---
@@ -413,11 +454,11 @@ const response = await fetch('http://localhost:5000/api/v1/auth/refresh', {
 
 ✅ Backend running on `http://localhost:5000`
 ✅ MongoDB seeded with test data
-✅ Email-first authentication implemented
-✅ Personal emails (Gmail, etc.) supported
-✅ No manual universityId entry needed
-✅ 403 tests passing
-✅ Security hardened (5 critical fixes)
+✅ Email-first university discovery implemented (`POST /auth/check-email`)
+✅ Personal emails (Gmail, etc.) supported per university policy
+✅ Users select a discovered university instead of manually entering ObjectIds
+✅ Authentication, CSRF/cookie, role, public-profile, and MFA test suites pass (`bash backend/run-all-tests.sh`)
+✅ Security hardened (Argon2id, HttpOnly refresh cookie, CSRF, rotation/reuse detection, Admin MFA)
 ✅ Ready for frontend integration
 
 **You can continue working on the login UI!** All endpoints are live and tested. 🚀
