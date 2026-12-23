@@ -1223,17 +1223,54 @@ export async function disableMfa(
     throw new AppError('Current password is incorrect', HTTP_STATUS.BAD_REQUEST, 'INVALID_CURRENT_PASSWORD');
   }
 
-  await verifyMfaCode(user, { code, recoveryCode }, activityContext);
+  if (recoveryCode) {
+    const hash = hashRecoveryCode(recoveryCode);
+    const updated = await User.findOneAndUpdate(
+      { _id: user._id, mfaEnabled: true, mfaRecoveryCodes: hash },
+      {
+        $set: {
+          mfaEnabled: false,
+          mfaSecret: null,
+          mfaPendingSecret: null,
+          mfaRecoveryCodes: [],
+          mfaEnabledAt: null,
+          mfaLastUsedTimeStep: -1,
+        },
+        $inc: { tokenVersion: 1 },
+      },
+      { new: true }
+    );
 
-  user.mfaEnabled = false;
-  user.mfaSecret = null;
-  user.mfaPendingSecret = null;
-  user.mfaRecoveryCodes = [];
-  user.mfaEnabledAt = null;
-  user.mfaLastUsedTimeStep = -1;
-  await user.save();
+    if (!updated) {
+      await recordActivity({
+        universityId: user.universityId,
+        actorId: user._id,
+        action: ACTIVITY_ACTIONS.MFA_VERIFICATION_FAILED,
+        entityType: 'User',
+        entityId: user._id,
+        context: activityContext,
+        metadata: { method: 'recovery_code' },
+      });
+      throw new AppError('Invalid MFA code or recovery code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
+    }
+  } else {
+    await verifyMfaCode(user, { code }, activityContext);
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          mfaEnabled: false,
+          mfaSecret: null,
+          mfaPendingSecret: null,
+          mfaRecoveryCodes: [],
+          mfaEnabledAt: null,
+          mfaLastUsedTimeStep: -1,
+        },
+        $inc: { tokenVersion: 1 },
+      }
+    );
+  }
 
-  await User.updateOne({ _id: user._id }, { $inc: { tokenVersion: 1 } });
   await RefreshToken.revokeAllUserTokens(user._id);
 
   await recordActivity({

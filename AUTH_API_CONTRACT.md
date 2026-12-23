@@ -840,8 +840,8 @@ Cookie attributes:
 ### Enforcement
 - `POST /auth/refresh` and `POST /auth/logout` run CSRF protection.
 - Both require the `csrfToken` cookie and a matching `X-CSRF-Token` header (HMAC-validated double-submit token).
-- Both require an allowed `Origin` or `Referer` (`CLIENT_URL` or `DASHBOARD_URL`); in `NODE_ENV=test`, a missing origin is tolerated, but a present disallowed origin is rejected.
-- Missing CSRF data returns `403 CSRF_TOKEN_MISSING`; mismatch/invalid token returns `403 CSRF_TOKEN_INVALID`; both `Origin` and `Referer` missing outside test mode returns `403 CSRF_ORIGIN_REQUIRED`; disallowed origin returns `403 CSRF_ORIGIN_INVALID` (or `CORS_ORIGIN_NOT_ALLOWED` at CORS layer).
+- Both require an allowed `Origin` or `Referer` (`CLIENT_URL` or `DASHBOARD_URL`). A malformed `Referer` with no `Origin` yields no parsed origin: outside test mode this returns `403 CSRF_ORIGIN_REQUIRED`, while in `NODE_ENV=test` the origin check passes; a present disallowed origin is always rejected.
+- Missing CSRF data returns `403 CSRF_TOKEN_MISSING`; mismatch/invalid token returns `403 CSRF_TOKEN_INVALID`; missing `Origin` and missing or malformed `Referer` outside test mode returns `403 CSRF_ORIGIN_REQUIRED`; disallowed origin returns `403 CSRF_ORIGIN_INVALID` (or `CORS_ORIGIN_NOT_ALLOWED` at CORS layer).
 - CSRF failures occur before controller logic and do not clear the refresh cookie.
 
 ---
@@ -896,7 +896,7 @@ Canonical roles (`ROLES`): `student`, `moderator`, `admin`.
 - `FORBIDDEN` - Insufficient permissions (role-based)
 - `CSRF_TOKEN_MISSING` - CSRF token or cookie is missing
 - `CSRF_TOKEN_INVALID` - CSRF token is invalid
-- `CSRF_ORIGIN_REQUIRED` - Both `Origin` and `Referer` are missing outside test mode
+- `CSRF_ORIGIN_REQUIRED` - Missing `Origin` and missing or malformed `Referer` outside test mode
 - `CSRF_ORIGIN_INVALID` - Origin/Referer is not allowed
 - `CORS_ORIGIN_NOT_ALLOWED` - CORS origin is not allowed
 

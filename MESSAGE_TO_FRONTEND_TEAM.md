@@ -39,7 +39,7 @@ Registration validates the selected university's policy (`allowPersonalEmails=tr
 ## 📋 Test Credentials
 
 ### University
-- **ID**: Use the `University ID` printed by `backend/seed-dev.js` when seeding, or the eligible university `id` returned by `POST /api/v1/auth/check-email`
+- **ID**: Use the Jimma University `id` printed by `backend/seed-dev.js` when seeding, or select the **Jimma University** entry's `id` returned by `POST /api/v1/auth/check-email` (do not treat other eligible university IDs as interchangeable)
 - **Name**: Jimma University
 - **Allows personal emails**: Yes
 
@@ -407,7 +407,7 @@ npm run dev
 
 ### "Invalid universityId"
 
-Use the `University ID` printed when you run `backend/seed-dev.js`, or get the eligible university `id` from:
+Use the Jimma University `id` printed when you run `backend/seed-dev.js`, or select the **Jimma University** entry's `id` from:
 ```bash
 curl -X POST http://localhost:5000/api/v1/auth/check-email \
   -H "Content-Type: application/json" \
