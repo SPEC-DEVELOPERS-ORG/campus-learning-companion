@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createRequestService } from './requestService.js';
 
 const owner = { id: 'user_owner', fullName: 'Owner Student' };
