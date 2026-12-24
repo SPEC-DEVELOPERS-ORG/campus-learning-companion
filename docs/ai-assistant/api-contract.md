@@ -7,7 +7,7 @@ POST /api/v1/ai/ask
 Content-Type: application/json
 ```
 
-Base path follows the existing `/api/v1` backend convention. The response is JSON in V1.0. Server-Sent Events (SSE) are deferred to V2.0.
+Base path follows the existing `/api/v1` backend convention. `POST /api/v1/ai/ask` remains the JSON endpoint. The assistant UI uses the shipped streaming endpoint `POST /api/v1/ai/ask/stream`.
 
 ## Request
 
@@ -117,6 +117,27 @@ HTTP `500 Internal Server Error`, handled by the existing `errorHandler` as:
 ```
 
 The AI module passes only safe operational messages to `AppError`. It must not forward provider error messages as client-facing errors.
+
+## Streaming endpoint
+
+```http
+POST /api/v1/ai/ask/stream
+Content-Type: application/json
+Accept: text/event-stream
+```
+
+The request body is the same `{ "question": "..." }` payload and uses the same validation rules as `POST /api/v1/ai/ask`. The JSON endpoint is unchanged.
+
+Validation failures and the production `503 AI_UNAVAILABLE` guard are returned as JSON **before** streaming starts, using the same error envelope as the JSON endpoint.
+
+After HTTP `200`, the response is `text/event-stream` with these events:
+
+- `start` — `{ "requestId": "<id>" }`
+- `token` — `{ "text": "<chunk>" }`
+- `done` — `{ "answer": "<full answer>" }`
+- `error` — `{ "code": "AI_PROVIDER_ERROR" | "AI_UNAVAILABLE" | "...", "message": "Safe client-facing message." }`
+
+If the provider fails after streaming has started, the server writes an SSE `error` event instead of switching back to a JSON error body. Clients should treat a stream that ends without `done` or `error` as interrupted.
 
 ## Status code summary
 

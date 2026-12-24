@@ -12,15 +12,26 @@ if (!reactInternals) {
  * methods used by useAiAssistant() and re-renders after state updates, so
  * tests can observe progressive hook state without a DOM test dependency.
  */
-export function renderHook(hook) {
+export function renderHook(hook, { deferUpdates = false } = {}) {
   const slots = [];
   const effects = [];
+  const deferredUpdates = [];
   let cursor = 0;
   let rendering = false;
   let renderAgain = false;
   let mounted = true;
   let setStateCalls = 0;
   let view;
+
+  function applyUpdate(slot, next) {
+    const value = typeof next === 'function' ? next(slot.value) : next;
+    if (Object.is(slot.value, value)) {
+      return false;
+    }
+
+    slot.value = value;
+    return true;
+  }
 
   const dispatcher = {
     useState(initial) {
@@ -44,12 +55,15 @@ export function renderHook(hook) {
             return;
           }
 
-          const value = typeof next === 'function' ? next(slot.value) : next;
-          if (Object.is(slot.value, value)) {
+          if (deferUpdates) {
+            deferredUpdates.push({ slot, next });
             return;
           }
 
-          slot.value = value;
+          if (!applyUpdate(slot, next)) {
+            return;
+          }
+
           if (rendering) {
             renderAgain = true;
           } else {
@@ -123,12 +137,30 @@ export function renderHook(hook) {
     get stateUpdateCalls() {
       return setStateCalls;
     },
+    flush() {
+      if (!mounted || deferredUpdates.length === 0) {
+        return;
+      }
+
+      let changed = false;
+      while (deferredUpdates.length > 0) {
+        const update = deferredUpdates.shift();
+        if (applyUpdate(update.slot, update.next)) {
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        render();
+      }
+    },
     unmount() {
       if (!mounted) {
         return;
       }
 
       mounted = false;
+      deferredUpdates.length = 0;
       for (const entry of effects) {
         if (entry?.cleanup) {
           entry.cleanup();

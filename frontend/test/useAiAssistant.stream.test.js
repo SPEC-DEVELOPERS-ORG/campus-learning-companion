@@ -540,3 +540,51 @@ test('retry after an SSE error recovers and appends the assistant message', asyn
     globalThis.fetch = originalFetch;
   }
 });
+
+test('retry removes a failed partial answer when functional updates are deferred', async () => {
+  const harness = renderHook(useAiAssistant, { deferUpdates: true });
+  const originalFetch = globalThis.fetch;
+  let attempt = 0;
+
+  try {
+    globalThis.fetch = async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        const stream = createControllableSseResponse();
+        stream.push('start', { requestId: 'fail-req' });
+        stream.push('token', { text: 'Partial before failure' });
+        stream.push('error', { code: 'AI_PROVIDER_ERROR', message: 'Upstream failed.' });
+        stream.close();
+        return stream.response;
+      }
+      return sseResponse(streamFrames('retry-req', ['Recovered ', 'answer.']), { intervalMs: 5 });
+    };
+
+    assert.equal(harness.current.submitQuestion('Retry this question.'), true);
+    harness.flush();
+    await waitFor(() => {
+      harness.flush();
+      return harness.current.isLoading === false && harness.current.error;
+    });
+
+    assert.equal(findAssistant(harness.current.messages), undefined);
+    assert.equal(harness.current.error?.question, 'Retry this question.');
+
+    harness.current.retry();
+    harness.flush();
+    await waitFor(() => {
+      harness.flush();
+      return harness.current.isLoading === false && harness.current.error === null;
+    });
+
+    assert.equal(attempt, 2);
+    assert.equal(harness.current.error, null);
+    assert.deepEqual(harness.current.messages, [
+      { id: 'ai-message-1', role: 'user', content: 'Retry this question.' },
+      { id: 'ai-message-3', role: 'assistant', content: 'Recovered answer.' },
+    ]);
+  } finally {
+    harness.unmount();
+    globalThis.fetch = originalFetch;
+  }
+});

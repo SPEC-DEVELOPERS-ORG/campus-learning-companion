@@ -38,16 +38,32 @@ function createAbortError() {
  * and emits complete `data` payloads (joined with newlines) as frames.
  * Heartbeats/comments and non-data fields are ignored.
  */
+const MAX_SSE_LINE_LENGTH = 64 * 1024;
+const MAX_SSE_FRAME_LENGTH = 256 * 1024;
+
+function createSseLimitError() {
+  return createProviderError(
+    'The NVIDIA API returned an oversized stream frame.',
+    'NvidiaResponseParseError'
+  );
+}
+
 function createSseFrameParser(onFrame) {
   let buffer = '';
   let scanIndex = 0;
   let dataLines = [];
+  let frameLength = 0;
 
   function consumeLine(line) {
+    if (line.length > MAX_SSE_LINE_LENGTH) {
+      throw createSseLimitError();
+    }
+
     if (line === '') {
       if (dataLines.length > 0) {
         const payload = dataLines.join('\n');
         dataLines = [];
+        frameLength = 0;
         onFrame(payload);
       }
       return;
@@ -67,6 +83,10 @@ function createSseFrameParser(onFrame) {
     if (value.startsWith(' ')) {
       value = value.slice(1);
     }
+    frameLength += value.length;
+    if (frameLength > MAX_SSE_FRAME_LENGTH) {
+      throw createSseLimitError();
+    }
     dataLines.push(value);
   }
 
@@ -81,6 +101,9 @@ function createSseFrameParser(onFrame) {
       }
 
       if (breakIndex === -1) {
+        if (buffer.length - scanIndex > MAX_SSE_LINE_LENGTH) {
+          throw createSseLimitError();
+        }
         scanIndex = buffer.length;
         return;
       }

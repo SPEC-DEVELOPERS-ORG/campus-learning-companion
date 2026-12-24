@@ -71,12 +71,46 @@ Limitations & Transparency:
 - Never invent student profiles, grades, university policies, extra SPEC organizational facts, official Build Lab opportunities, or unavailable features.
 - When you are unsure or a feature is not implemented yet, state that clearly.`;
 
+/**
+ * Match keyword groups in order without unbounded `.*` scans. Each group is a
+ * regular expression that is applied to the remaining suffix after the previous
+ * match, which keeps word-boundary checks while avoiding repeated backtracking
+ * on long questions.
+ */
+function orderedKeywords(...groups) {
+  return {
+    test(question) {
+      if (typeof question !== 'string' || !question) {
+        return false;
+      }
+
+      let fromIndex = 0;
+      for (const group of groups) {
+        const slice = question.slice(fromIndex);
+        const match = group.exec(slice);
+        if (!match) {
+          return false;
+        }
+        fromIndex += match.index + match[0].length;
+      }
+      return true;
+    },
+  };
+}
+
 const KNOWLEDGE_TOPICS = [
   {
     id: 'grades_records',
     patterns: [
-      /\b(nexora|student|private|my)\b.*\b(grades?|transcripts?|gpa|records?|profiles?|personal info)\b/i,
-      /\b(can|do)\s+you\b.*\b(access|view|see|have)\b.*\b(grades?|transcripts?|gpa|records?|profiles?|personal info)\b/i,
+      orderedKeywords(
+        /\b(nexora|student|private|my)\b/i,
+        /\b(grades?|transcripts?|gpa|records?|profiles?|personal info)\b/i
+      ),
+      orderedKeywords(
+        /\b(can|do)\s+you\b/i,
+        /\b(access|view|see|have)\b/i,
+        /\b(grades?|transcripts?|gpa|records?|profiles?|personal info)\b/i
+      ),
       /\b(student records?|private records?)\b/i,
     ],
     buildAnswer: () =>
@@ -90,8 +124,15 @@ const KNOWLEDGE_TOPICS = [
   {
     id: 'uploaded_documents',
     patterns: [
-      /\b(nexora|this platform|the platform|spec)\b.*\b(upload(?:ed)?|documents?|pdfs?|files?|rag|library)\b/i,
-      /\b(can|do)\s+you\b.*\b(access|read|see|open)\b.*\b(upload(?:ed)?|documents?|pdfs?|files?)\b/i,
+      orderedKeywords(
+        /\b(nexora|this platform|the platform|spec)\b/i,
+        /\b(upload(?:ed)?|documents?|pdfs?|files?|rag|library)\b/i
+      ),
+      orderedKeywords(
+        /\b(can|do)\s+you\b/i,
+        /\b(access|read|see|open)\b/i,
+        /\b(upload(?:ed)?|documents?|pdfs?|files?)\b/i
+      ),
       /\buploaded\s+(documents?|files?|pdfs?)\b/i,
     ],
     buildAnswer: () =>
@@ -106,7 +147,10 @@ const KNOWLEDGE_TOPICS = [
   {
     id: 'implemented_vs_planned',
     patterns: [
-      /\b(nexora|spec|campus learning companion|this platform|the platform|features?)\b.*\b(implemented|planned|operational|roadmap)\b/i,
+      orderedKeywords(
+        /\b(nexora|spec|campus learning companion|this platform|the platform|features?)\b/i,
+        /\b(implemented|planned|operational|roadmap)\b/i
+      ),
       /\b(what features|current features)\b/i,
     ],
     buildAnswer: () =>
@@ -125,7 +169,10 @@ const KNOWLEDGE_TOPICS = [
   {
     id: 'developer_operator',
     patterns: [
-      /\bwho\s+(developed|built|created|operates)\b.*\b(nexora|spec|campus learning companion|this platform|the platform)\b/i,
+      orderedKeywords(
+        /\bwho\s+(developed|built|created|operates)\b/i,
+        /\b(nexora|spec|campus learning companion|this platform|the platform)\b/i
+      ),
       /\bspec-developers\b/i,
     ],
     buildAnswer: () =>
@@ -235,7 +282,10 @@ const KNOWLEDGE_TOPICS = [
     id: 'department_matching',
     patterns: [
       /\b(academic departments?|project matching)\b/i,
-      /\b(nexora|spec|campus learning companion|this platform|the platform)\b.*\b(departments?|match(?:ing)?|coordinate)\b/i,
+      orderedKeywords(
+        /\b(nexora|spec|campus learning companion|this platform|the platform)\b/i,
+        /\b(departments?|match(?:ing)?|coordinate)\b/i
+      ),
     ],
     buildAnswer: () =>
       [
@@ -248,7 +298,10 @@ const KNOWLEDGE_TOPICS = [
   {
     id: 'industry_preparation',
     patterns: [
-      /\b(nexora|spec|campus learning companion|this platform|the platform)\b.*\b(industry|career|real[- ]world|practical experience|prepare students)\b/i,
+      orderedKeywords(
+        /\b(nexora|spec|campus learning companion|this platform|the platform)\b/i,
+        /\b(industry|career|real[- ]world|practical experience|prepare students)\b/i
+      ),
     ],
     buildAnswer: () =>
       [
@@ -277,7 +330,10 @@ const KNOWLEDGE_TOPICS = [
     id: 'platform_purpose',
     patterns: [
       /\b(what is spec campus learning companion|campus learning companion)\b/i,
-      /\b(main purpose|purpose)\b.*\b(this platform|the platform|spec|campus learning companion)\b/i,
+      orderedKeywords(
+        /\b(main purpose|purpose)\b/i,
+        /\b(this platform|the platform|spec|campus learning companion)\b/i
+      ),
     ],
     buildAnswer: () =>
       [

@@ -73,7 +73,7 @@ export const apiClient = {
         signal,
       });
     } catch (error) {
-      if (error?.name === 'AbortError') {
+      if (signal?.aborted || error?.name === 'AbortError') {
         throw new ApiError('The request was cancelled.', { code: 'REQUEST_ABORTED' });
       }
 

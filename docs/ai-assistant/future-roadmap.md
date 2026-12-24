@@ -6,6 +6,7 @@ All versions continue on the single permanent development branch `feature/ai-ass
 
 - Student chat interface with in-memory session messages.
 - JSON `POST /api/v1/ai/ask`.
+- SSE `POST /api/v1/ai/ask/stream` used by the student assistant.
 - Provider abstraction with mock and NVIDIA Nemotron providers.
 - Validation, timeout, provider error handling, automated backend tests.
 - Development-only boundary until authentication exists.
@@ -18,12 +19,12 @@ All versions continue on the single permanent development branch `feature/ai-ass
 - Optional retry/backoff policy if justified by observed failures.
 - Keep the V1 JSON API contract unchanged.
 
-## V2.0 — SSE streaming
+## V2.0 — SSE streaming (shipped)
 
-- Add streaming capability to the provider abstraction without coupling the service to NVIDIA.
-- Preserve the V1 JSON endpoint and response format.
-- Prefer a separate streaming route such as `POST /api/v1/ai/ask/stream` (or another explicitly documented backward-compatible transport) using SSE events (`start`, `token`, `done`, `error`).
-- Keep request validation, provider selection, error mapping, and security rules shared with the JSON route.
+- Streaming is implemented on `POST /api/v1/ai/ask/stream` with SSE events (`start`, `token`, `done`, `error`).
+- The V1 JSON endpoint and response format remain unchanged.
+- Request validation, provider selection, error mapping, and security rules are shared with the JSON route.
+- Remaining work is production authentication, usage limits, and Library-grounded retrieval rather than adding the stream transport itself.
 
 ## V3.0 — Library integration and RAG
 
@@ -49,8 +50,8 @@ All versions continue on the single permanent development branch `feature/ai-ass
 
 ## Extension strategy and reuse
 
-- **Provider abstraction:** The `generateAnswer({ question })` contract remains the core text-generation interface. Future capabilities such as streaming can be added as additional provider/factory methods without exposing vendor specifics to controllers or other modules.
+- **Provider abstraction:** The `generateAnswer({ question })` contract remains the core text-generation interface. Streaming is already exposed as an additional provider/factory method and does not expose vendor specifics to controllers or other modules.
 - **BuildLab reuse:** BuildLab can later import the same AI provider adapter/factory instead of implementing a second NVIDIA integration. No BuildLab code is changed in V1.0.
 - **Library reuse:** Library maintains retrieval and eligibility; AI consumes context through the service boundary. Provider code never queries the Library database directly.
-- **Frontend compatibility:** The shared `apiClient` can add a streaming helper later while retaining the existing JSON request helper. No second API client is needed.
+- **Frontend compatibility:** The shared `apiClient` already includes a streaming helper alongside the JSON request helper. No second API client is needed.
 - **Backward compatibility:** Do not silently change the V1 `POST /api/v1/ai/ask` JSON response to SSE. Keep V1 consumers working through versioning, a separate route, or explicit documented negotiation.

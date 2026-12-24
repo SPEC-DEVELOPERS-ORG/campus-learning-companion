@@ -162,10 +162,10 @@ export function useAiAssistant() {
         }
 
         if (assistantMessageId) {
+          const failedMessageId = assistantMessageId;
           setMessages((previous) =>
-            previous.filter((message) => message.id !== assistantMessageId)
+            previous.filter((message) => message.id !== failedMessageId)
           );
-          assistantMessageId = null;
         }
 
         setError({

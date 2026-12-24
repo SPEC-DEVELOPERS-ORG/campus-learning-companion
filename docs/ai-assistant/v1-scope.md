@@ -10,7 +10,8 @@ Status: planned V1.0 scope. Acceptance criteria describe target behavior for lat
 - Responsive mobile-first layout.
 - Minimal navigation entry in the existing `MainLayout`.
 - Backend REST endpoint: `POST /api/v1/ai/ask`.
-- JSON request and response contract described in [api-contract.md](./api-contract.md).
+- Backend streaming endpoint: `POST /api/v1/ai/ask/stream`.
+- JSON and SSE request/response contracts described in [api-contract.md](./api-contract.md).
 - Provider-independent AI service.
 - Deterministic mock provider for local development and automated tests.
 - NVIDIA-hosted Nemotron provider behind the same abstraction.
@@ -24,7 +25,6 @@ Status: planned V1.0 scope. Acceptance criteria describe target behavior for lat
 
 - Library RAG and academic-resource retrieval.
 - Document extraction, chunking, embeddings, and vector databases.
-- SSE streaming.
 - Backend conversation-history persistence and MongoDB collections for AI.
 - New authentication system or invented user identity.
 - University isolation enforcement.

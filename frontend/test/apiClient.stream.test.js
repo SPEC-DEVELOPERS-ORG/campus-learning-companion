@@ -404,6 +404,16 @@ test('request and stream map response.text() failures to NETWORK_ERROR and REQUE
     });
     await expectApiError(apiClient.post('/ai/ask', { question: 'q' }), 'NETWORK_ERROR');
 
+    const customAbort = new AbortController();
+    customAbort.abort(new Error('stop'));
+    globalThis.fetch = async () => {
+      throw new Error('stop');
+    };
+    await expectApiError(
+      apiClient.post('/ai/ask', { question: 'q' }, { signal: customAbort.signal }),
+      'REQUEST_ABORTED'
+    );
+
     const abortError = new Error('aborted');
     abortError.name = 'AbortError';
     globalThis.fetch = async () => ({

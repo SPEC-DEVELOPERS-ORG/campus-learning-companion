@@ -2,13 +2,13 @@
 
 These decisions apply to Module 6 V1.0 on the existing `staging`-based repository. They are grounded in the Stage 0 audit.
 
-## ADR-001 — Use JSON REST in V1.0 instead of SSE
+## ADR-001 — Keep the JSON REST endpoint and add a separate SSE route
 
-**Context:** Existing planning documentation (`docs/finalDoc.pdf`) and the placeholder comment in `backend/src/modules/ai/ai.routes.js` mention SSE streaming. The V1.0 requirements explicitly exclude streaming and specify a JSON request/response contract.
+**Context:** Existing planning documentation (`docs/finalDoc.pdf`) specified a JSON request/response contract for V1.0. Streaming was later implemented on a separate route so existing JSON consumers stay compatible.
 
-**Decision:** V1.0 implements `POST /api/v1/ai/ask` as a JSON endpoint with `{ success: true, data: { answer } }`. SSE is deferred to V2.0. The V1 endpoint remains available when streaming is added later; streaming should use a separate route or another backward-compatible transport.
+**Decision:** `POST /api/v1/ai/ask` remains the JSON endpoint with `{ success: true, data: { answer } }`. `POST /api/v1/ai/ask/stream` is the shipped SSE endpoint and emits `start`, `token`, `done`, and `error` events. Validation and production-guard failures stay JSON even on the streaming route; provider failures after HTTP 200 are SSE `error` events.
 
-**Consequences:** V1.0 is simpler to validate, test, and integrate. The architecture documentation must explicitly note the deviation from the older SSE-oriented comment/design. Controllers and services remain separated so V2.0 can add streaming without rewriting provider selection.
+**Consequences:** JSON clients keep working. The student assistant uses the streaming route. Architecture, contract, scope, and roadmap documents describe both shipped transports.
 
 ## ADR-002 — Reuse existing shared infrastructure without relying on placeholder middleware
 
