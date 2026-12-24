@@ -43,18 +43,17 @@ export async function authMiddleware(req, _res, next) {
 
     next();
   } catch (err) {
-    // If error is already an AppError with UNAUTHORIZED status, pass it through
-    if (err.statusCode === HTTP_STATUS.UNAUTHORIZED) {
+    if (err instanceof AppError) {
       next(err);
-    } else {
-      // Wrap unexpected errors
-      next(
-        new AppError(
-          'Authentication failed',
-          HTTP_STATUS.UNAUTHORIZED,
-          'AUTHENTICATION_FAILED'
-        )
-      );
+      return;
     }
+
+    next(
+      new AppError(
+        'Authentication is temporarily unavailable',
+        HTTP_STATUS.SERVICE_UNAVAILABLE,
+        'AUTH_SERVICE_UNAVAILABLE'
+      )
+    );
   }
 }

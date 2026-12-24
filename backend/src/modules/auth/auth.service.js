@@ -120,6 +120,24 @@ export async function register({ email, password, fullName, universityId }) {
     );
   }
 
+  // Re-check admission immediately before the write so a university that
+  // closes enrollment cannot accept a registration that started earlier.
+  const universityStillOpen = await University.findById(universityId);
+  if (!universityStillOpen || !universityStillOpen.isActive) {
+    throw new AppError(
+      'University not found',
+      HTTP_STATUS.BAD_REQUEST,
+      'UNIVERSITY_NOT_FOUND'
+    );
+  }
+  if (!universityStillOpen.isEmailAllowed(email)) {
+    throw new AppError(
+      `This university requires a ${universityStillOpen.emailDomain} email address`,
+      HTTP_STATUS.BAD_REQUEST,
+      'EMAIL_NOT_ALLOWED'
+    );
+  }
+
   // Generate email verification token (random 32-byte hex)
   const verificationToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = User.hashToken(verificationToken);
@@ -207,6 +225,15 @@ export async function verifyEmail(token) {
     );
   }
 
+  const university = await University.findById(user.universityId);
+  if (!university || !university.isActive) {
+    throw new AppError(
+      'University not found',
+      HTTP_STATUS.BAD_REQUEST,
+      'UNIVERSITY_NOT_FOUND'
+    );
+  }
+
   return {
     id: user._id,
     email: user.email,
@@ -260,6 +287,15 @@ export async function login({ email, password, universityId, deviceInfo }) {
       'Email not verified. Please verify your email before logging in.',
       HTTP_STATUS.UNAUTHORIZED,
       'EMAIL_NOT_VERIFIED'
+    );
+  }
+
+  const university = await University.findById(universityId);
+  if (!university || !university.isActive) {
+    throw new AppError(
+      'University not found',
+      HTTP_STATUS.BAD_REQUEST,
+      'UNIVERSITY_NOT_FOUND'
     );
   }
 
@@ -1207,20 +1243,23 @@ export async function disableMfa(
   activityContext = {}
 ) {
   const user = await User.findById(userId).select(
-    '+password +mfaSecret +mfaRecoveryCodes +mfaLastUsedTimeStep'
+    '+password +mfaSecret +mfaRecoveryCodes +mfaLastUsedTimeStep +mfaEnabledAt'
   );
 
   if (!user) {
     throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
   }
 
-  if (!user.mfaEnabled) {
-    throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
-  }
-
   const isPasswordValid = await user.verifyPassword(password);
   if (!isPasswordValid) {
     throw new AppError('Current password is incorrect', HTTP_STATUS.BAD_REQUEST, 'INVALID_CURRENT_PASSWORD');
+  }
+
+  if (!user.mfaEnabled) {
+    await RefreshToken.revokeAllUserTokens(user._id);
+    return {
+      message: 'MFA disabled successfully. Enroll again before the next Admin login.',
+    };
   }
 
   if (recoveryCode) {
@@ -1255,8 +1294,12 @@ export async function disableMfa(
     }
   } else {
     await verifyMfaCode(user, { code }, activityContext);
-    await User.updateOne(
-      { _id: user._id },
+    const disableResult = await User.updateOne(
+      {
+        _id: user._id,
+        mfaEnabled: true,
+        mfaEnabledAt: user.mfaEnabledAt,
+      },
       {
         $set: {
           mfaEnabled: false,
@@ -1269,6 +1312,10 @@ export async function disableMfa(
         $inc: { tokenVersion: 1 },
       }
     );
+
+    if (disableResult.matchedCount === 0) {
+      throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
+    }
   }
 
   await RefreshToken.revokeAllUserTokens(user._id);

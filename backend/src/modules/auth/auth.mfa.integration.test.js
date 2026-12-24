@@ -376,6 +376,48 @@ function nextTotp(secret) {
       assert(nextLogin.body.data.mfaEnrollmentRequired === true, 'Admin must be required to enroll again');
     });
 
+    await runTest('MFA disable accepts a recovery code and rejects reuse or invalid codes', async () => {
+      const secret = generateTotpSecret();
+      const secondRecoveryCode = 'BBBBB-CCCCC-DDDDD-EEEEE';
+      const admin = await createAdmin('admin-disable-recovery@mfa-test.edu', {
+        withMfa: true,
+        secret,
+        recoveryCodes: [RECOVERY_CODE, secondRecoveryCode],
+      });
+
+      const loginRes = await login(admin.email).expect(200);
+      const verifyRes = await request(app)
+        .post('/api/v1/auth/mfa/verify')
+        .send({ mfaToken: loginRes.body.data.mfaToken, recoveryCode: RECOVERY_CODE })
+        .expect(200);
+
+      const invalidDisable = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .set('Authorization', `Bearer ${verifyRes.body.data.accessToken}`)
+        .send({ password: PASSWORD, recoveryCode: 'ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ' })
+        .expect(401);
+      assert(invalidDisable.body.error.code === 'INVALID_MFA_CODE', 'Invalid recovery code must be rejected');
+
+      const unchanged = await User.findById(admin._id).select('+mfaRecoveryCodes');
+      assert(unchanged.mfaEnabled === true, 'Invalid recovery code must leave MFA enabled');
+      assert(unchanged.mfaRecoveryCodes.length === 1, 'Invalid recovery code must not consume stored codes');
+
+      const disableRes = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .set('Authorization', `Bearer ${verifyRes.body.data.accessToken}`)
+        .send({ password: PASSWORD, recoveryCode: secondRecoveryCode })
+        .expect(200);
+      assert(disableRes.body.data.message.includes('MFA disabled'), 'Disable message expected');
+
+      const stored = await User.findById(admin._id);
+      assert(stored.mfaEnabled === false, 'MFA must be disabled');
+
+      await request(app)
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${verifyRes.body.data.accessToken}`)
+        .expect(401);
+    });
+
     await runTest('Admin access tokens without an MFA claim are rejected', async () => {
       const secret = generateTotpSecret();
       const admin = await createAdmin('admin-bypass@mfa-test.edu', { withMfa: true, secret });

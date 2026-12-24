@@ -928,6 +928,8 @@ Canonical roles (`ROLES`): `student`, `moderator`, `admin`.
 - [ ] Implement single-flight automatic token refresh:
   - Call `/auth/refresh` before the access token expires
   - Update the in-memory access token and CSRF token from the response
+  - Coordinate refresh across browser tabs with `BroadcastChannel` or `navigator.locks`, not only an in-memory promise
+  - If refresh or logout returns `CSRF_TOKEN_INVALID` or `CSRF_TOKEN_MISSING`, fetch a fresh token from `GET /auth/csrf-token` and retry once
 - [ ] Clear auth state on logout
 - [ ] On definitive refresh 401 codes (`INVALID_REFRESH_TOKEN`, `TOKEN_REUSE_DETECTED`, `TOKEN_REVOKED`, `USER_NOT_FOUND`, etc.), force re-login and clear state
 - [ ] On refresh 5xx, do not assume the session is invalid; the backend preserves the refresh cookie
@@ -938,6 +940,12 @@ Canonical roles (`ROLES`): `student`, `moderator`, `admin`.
 
 ```javascript
 // Axios interceptor example
+// Use paths relative to the configured base URL (`http://localhost:5000/api/v1`).
+const api = axios.create({
+  baseURL: 'http://localhost:5000/api/v1',
+  withCredentials: true,
+});
+
 axios.interceptors.request.use((config) => {
   const accessToken = getAccessToken(); // from context/state
   if (accessToken) {
@@ -955,13 +963,13 @@ async function refreshSession() {
       // Obtain it from the login/refresh response or a credentialed GET /api/v1/auth/csrf-token request.
       let csrfToken = getCsrfToken();
       if (!csrfToken) {
-        const csrfRes = await axios.get('/api/v1/auth/csrf-token', { withCredentials: true });
+        const csrfRes = await api.get('/auth/csrf-token');
         csrfToken = csrfRes.data.data.csrfToken;
         setCsrfToken(csrfToken);
       }
 
-      const { data } = await axios.post(
-        '/api/v1/auth/refresh',
+      const { data } = await api.post(
+        '/auth/refresh',
         {},
         {
           withCredentials: true,
