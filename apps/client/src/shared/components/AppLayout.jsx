@@ -68,6 +68,17 @@ export function AppLayout() {
             </span>
           </NavLink>
 
+          <button
+            type="button"
+            className="menu-toggle"
+            aria-expanded={menuOpen}
+            aria-controls="primary-nav"
+            aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            onClick={() => setMenuOpen((open) => !open)}
+          >
+            <MenuIcon open={menuOpen} />
+          </button>
+
           <nav
             id="primary-nav"
             className={`app-nav${menuOpen ? ' app-nav-open' : ''}`}
@@ -140,17 +151,6 @@ export function AppLayout() {
                 Log in
               </NavLink>
             )}
-
-            <button
-              type="button"
-              className="menu-toggle"
-              aria-expanded={menuOpen}
-              aria-controls="primary-nav"
-              aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
-              onClick={() => setMenuOpen((open) => !open)}
-            >
-              <MenuIcon open={menuOpen} />
-            </button>
           </div>
         </div>
       </header>

@@ -688,6 +688,11 @@
   box-shadow: 0 0 0 3px rgba(20, 67, 222, 0.14);
 }
 
+.request-form .field-input.field-input-invalid,
+.request-form .field-textarea.field-input-invalid {
+  border-color: var(--color-danger);
+}
+
 .request-form-row {
   display: grid;
   gap: var(--space-3);

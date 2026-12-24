@@ -161,7 +161,7 @@ export function CreateRequestPage({ service = requestService }) {
       <StatusBanner
         variant="warning"
         title="Demonstration data"
-        message="Request creation uses temporary in-memory mock storage for UI review. Similarity searches send your title, course, and resource type to the backend."
+        message="Request creation, similarity search, details, and voting use temporary in-memory mock storage for UI review."
       />
 
       <section className="request-form-card">

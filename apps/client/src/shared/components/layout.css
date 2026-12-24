@@ -127,6 +127,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  order: 1;
 }
 
 .header-auth-btn {
@@ -143,6 +144,7 @@
   border: 1px solid var(--color-border);
   background: var(--color-surface);
   color: #0d1b3e;
+  order: 2;
 }
 
 .menu-toggle:hover {
@@ -316,6 +318,10 @@
     padding-top: 0;
     border-top: none;
     margin-left: var(--space-3);
+  }
+
+  .header-actions {
+    order: 0;
   }
 
   .nav-link {

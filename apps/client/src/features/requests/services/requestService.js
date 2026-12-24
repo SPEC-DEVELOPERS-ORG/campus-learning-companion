@@ -2,8 +2,10 @@
  * Request Center service layer (frontend mock phase).
  *
  * This is the ONLY place UI components talk to for request data. Every method
- * mirrors the locked API contract so it can be replaced with real `apiRequest`
- * calls later without touching the pages:
+ * uses the same in-memory store so suggestions, details, and voting stay
+ * consistent until the client is wired to the live Request Center API.
+ * Every method mirrors the locked API contract so it can be replaced with
+ * real `apiRequest` calls later without touching the pages:
  *
  *   GET    /requests
  *   GET    /requests/similar?q=...&courseId=...
@@ -22,7 +24,6 @@
  * and status rules in the service (not only in the UI).
  */
 
-import { api } from '../../../shared/api/apiClient.js';
 import { AppError } from '../../../shared/utils/errors.js';
 import { createSeedRequests, MOCK_COURSES } from '../data/mockRequests.js';
 import { REQUEST_LIMITS, REQUEST_STATUS, WANTED_TYPES } from '../requestConstants.js';
@@ -233,40 +234,35 @@ export function createRequestService({ seed, latencyMs = DEFAULT_LATENCY_MS } = 
   /**
    * GET /requests/similar?q=...&courseId=...&wantedType=...
    *
-   * Real API integration. The authenticated API client attaches the Bearer
-   * access token, and `universityId` is never sent. Matching, filtering and
-   * sorting are backend responsibilities; this only sends the confirmed query
-   * parameters and normalizes the response.
-   *
-   * Raw response: { success, data: { similarRequests, existingResources } }
-   * - similarRequests items are keyed by `_id` (normalized to `id` for the UI)
-   * - existingResources items are keyed by `id`
+   * Mock-phase implementation: search the same in-memory store used by
+   * details and voting so a suggested request can be opened and voted on.
+   * Matching is a case-insensitive title/description substring, filtered by
+   * optional course and wanted type, then sorted by votes and recency.
    */
   async function getSimilarRequests({ q = '', courseId = '', wantedType = '' } = {}) {
-    const term = String(q || '').trim();
+    const term = String(q || '').trim().toLowerCase();
     if (!term) return { similarRequests: [], existingResources: [] };
 
-    const params = new URLSearchParams({ q: term });
-    if (courseId) params.set('courseId', String(courseId));
-    if (wantedType) {
-      const apiType = wantedType === 'video' ? 'video_link' : String(wantedType);
-      params.set('wantedType', apiType);
-    }
+    await wait();
 
-    const response = await api.get(`/requests/similar?${params.toString()}`);
-    const data = response?.data ?? {};
+    const similarRequests = requests
+      .filter((request) => request.status === REQUEST_STATUS.OPEN)
+      .filter((request) => !courseId || request.courseId === courseId)
+      .filter((request) => !wantedType || request.wantedType === wantedType)
+      .filter(
+        (request) =>
+          request.title.toLowerCase().includes(term) ||
+          request.description.toLowerCase().includes(term),
+      )
+      .sort((a, b) => {
+        const voteDelta = b.voterIds.length - a.voterIds.length;
+        if (voteDelta !== 0) return voteDelta;
+        return new Date(b.createdAt) - new Date(a.createdAt);
+      })
+      .slice(0, REQUEST_LIMITS.SIMILAR_RESULTS_LIMIT)
+      .map((request) => toView(request, null));
 
-    const similarRequests = Array.isArray(data.similarRequests)
-      ? data.similarRequests
-          .slice(0, REQUEST_LIMITS.SIMILAR_RESULTS_LIMIT)
-          .map((request) => ({ ...request, id: request._id || request.id }))
-      : [];
-
-    const existingResources = Array.isArray(data.existingResources)
-      ? data.existingResources.slice(0, REQUEST_LIMITS.SIMILAR_RESULTS_LIMIT)
-      : [];
-
-    return { similarRequests, existingResources };
+    return { similarRequests, existingResources: [] };
   }
 
   /** POST /requests */

@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRequestService } from './requestService.js';
-import { resetAuthConfig } from '../../../shared/api/apiClient.js';
-import { clearAccessToken, setAccessToken } from '../../../shared/auth/tokenStore.js';
 
 const owner = { id: 'user_owner', fullName: 'Owner Student' };
 const other = { id: 'user_other', fullName: 'Other Student' };
@@ -98,108 +96,80 @@ describe('requestService listing', () => {
 
 });
 
-describe('requestService similar requests API', () => {
-  afterEach(() => {
-    clearAccessToken();
-    resetAuthConfig();
-    vi.restoreAllMocks();
-  });
-
-  function mockSimilarResponse(data) {
-    return vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ success: true, data }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
+describe('requestService similar requests', () => {
+  it('matches title or description and applies optional filters', async () => {
+    const service = makeService([
+      makeRequest({
+        id: 'req_match',
+        title: 'Need database notes',
+        courseId: 'course_se310',
+        wantedType: 'notes',
       }),
-    );
-  }
+      makeRequest({
+        id: 'req_other_course',
+        title: 'Need database notes',
+        courseId: 'course_se201',
+        wantedType: 'notes',
+      }),
+      makeRequest({
+        id: 'req_other_type',
+        title: 'Need database notes',
+        courseId: 'course_se310',
+        wantedType: 'exam',
+      }),
+    ]);
 
-  it('calls the authenticated endpoint with trimmed q and optional filters', async () => {
-    setAccessToken('access-1');
-    const fetchMock = mockSimilarResponse({ similarRequests: [], existingResources: [] });
-
-    await makeService([]).getSimilarRequests({
-      q: '  database notes  ',
+    const result = await service.getSimilarRequests({
+      q: '  DATABASE  ',
       courseId: 'course_se310',
       wantedType: 'notes',
     });
 
-    const [url, options] = fetchMock.mock.calls[0];
-    expect(url).toBe(
-      '/api/v1/requests/similar?q=database+notes&courseId=course_se310&wantedType=notes',
-    );
-    expect(options.headers.get('Authorization')).toBe('Bearer access-1');
-    expect(url).not.toMatch(/universityId|viewerId|limit/);
+    expect(result.similarRequests.map((request) => request.id)).toEqual(['req_match']);
+    expect(result.existingResources).toEqual([]);
   });
 
-  it('omits optional filters when they are empty', async () => {
-    const fetchMock = mockSimilarResponse({ similarRequests: [], existingResources: [] });
-
-    await makeService([]).getSimilarRequests({ q: 'database' });
-
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/requests/similar?q=database');
-  });
-
-  it('requires a non-empty q and does not call the API', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch');
+  it('requires a non-empty q', async () => {
     const service = makeService([]);
 
     await expect(service.getSimilarRequests({ q: '   ' })).resolves.toEqual({
       similarRequests: [],
       existingResources: [],
     });
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('returns both categories, using _id for requests and id for resources', async () => {
-    mockSimilarResponse({
-      similarRequests: [{ _id: 'req_1', title: 'Similar request', status: 'open' }],
-      existingResources: [{ id: 'res_1', title: 'Existing resource', type: 'video' }],
-    });
+  it('returns records that details and voting can open from the same store', async () => {
+    const service = makeService([
+      makeRequest({ id: 'req_similar', title: 'Database textbook request' }),
+    ]);
 
-    const result = await makeService([]).getSimilarRequests({ q: 'database' });
+    const { similarRequests } = await service.getSimilarRequests({ q: 'database' });
+    const details = await service.getRequest(similarRequests[0].id, { viewerId: other.id });
+    const voted = await service.vote(details.id, other);
 
-    expect(result.similarRequests[0]).toMatchObject({ id: 'req_1', title: 'Similar request' });
-    expect(result.existingResources[0]).toMatchObject({ id: 'res_1', title: 'Existing resource' });
+    expect(details.title).toBe('Database textbook request');
+    expect(voted.hasVoted).toBe(true);
+    expect(voted.voteCount).toBe(1);
   });
 
-  it('caps both categories at five results', async () => {
-    mockSimilarResponse({
-      similarRequests: Array.from({ length: 7 }, (_, index) => ({ _id: `req_${index}` })),
-      existingResources: Array.from({ length: 7 }, (_, index) => ({ id: `res_${index}` })),
-    });
-
-    const { similarRequests, existingResources } = await makeService([]).getSimilarRequests({
-      q: 'database',
-    });
-
-    expect(similarRequests).toHaveLength(5);
-    expect(existingResources).toHaveLength(5);
-  });
-
-  it('handles empty results', async () => {
-    mockSimilarResponse({});
-
-    await expect(makeService([]).getSimilarRequests({ q: 'database' })).resolves.toEqual({
-      similarRequests: [],
-      existingResources: [],
-    });
-  });
-
-  it('propagates API errors', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          success: false,
-          error: { code: 'VALIDATION_ERROR', message: 'q is required' },
+  it('caps similar requests at five results', async () => {
+    const service = makeService(
+      Array.from({ length: 7 }, (_, index) =>
+        makeRequest({
+          id: `req_${index}`,
+          title: `Database request ${index}`,
         }),
-        { status: 400, headers: { 'Content-Type': 'application/json' } },
       ),
     );
 
-    await expect(makeService([]).getSimilarRequests({ q: 'database' })).rejects.toMatchObject({
-      code: 'VALIDATION_ERROR',
-      status: 400,
+    const { similarRequests } = await service.getSimilarRequests({ q: 'database' });
+    expect(similarRequests).toHaveLength(5);
+  });
+
+  it('handles empty results', async () => {
+    await expect(makeService([]).getSimilarRequests({ q: 'database' })).resolves.toEqual({
+      similarRequests: [],
+      existingResources: [],
     });
   });
 });
