@@ -1,14 +1,18 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { PasswordField } from '../../../shared/components/PasswordField.jsx';
 import { StatusBanner } from '../../../shared/components/StatusBanner.jsx';
 import { validatePassword, validatePasswordMatch } from '../../../shared/utils/validation.js';
+import { resetPassword } from '../services/authService.js';
 import '../../../shared/components/form.css';
 
 export function ResetPasswordPage() {
+  const [searchParams] = useSearchParams();
+  const token = searchParams.get('token') || '';
   const [values, setValues] = useState({ password: '', confirmPassword: '' });
   const [errors, setErrors] = useState({});
   const [submitState, setSubmitState] = useState('idle');
+  const [submitError, setSubmitError] = useState('');
 
   function handleChange(event) {
     const { name, value } = event.target;
@@ -25,9 +29,10 @@ export function ResetPasswordPage() {
       return next;
     });
     setSubmitState('idle');
+    setSubmitError('');
   }
 
-  function handleSubmit(event) {
+  async function handleSubmit(event) {
     event.preventDefault();
     const nextErrors = {
       password: validatePassword(values.password),
@@ -38,8 +43,22 @@ export function ResetPasswordPage() {
       setSubmitState('invalid');
       return;
     }
-    // UI-only: no token handling, no backend request.
-    setSubmitState('ready');
+
+    if (!token) {
+      setSubmitState('error');
+      setSubmitError('This password reset link is missing its token.');
+      return;
+    }
+
+    setSubmitState('submitting');
+    setSubmitError('');
+    try {
+      await resetPassword({ token, newPassword: values.password });
+      setSubmitState('success');
+    } catch (error) {
+      setSubmitState('error');
+      setSubmitError(error.message || 'Unable to reset password. The link may have expired.');
+    }
   }
 
   return (
@@ -50,12 +69,16 @@ export function ResetPasswordPage() {
         <p className="auth-card-subtitle">Choose a new password for your account.</p>
       </div>
 
-      {submitState === 'ready' ? (
+      {submitState === 'success' ? (
         <StatusBanner
-          variant="info"
-          title="Password form validated (UI preview)"
-          message="Password reset is not connected yet. No password was changed. This will be enabled after backend reset-token and endpoint confirmation."
+          variant="success"
+          title="Password updated"
+          message="Your password has been reset. You can now log in with your new password."
         />
+      ) : null}
+
+      {submitState === 'error' ? (
+        <StatusBanner variant="error" title="Password reset failed" message={submitError} />
       ) : null}
 
       {submitState === 'invalid' ? (
@@ -72,7 +95,6 @@ export function ResetPasswordPage() {
           autoComplete="new-password"
           required
           error={errors.password}
-          hint="Provisional UI check: minimum 8 characters. Final password policy will follow backend security requirements."
         />
 
         <PasswordField
@@ -87,14 +109,14 @@ export function ResetPasswordPage() {
         />
 
         <div className="form-actions">
-          <button type="submit" className="button button-primary button-block">
-            Update password
+          <button
+            type="submit"
+            className="button button-primary button-block"
+            disabled={submitState === 'submitting'}
+          >
+            {submitState === 'submitting' ? 'Updating…' : 'Update password'}
           </button>
         </div>
-
-        <p className="form-note">
-          UI preview only: this page does not read a reset token or contact the backend.
-        </p>
       </form>
 
       <div className="auth-links">

@@ -59,7 +59,7 @@ async function createVerifiedUser(email) {
     fullName: 'Security Test User',
     universityId: testUniversityId.toString(),
   });
-  await authService.verifyEmail(verificationToken);
+  await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
   return authService.login({
     email,
     password: 'SecurePass123!',

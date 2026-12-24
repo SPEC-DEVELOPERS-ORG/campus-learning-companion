@@ -40,6 +40,13 @@ test('resolveSeedMode requires exact WIPE for destructive mode', () => {
   assert.throws(() => resolveSeedMode('force'), /Invalid SEED_FORCE/);
 });
 
+test('resolveSeedMode supports documented non-destructive continuation', () => {
+  assert.strictEqual(resolveSeedMode('CONTINUE'), 'continue');
+  assert.doesNotThrow(() =>
+    assertDatabaseState({ universityCount: 3, userCount: 5, seedMode: 'continue' })
+  );
+});
+
 test('resolveSeedTarget rejects non-development NODE_ENV', () => {
   assert.throws(
     () => resolveSeedTarget({ nodeEnv: 'production', mongoUri: 'mongodb://localhost/dev-db' }),

@@ -66,6 +66,7 @@ let testUniversityId;
     await test1_Register_CreatesUser_AndReturnsVerificationToken();
     await test2_Register_ThrowsError_IfEmailAlreadyExists();
     await test3_VerifyEmail_MarksEmailVerified_WithValidToken();
+    await test3b_VerifyEmail_ReplacesRegistrationPassword();
     await test4_VerifyEmail_ThrowsError_WithInvalidToken();
     await test5_Login_ReturnsTokens_WithValidCredentials();
     await test6_Login_ThrowsError_IfEmailNotVerified();
@@ -80,6 +81,8 @@ let testUniversityId;
     await test11c_ResendVerification_GeneratesNewToken_ForUnverifiedUser();
     await test11d_ResendVerification_ReturnsGenericSuccess_ForVerifiedUser();
     await test11e_ResendVerification_ReturnsGenericSuccess_ForNonExistentUser();
+    await test11f_ForgotPassword_RestoresPreviousToken_OnDeliveryFailure();
+    await test11g_ResendVerification_RestoresPreviousToken_OnDeliveryFailure();
     await test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens();
     await test13_VerifyAccessToken_DecodesValidToken();
     await test14_TokenRotation_MaintainsSameFamily();
@@ -199,7 +202,7 @@ let testUniversityId;
       });
 
       // Verify email
-      const result = await authService.verifyEmail(verificationToken);
+      const result = await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
 
       // Assert email marked as verified
       if (result.emailVerified !== true) throw new Error('Email should be verified');
@@ -214,12 +217,48 @@ let testUniversityId;
     });
   }
 
+  async function test3b_VerifyEmail_ReplacesRegistrationPassword() {
+    await runTest('Test 3b: VerifyEmail replaces the registration password with mailbox-owner password', async () => {
+      await User.deleteMany({ email: 'test3b@university.edu' });
+
+      const { verificationToken } = await authService.register({
+        email: 'test3b@university.edu',
+        password: 'RegPass123!',
+        fullName: 'Mailbox Owner',
+        universityId: testUniversityId.toString(),
+      });
+
+      await authService.verifyEmail(verificationToken, { password: 'MailboxPass123!' });
+
+      try {
+        await authService.login({
+          email: 'test3b@university.edu',
+          password: 'RegPass123!',
+          universityId: testUniversityId.toString(),
+        });
+        throw new Error('Registration password must not remain valid after verification');
+      } catch (err) {
+        if (err.code !== 'INVALID_CREDENTIALS') throw err;
+      }
+
+      const loginResult = await authService.login({
+        email: 'test3b@university.edu',
+        password: 'MailboxPass123!',
+        universityId: testUniversityId.toString(),
+      });
+      if (!loginResult.accessToken) throw new Error('Password set at verification must work');
+
+      await User.deleteMany({ email: 'test3b@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
   async function test4_VerifyEmail_ThrowsError_WithInvalidToken() {
     await runTest('Test 4: VerifyEmail throws error with invalid token', async () => {
       const invalidToken = 'a'.repeat(64);
 
       try {
-        await authService.verifyEmail(invalidToken);
+        await authService.verifyEmail(invalidToken, { password: 'SecurePass123!' });
         throw new Error('Should have thrown INVALID_VERIFICATION_TOKEN error');
       } catch (err) {
         if (err.code !== 'INVALID_VERIFICATION_TOKEN') throw err;
@@ -239,7 +278,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
 
       // Login
       const result = await authService.login({
@@ -316,7 +355,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
 
       // Attempt login with wrong password
       try {
@@ -347,7 +386,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
       const loginResult = await authService.login({
         email: 'test8@university.edu',
         password: 'SecurePass123!',
@@ -393,7 +432,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
       const loginResult = await authService.login({
         email: 'test9@university.edu',
         password: 'SecurePass123!',
@@ -440,7 +479,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
       const loginResult = await authService.login({
         email: 'test9b@university.edu',
         password: 'SecurePass123!',
@@ -484,7 +523,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
       const loginResult = await authService.login({
         email: 'test10@university.edu',
         password: 'SecurePass123!',
@@ -517,7 +556,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
       const loginResult = await authService.login({
         email: 'test10b@university.edu',
         password: 'SecurePass123!',
@@ -570,7 +609,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
 
       // Request password reset
       const result = await authService.forgotPassword({
@@ -653,7 +692,7 @@ let testUniversityId;
       // Old token should no longer work
       let errorThrown = false;
       try {
-        await authService.verifyEmail(oldToken);
+        await authService.verifyEmail(oldToken, { password: 'SecurePass123!' });
       } catch (err) {
         if (err.code === 'INVALID_VERIFICATION_TOKEN') {
           errorThrown = true;
@@ -664,7 +703,7 @@ let testUniversityId;
       }
 
       // New token should work
-      await authService.verifyEmail(result.verificationToken);
+      await authService.verifyEmail(result.verificationToken, { password: 'SecurePass123!' });
       const verifiedUser = await User.findById(user.id);
       if (!verifiedUser.emailVerified) {
         throw new Error('Email should be verified with new token');
@@ -686,7 +725,7 @@ let testUniversityId;
         fullName: 'Verified User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
 
       // Try to resend verification email
       const result = await authService.resendVerification({
@@ -729,6 +768,81 @@ let testUniversityId;
     });
   }
 
+  async function test11f_ForgotPassword_RestoresPreviousToken_OnDeliveryFailure() {
+    await runTest('Test 11f: ForgotPassword restores previous reset token on delivery failure', async () => {
+      await User.deleteMany({ email: 'test11f@university.edu' });
+      const { verificationToken } = await authService.register({
+        email: 'test11f@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Reset User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
+
+      const first = await authService.forgotPassword({
+        email: 'test11f@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => ({ success: true }),
+      });
+      if (!first.resetToken) throw new Error('First reset token should be delivered');
+
+      const failed = await authService.forgotPassword({
+        email: 'test11f@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => ({ success: false, error: 'provider down' }),
+      });
+      if (failed.resetToken !== null || failed.deliveryFailed !== true) {
+        throw new Error('Failed delivery must not expose or retain the replacement token');
+      }
+
+      await authService.resetPassword({ token: first.resetToken, newPassword: 'NewResetPass123!' });
+      const loginResult = await authService.login({
+        email: 'test11f@university.edu',
+        password: 'NewResetPass123!',
+        universityId: testUniversityId.toString(),
+      });
+      if (!loginResult.accessToken) throw new Error('Previously delivered reset link must remain usable');
+
+      await User.deleteMany({ email: 'test11f@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test11g_ResendVerification_RestoresPreviousToken_OnDeliveryFailure() {
+    await runTest('Test 11g: ResendVerification restores previous verification token on delivery failure', async () => {
+      await User.deleteMany({ email: 'test11g@university.edu' });
+      const { verificationToken: firstToken } = await authService.register({
+        email: 'test11g@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Resend User',
+        universityId: testUniversityId.toString(),
+      });
+
+      const first = await authService.resendVerification({
+        email: 'test11g@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => ({ success: true }),
+      });
+      if (!first.verificationToken) throw new Error('Resent verification token should be delivered');
+
+      const failed = await authService.resendVerification({
+        email: 'test11g@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => ({ success: false, error: 'provider down' }),
+      });
+      if (failed.verificationToken !== null || failed.deliveryFailed !== true) {
+        throw new Error('Failed delivery must report deliveryFailed without exposing a token');
+      }
+
+      await authService.verifyEmail(first.verificationToken, { password: 'SecurePass123!' });
+      const user = await User.findOne({ email: 'test11g@university.edu' });
+      if (!user.emailVerified) throw new Error('Previously delivered verification link must remain usable');
+      if (firstToken === first.verificationToken) throw new Error('Expected a rotated token');
+
+      await User.deleteMany({ email: 'test11g@university.edu' });
+    });
+  }
+
   async function test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens() {
     await runTest('Test 12: ResetPassword updates password and revokes all tokens', async () => {
       await User.deleteMany({ email: 'test12@university.edu' });
@@ -741,7 +855,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'OldPassword123!' });
       await authService.login({
         email: 'test12@university.edu',
         password: 'OldPassword123!',
@@ -803,7 +917,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
       const loginResult = await authService.login({
         email: 'test13@university.edu',
         password: 'SecurePass123!',
@@ -835,7 +949,7 @@ let testUniversityId;
         fullName: 'Test User',
         universityId: testUniversityId.toString(),
       });
-      await authService.verifyEmail(verificationToken);
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
       const loginResult = await authService.login({
         email: 'test14@university.edu',
         password: 'SecurePass123!',

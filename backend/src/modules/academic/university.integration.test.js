@@ -67,6 +67,7 @@ async function runTests() {
       emailDomain: 'ju.edu.et',
       requestExpiryDays: 90,
       isActive: true,
+      settings: { allowPersonalEmails: true },
     });
     
     assert(
@@ -111,6 +112,7 @@ async function runTests() {
     const aau = await University.create({
       name: 'Addis Ababa University',
       emailDomain: 'aau.edu.et',
+      settings: { allowPersonalEmails: true },
     });
     
     assert(
@@ -162,6 +164,7 @@ async function runTests() {
       website: 'https://www.stanford.edu',
       logo: 'https://example.com/stanford-logo.png',
       requestExpiryDays: 60,
+      settings: { allowPersonalEmails: true },
     });
     
     assert(
@@ -172,10 +175,19 @@ async function runTests() {
       'Create university with optional metadata'
     );
 
-    // Test 9: settings.allowPersonalEmails defaults to true
+    // Test 9: settings.allowPersonalEmails defaults to false (opt-in)
+    const defaultPolicyUniversity = await University.create({
+      name: 'Default Policy University',
+      emailDomain: 'default-policy.edu',
+    });
     assert(
-      stanford.settings.allowPersonalEmails === true,
-      'settings.allowPersonalEmails defaults to true'
+      defaultPolicyUniversity.settings.allowPersonalEmails === false,
+      'settings.allowPersonalEmails defaults to false (opt-in)'
+    );
+    assert(
+      defaultPolicyUniversity.isEmailAllowed('student@default-policy.edu') === true &&
+      defaultPolicyUniversity.isEmailAllowed('student@gmail.com') === false,
+      'Default policy rejects personal email and accepts institutional domain'
     );
 
     // Test 10: settings.requireEmailVerification defaults to true
@@ -251,12 +263,12 @@ async function runTests() {
       `Personal email (Gmail) returns universities with allowPersonalEmails=true (expected ${expectedCount}, got ${universitiesForGmail.length})`
     );
 
-    // Test 18: University email returns matching university
+    // Test 18: University email lists matching university first, plus opted-in universities
     const universitiesForMIT = await University.findByEmailDomain('test@mit.edu');
     assert(
-      universitiesForMIT.length === 1 &&
+      universitiesForMIT.length === expectedCount + 1 &&
       universitiesForMIT[0].emailDomain === 'mit.edu',
-      'University email returns only matching university'
+      'University email lists matching university first alongside opted-in universities'
     );
 
     // Test 19: Non-existent domain falls back to personal-email universities
@@ -318,12 +330,13 @@ async function runTests() {
       'Inactive university not returned for personal emails even with allowPersonalEmails=true'
     );
 
-    // Test 20e: Exact university domain match takes precedence
+    // Test 20e: Exact domain matches are listed first, alongside opted-in universities
     const universitiesForStanford = await University.findByEmailDomain('test@stanford.edu');
     assert(
-      universitiesForStanford.length === 1 &&
-      universitiesForStanford[0].emailDomain === 'stanford.edu',
-      'Exact university domain match returns only that university'
+      universitiesForStanford.length === expectedCount &&
+      universitiesForStanford[0].emailDomain === 'stanford.edu' &&
+      universitiesForStanford.every(u => u.settings.allowPersonalEmails === true),
+      'Exact university domain match is listed first alongside opted-in personal-email universities'
     );
 
     // Test 20f: Empty result when no eligible universities
@@ -448,7 +461,7 @@ async function runTests() {
       !Object.prototype.hasOwnProperty.call(resultForNewEmail, 'exists') &&
       resultForNewEmail.universities.length === expectedPersonalEmailCount &&
       resultForNewEmail.universities.every(u => u.id) &&
-      resultForUniversityEmail.universities.length === 1 &&
+      resultForUniversityEmail.universities.length === expectedPersonalEmailCount &&
       resultForUniversityEmail.universities[0].name === 'Stanford University',
       'checkEmail flow: university discovery depends only on domain policy'
     );

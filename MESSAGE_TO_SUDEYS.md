@@ -99,7 +99,9 @@ Response: `201` with `{ user, message }`. No session is issued until email is ve
 
 ### `POST /auth/verify-email`
 
-Request: `{ "token": "..." }`
+Request: `{ "token": "...", "password": "SecurePass123!" }`
+
+The mailbox owner sets the password when redeeming the link; it replaces any password supplied during registration.
 
 Response: `{ user, message }`
 

@@ -24,6 +24,7 @@ import {
   recordActivity,
 } from '../../shared/services/activityLog.service.js';
 import { ensureCsrfToken } from '../../shared/middleware/csrf.middleware.js';
+import { University } from '../academic/university.model.js';
 import {
   REFRESH_COOKIE_NAME,
   clearCsrfCookie,
@@ -74,8 +75,8 @@ export const register = asyncHandler(async (req, res) => {
     verificationToken: result.verificationToken,
   });
 
-  // If email fails, we still return success but log the error
-  // User can retry verification email later
+  // If email fails, the account still exists but the response must not claim
+  // that a verification message was delivered.
   if (!emailResult.success) {
     console.error(`[Auth] Failed to send verification email to ${email}`);
   }
@@ -94,7 +95,10 @@ export const register = asyncHandler(async (req, res) => {
     res,
     {
       user: result.user,
-      message: 'Registration successful. Please check your email to verify your account.',
+      emailSent: emailResult.success,
+      message: emailResult.success
+        ? 'Registration successful. Please check your email to verify your account.'
+        : 'Registration successful, but the verification email could not be sent. Please request a new verification email.',
     },
     HTTP_STATUS.CREATED
   );
@@ -105,9 +109,9 @@ export const register = asyncHandler(async (req, res) => {
  * Verify user email with token from email link.
  */
 export const verifyEmail = asyncHandler(async (req, res) => {
-  const { token } = req.validated.body;
+  const { token, password } = req.validated.body;
 
-  const user = await authService.verifyEmail(token);
+  const user = await authService.verifyEmail(token, { password });
 
   await recordActivity({
     universityId: user.universityId,
@@ -144,13 +148,19 @@ export const login = asyncHandler(async (req, res) => {
       err instanceof AppError &&
       ['INVALID_CREDENTIALS', 'EMAIL_NOT_VERIFIED'].includes(err.code)
     ) {
-      await recordActivity({
-        universityId,
-        action: ACTIVITY_ACTIONS.LOGIN_FAILED,
-        entityType: 'User',
-        metadata: { reason: err.code },
-        context: getActivityContext(req),
-      });
+      const universityExists = await University.exists({ _id: universityId });
+      if (universityExists) {
+        await recordActivity({
+          universityId,
+          action: ACTIVITY_ACTIONS.LOGIN_FAILED,
+          entityType: 'User',
+          metadata: {
+            reason: err.code,
+            universityAttribution: 'unverified',
+          },
+          context: getActivityContext(req),
+        });
+      }
     }
     throw err;
   }
@@ -261,13 +271,15 @@ export const logout = asyncHandler(async (req, res) => {
       await authService.logout(refreshToken, getActivityContext(req));
     }
   } catch (error) {
+    // Preserve cookies on transient/unknown failures so the client can retry
+    // server-side revocation instead of losing its only refresh credential.
     if (!(error instanceof AppError) || error.statusCode !== HTTP_STATUS.UNAUTHORIZED) {
       throw error;
     }
-  } finally {
-    clearRefreshCookie(res);
-    clearCsrfCookie(res);
   }
+
+  clearRefreshCookie(res);
+  clearCsrfCookie(res);
 
   return sendSuccess(res, {
     message: 'Logged out successfully',
@@ -286,21 +298,14 @@ export const getCsrfToken = asyncHandler(async (req, res) => {
 export const resendVerificationEmail = asyncHandler(async (req, res) => {
   const { email, universityId } = req.validated.body;
 
-  const result = await authService.resendVerification({ email, universityId });
+  const result = await authService.resendVerification({
+    email,
+    universityId,
+    deliver: (payload) => emailService.resendVerificationEmail(payload),
+  });
 
   // Send verification email only if user exists and is unverified
   if (result.user && result.verificationToken) {
-    const emailResult = await emailService.resendVerificationEmail({
-      email: result.user.email,
-      fullName: result.user.fullName,
-      verificationToken: result.verificationToken,
-    });
-
-    // Log email failure but still return generic success
-    if (!emailResult.success) {
-      console.error(`[Auth] Failed to resend verification email to ${email}`);
-    }
-
     await recordActivity({
       universityId,
       actorId: null,
@@ -309,11 +314,14 @@ export const resendVerificationEmail = asyncHandler(async (req, res) => {
       entityId: result.user.id,
       context: getActivityContext(req),
     });
+  } else if (result.deliveryFailed) {
+    console.error(`[Auth] Failed to resend verification email to ${email}`);
   }
 
   // Always return generic success (prevents user enumeration)
   return sendSuccess(res, {
-    message: 'If an unverified account with that email exists, a verification email has been sent.',
+    message:
+      'If an unverified account with that email exists, a verification email has been sent. If it does not arrive, you can request another.',
   });
 });
 
@@ -324,21 +332,14 @@ export const resendVerificationEmail = asyncHandler(async (req, res) => {
 export const forgotPassword = asyncHandler(async (req, res) => {
   const { email, universityId } = req.validated.body;
 
-  const result = await authService.forgotPassword({ email, universityId });
+  const result = await authService.forgotPassword({
+    email,
+    universityId,
+    deliver: (payload) => emailService.sendPasswordResetEmail(payload),
+  });
 
   // Send reset email only if user exists
   if (result.user && result.resetToken) {
-    const emailResult = await emailService.sendPasswordResetEmail({
-      email: result.user.email,
-      fullName: result.user.fullName,
-      resetToken: result.resetToken,
-    });
-
-    // Log email failure but still return generic success
-    if (!emailResult.success) {
-      console.error(`[Auth] Failed to send password reset email to ${email}`);
-    }
-
     await recordActivity({
       universityId,
       actorId: null,
@@ -347,11 +348,14 @@ export const forgotPassword = asyncHandler(async (req, res) => {
       entityId: result.user.id,
       context: getActivityContext(req),
     });
+  } else if (result.deliveryFailed) {
+    console.error(`[Auth] Failed to send password reset email to ${email}`);
   }
 
   // Always return generic success (prevents user enumeration)
   return sendSuccess(res, {
-    message: 'If an account with that email exists, password reset instructions have been sent.',
+    message:
+      'If an account with that email exists, password reset instructions have been sent. If they do not arrive, you can request another.',
   });
 });
 

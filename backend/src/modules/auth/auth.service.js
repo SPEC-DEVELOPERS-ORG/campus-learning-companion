@@ -193,10 +193,21 @@ export async function register({ email, password, fullName, universityId }) {
  * - Token cleared after successful verification
  * - Atomic update prevents race conditions (e.g., multiple simultaneous verifications)
  */
-export async function verifyEmail(token) {
-  const tokenHash = User.hashToken(token);
+export async function verifyEmail(token, { password } = {}) {
+  if (!password) {
+    throw new AppError(
+      'A password is required to complete email verification',
+      HTTP_STATUS.BAD_REQUEST,
+      'PASSWORD_REQUIRED'
+    );
+  }
 
-  // Atomically verify email and clear token
+  const tokenHash = User.hashToken(token);
+  // The mailbox owner chooses the credential at redemption time. This prevents
+  // a registration submitter from choosing a password for someone else's email.
+  const hashedPassword = await User.hashPassword(password);
+
+  // Atomically verify email, replace the credential, and clear token
   // Prevents race conditions where multiple requests could verify simultaneously
   const user = await User.findOneAndUpdate(
     {
@@ -205,11 +216,16 @@ export async function verifyEmail(token) {
       emailVerified: false, // Only verify once
     },
     {
-      $set: { emailVerified: true },
-      $unset: { 
+      $set: {
+        emailVerified: true,
+        password: hashedPassword,
+      },
+      $unset: {
         emailVerificationToken: 1,
-        emailVerificationExpires: 1
-      }
+        emailVerificationExpires: 1,
+        passwordResetToken: 1,
+        passwordResetExpires: 1,
+      },
     },
     {
       new: true, // Return updated document
@@ -231,6 +247,13 @@ export async function verifyEmail(token) {
       'University not found',
       HTTP_STATUS.BAD_REQUEST,
       'UNIVERSITY_NOT_FOUND'
+    );
+  }
+  if (!university.isEmailAllowed(user.email)) {
+    throw new AppError(
+      `This university requires a ${university.emailDomain} email address`,
+      HTTP_STATUS.BAD_REQUEST,
+      'EMAIL_NOT_ALLOWED'
     );
   }
 
@@ -296,6 +319,13 @@ export async function login({ email, password, universityId, deviceInfo }) {
       'University not found',
       HTTP_STATUS.BAD_REQUEST,
       'UNIVERSITY_NOT_FOUND'
+    );
+  }
+  if (!university.isEmailAllowed(user.email)) {
+    throw new AppError(
+      `This university requires a ${university.emailDomain} email address`,
+      HTTP_STATUS.BAD_REQUEST,
+      'EMAIL_NOT_ALLOWED'
     );
   }
 
@@ -594,11 +624,11 @@ export async function logout(token, activityContext = {}) {
  * - Only generates token for unverified users
  * - Invalidates previous verification token
  */
-export async function resendVerification({ email, universityId }) {
+export async function resendVerification({ email, universityId, deliver }) {
   const user = await User.findOne({ email, universityId }).select(
     '+emailVerificationToken +emailVerificationExpires'
   );
-  
+
   // Always return success to prevent user enumeration
   // If user doesn't exist OR already verified, we still return success but don't send email
   if (!user || user.emailVerified) {
@@ -608,14 +638,54 @@ export async function resendVerification({ email, universityId }) {
     };
   }
 
+  const previousToken = user.emailVerificationToken ?? null;
+  const previousExpires = user.emailVerificationExpires ?? null;
+
   // Generate new email verification token
   const verificationToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = User.hashToken(verificationToken);
+  const expires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
 
-  // Invalidate old token and set new token with fresh expiry
-  user.emailVerificationToken = tokenHash;
-  user.emailVerificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
-  await user.save();
+  await User.updateOne(
+    { _id: user._id },
+    { $set: { emailVerificationToken: tokenHash, emailVerificationExpires: expires } }
+  );
+
+  if (typeof deliver === 'function') {
+    let delivery;
+    try {
+      delivery = await deliver({
+        email: user.email,
+        fullName: user.fullName,
+        verificationToken,
+      });
+    } catch (error) {
+      delivery = { success: false, error: error?.message };
+    }
+
+    if (!delivery?.success) {
+      // Restore the previously delivered link when the replacement could not
+      // be delivered, unless another request already stored a newer token.
+      await User.updateOne(
+        { _id: user._id, emailVerificationToken: tokenHash },
+        {
+          $set: {
+            emailVerificationToken: previousToken,
+            emailVerificationExpires: previousExpires,
+          },
+        }
+      );
+      return {
+        user: {
+          id: user._id,
+          email: user.email,
+          fullName: user.fullName,
+        },
+        verificationToken: null,
+        deliveryFailed: true,
+      };
+    }
+  }
 
   return {
     user: {
@@ -641,9 +711,11 @@ export async function resendVerification({ email, universityId }) {
  * - Token expires in 15 minutes
  * - Returns generic success for all emails (prevents user enumeration)
  */
-export async function forgotPassword({ email, universityId }) {
-  const user = await User.findOne({ email, universityId }).select('+passwordResetToken +passwordResetExpires');
-  
+export async function forgotPassword({ email, universityId, deliver }) {
+  const user = await User.findOne({ email, universityId }).select(
+    '+passwordResetToken +passwordResetExpires'
+  );
+
   // Always return success to prevent user enumeration
   // If user doesn't exist, we still return success but don't store token
   if (!user) {
@@ -654,13 +726,53 @@ export async function forgotPassword({ email, universityId }) {
     };
   }
 
+  const previousToken = user.passwordResetToken ?? null;
+  const previousExpires = user.passwordResetExpires ?? null;
+
   // Generate password reset token
   const resetToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = User.hashToken(resetToken);
+  const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
 
-  user.passwordResetToken = tokenHash;
-  user.passwordResetExpires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
-  await user.save();
+  await User.updateOne(
+    { _id: user._id },
+    { $set: { passwordResetToken: tokenHash, passwordResetExpires: expires } }
+  );
+
+  if (typeof deliver === 'function') {
+    let delivery;
+    try {
+      delivery = await deliver({
+        email: user.email,
+        fullName: user.fullName,
+        resetToken,
+      });
+    } catch (error) {
+      delivery = { success: false, error: error?.message };
+    }
+
+    if (!delivery?.success) {
+      // Keep a previously delivered reset link usable when replacement delivery fails.
+      await User.updateOne(
+        { _id: user._id, passwordResetToken: tokenHash },
+        {
+          $set: {
+            passwordResetToken: previousToken,
+            passwordResetExpires: previousExpires,
+          },
+        }
+      );
+      return {
+        user: {
+          id: user._id,
+          email: user.email,
+          fullName: user.fullName,
+        },
+        resetToken: null,
+        deliveryFailed: true,
+      };
+    }
+  }
 
   return {
     user: {
@@ -728,7 +840,9 @@ export async function resetPassword({ token, newPassword }, activityContext = {}
   }
 
   // Revoke all refresh tokens for this user (force re-login on all devices)
-  await RefreshToken.revokeAllUserTokens(user._id);
+  await RefreshToken.revokeAllUserTokens(user._id, {
+    beforeTokenVersion: normalizeStoredTokenVersion(user.tokenVersion),
+  });
 
   await recordActivity({
     universityId: user.universityId,
@@ -797,7 +911,9 @@ export async function changePassword(
     );
   }
 
-  await RefreshToken.revokeAllUserTokens(updatedUser._id);
+  await RefreshToken.revokeAllUserTokens(updatedUser._id, {
+    beforeTokenVersion: normalizeStoredTokenVersion(updatedUser.tokenVersion),
+  });
 
   await recordActivity({
     universityId: updatedUser.universityId,
@@ -1131,7 +1247,9 @@ export async function confirmMfaEnrollment(
     );
   }
 
-  await RefreshToken.revokeAllUserTokens(updatedUser._id);
+  await RefreshToken.revokeAllUserTokens(updatedUser._id, {
+    beforeTokenVersion: normalizeStoredTokenVersion(updatedUser.tokenVersion),
+  });
 
   const { accessToken, refreshToken, refreshTokenDoc } = await generateTokenPair(
     updatedUser,
@@ -1189,13 +1307,43 @@ export async function verifyMfaLogin(
     throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
   }
 
-  const method = await verifyMfaCode(user, { code, recoveryCode }, activityContext);
-  const { accessToken, refreshToken, refreshTokenDoc } = await generateTokenPair(
-    user,
-    deviceInfo,
-    undefined,
-    { mfaVerified: true }
-  );
+  let method;
+  let tokenPair;
+
+  if (recoveryCode) {
+    const hash = hashRecoveryCode(recoveryCode);
+    const hasRecoveryCode = await User.exists({
+      _id: user._id,
+      mfaRecoveryCodes: hash,
+    });
+
+    if (!hasRecoveryCode) {
+      await recordMfaFailure(user, 'RECOVERY_CODE_INVALID', activityContext);
+      throw new AppError('Invalid MFA code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
+    }
+
+    // Issue the session before consuming the recovery code so a transient
+    // issuance failure cannot consume the administrator's last usable factor.
+    tokenPair = await generateTokenPair(user, deviceInfo, undefined, { mfaVerified: true });
+
+    const consumed = await User.updateOne(
+      { _id: user._id, mfaRecoveryCodes: hash },
+      { $pull: { mfaRecoveryCodes: hash } }
+    );
+
+    if (consumed.modifiedCount !== 1) {
+      await RefreshToken.revokeFamily(tokenPair.refreshTokenDoc.family, user._id);
+      await recordMfaFailure(user, 'RECOVERY_CODE_INVALID', activityContext);
+      throw new AppError('Invalid MFA code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
+    }
+
+    method = 'recovery';
+  } else {
+    method = await verifyMfaCode(user, { code }, activityContext);
+    tokenPair = await generateTokenPair(user, deviceInfo, undefined, { mfaVerified: true });
+  }
+
+  const { accessToken, refreshToken, refreshTokenDoc } = tokenPair;
 
   await recordActivity({
     universityId: user.universityId,
@@ -1262,10 +1410,17 @@ export async function disableMfa(
     };
   }
 
+  let revokeBeforeVersion;
+
   if (recoveryCode) {
     const hash = hashRecoveryCode(recoveryCode);
     const updated = await User.findOneAndUpdate(
-      { _id: user._id, mfaEnabled: true, mfaRecoveryCodes: hash },
+      {
+        _id: user._id,
+        mfaEnabled: true,
+        mfaEnabledAt: user.mfaEnabledAt,
+        mfaRecoveryCodes: hash,
+      },
       {
         $set: {
           mfaEnabled: false,
@@ -1292,6 +1447,7 @@ export async function disableMfa(
       });
       throw new AppError('Invalid MFA code or recovery code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
     }
+    revokeBeforeVersion = normalizeStoredTokenVersion(updated.tokenVersion);
   } else {
     await verifyMfaCode(user, { code }, activityContext);
     const disableResult = await User.updateOne(
@@ -1316,9 +1472,12 @@ export async function disableMfa(
     if (disableResult.matchedCount === 0) {
       throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
     }
+    revokeBeforeVersion = normalizeStoredTokenVersion(user.tokenVersion) + 1;
   }
 
-  await RefreshToken.revokeAllUserTokens(user._id);
+  await RefreshToken.revokeAllUserTokens(user._id, {
+    beforeTokenVersion: revokeBeforeVersion,
+  });
 
   await recordActivity({
     universityId: user.universityId,

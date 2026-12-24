@@ -397,6 +397,7 @@ function extractCookie(setCookie, name) {
         .post('/api/v1/auth/verify-email')
         .send({
           token: 'invalid-token-for-testing',
+          password: 'SecurePass123!',
         })
         .expect(400);
 
@@ -410,6 +411,7 @@ function extractCookie(setCookie, name) {
         .post('/api/v1/auth/verify-email')
         .send({
           token: 'definitely-not-a-valid-token-12345678',
+          password: 'SecurePass123!',
         })
         .expect(400);
 

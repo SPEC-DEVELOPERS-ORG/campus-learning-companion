@@ -85,11 +85,14 @@ openssl rand -base64 32
 The development seeder ships with the repo at `backend/seed-dev.js`. Run it from `backend/`:
 
 ```bash
-node seed-dev.js                 # requires an empty database
-SEED_FORCE=WIPE node seed-dev.js  # explicit destructive wipe (development only)
+node seed-dev.js                        # requires an empty database
+SEED_FORCE=CONTINUE node seed-dev.js    # non-destructive continuation after an interrupted seed
+SEED_FORCE=WIPE node seed-dev.js        # explicit destructive wipe (development only)
 ```
 
-It only runs with `NODE_ENV=development`, against a local MongoDB host, and a database whose name contains `dev` or `test`. Without `SEED_FORCE=WIPE`, the guard checks `User` and `University` counts and refuses to run if either collection already contains records. It creates Jimma University and Addis Ababa University plus `test@gmail.com` (student) and `admin@gmail.com` (admin), both with password `Password123!` and already-verified email addresses.
+It only runs with `NODE_ENV=development`, against a local MongoDB host, and a database whose name contains `dev` or `test`. Without `SEED_FORCE` (empty mode), the guard checks only `User` and `University` counts and refuses to run if either collection already contains records; other collections are not inspected by this guard. It creates Jimma University and Addis Ababa University plus `test@gmail.com` (student) and `admin@gmail.com` (admin), both with password `Password123!` and already-verified email addresses.
+
+If a normal seed is interrupted after creating some fixture records, rerun with `SEED_FORCE=CONTINUE node seed-dev.js`. Continue mode preserves all existing data, adds only missing fixture universities/users, and does not delete academic, request, or activity records. `SEED_FORCE=WIPE` is destructive and cannot restore deleted records or original IDs. Fixture universities explicitly set `allowPersonalEmails: true` for the Gmail fixture accounts; other universities default to `false` (opt-in).
 
 **Save the university ID** printed in the output - you'll need it for testing.
 
@@ -150,15 +153,16 @@ const response = await fetch('http://localhost:5000/api/v1/auth/check-email', {
 const { data } = await response.json();
 const { universities } = data;
 
+// Discovery lists exact-domain matches first and also includes universities that
+// explicitly opt into personal-email enrollment. It is not the only valid source
+// of universityId: always offer an independent selection path (for example manual
+// selection when the user's account/university is not listed).
 if (universities.length === 0) {
-  showError('No universities allow this email domain.');
-  return;
+  showError('No universities are listed for this address. You can still choose a university that accepts it.');
 }
 
-// Step 3: Select university (auto-select if only one)
-const selectedUniversityId = universities.length === 1
-  ? universities[0].id
-  : await showUniversitySelector(universities);
+// Step 3: Select university (auto-select if only one, with an option to choose another)
+const selectedUniversityId = await selectUniversity(universities);
 
 // Step 4: Complete registration with universityId
 await fetch('http://localhost:5000/api/v1/auth/register', {
@@ -189,15 +193,15 @@ const response = await fetch('http://localhost:5000/api/v1/auth/check-email', {
 const { data } = await response.json();
 const { universities } = data;
 
+// Same discovery caveat as registration: discovery is a helper, not an
+// authorization decision, and users need an independent way to choose a valid
+// university if the list omits it.
 if (universities.length === 0) {
-  showError('No universities allow this email domain.');
-  return;
+  showError('No universities are listed for this address. You can still choose a university that accepts it.');
 }
 
-// Step 3: Select university (auto-select if only one)
-const selectedUniversityId = universities.length === 1
-  ? universities[0].id
-  : await showUniversitySelector(universities);
+// Step 3: Select university (auto-select if only one, with an option to choose another)
+const selectedUniversityId = await selectUniversity(universities);
 
 // Step 4: Login with universityId
 await fetch('http://localhost:5000/api/v1/auth/login', {
@@ -339,9 +343,14 @@ COOKIE_SECRET=<generated-secret-3>
 
 ### "University ID not found"
 
-Run the seed script again:
+If the database is empty, run the seed script:
 ```bash
 node seed-dev.js
+```
+
+If a previous seed was interrupted and the database has partial fixtures, continue non-destructively instead of wiping:
+```bash
+SEED_FORCE=CONTINUE node seed-dev.js
 ```
 
 Copy the university ID from the output.
@@ -364,6 +373,8 @@ The seed script creates users with `emailVerified: true`. New users registered t
    - Sign up at [resend.com](https://resend.com)
    - Get an API key
    - Add to `.env`: `RESEND_API_KEY=re_your_key`
+   - Set `APP_URL` to the frontend that serves `/verify-email` and `/reset-password` (the bundled pages redeem the token and set the password)
+   - Verification requires the mailbox owner to set a password when redeeming the link: `POST /api/v1/auth/verify-email` with `{ token, password }`
 
 ---
 

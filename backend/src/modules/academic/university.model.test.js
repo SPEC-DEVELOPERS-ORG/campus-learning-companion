@@ -126,11 +126,11 @@ assert(
   'logo is optional and trimmed'
 );
 
-// Test 13: settings.allowPersonalEmails defaults to true
+// Test 13: settings.allowPersonalEmails defaults to false (opt-in)
 const allowPersonalEmailsField = University.schema.path('settings.allowPersonalEmails');
 assert(
-  allowPersonalEmailsField.defaultValue === true,
-  'settings.allowPersonalEmails defaults to true'
+  allowPersonalEmailsField.defaultValue === false,
+  'settings.allowPersonalEmails defaults to false (opt-in)'
 );
 
 // Test 14: settings.requireEmailVerification defaults to true

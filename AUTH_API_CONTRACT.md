@@ -29,7 +29,7 @@
 
 1. **Email Delivery**: Email delivery uses Resend when configured. In test mode it uses the mock adapter.
 
-2. **University Discovery and `universityId`**: Registration and login still require an explicit `universityId`. Use `POST /auth/check-email` to obtain eligible universities for an email address. Discovery currently returns active exact `emailDomain` matches when any exist; otherwise it returns active universities with `settings.allowPersonalEmails=true`. Registration validates the selected university's `isEmailAllowed()` policy (`allowPersonalEmails=true` accepts any email; `false` requires an exact `emailDomain` match). A stricter cross-university exact-domain precedence rule is not implemented.
+2. **University Discovery and `universityId`**: Registration and login still require an explicit `universityId`. Use `POST /auth/check-email` to obtain eligible universities for an email address. Discovery returns active exact `emailDomain` matches first, followed by other active universities that explicitly opt into `settings.allowPersonalEmails=true` (default `false`). Clients should not treat discovery as the only valid source of `universityId`; users must be able to choose another university whose policy accepts their address when their account is held there. Registration, email verification, and login validate the selected university's `isEmailAllowed()` policy (`allowPersonalEmails=true` accepts any email; `false` requires an exact `emailDomain` match).
 
 3. **Rate Limiting**: Rate limiting is enforced with express-rate-limit on authentication and sensitive endpoints.
 
@@ -183,8 +183,9 @@ Content-Type: application/json
 
 **Semantics**:
 - Response depends only on active university domain policy, never on whether an account exists.
-- If an active university has an exact matching `emailDomain`, only exact match(es) are returned.
-- Otherwise, all active universities with `settings.allowPersonalEmails=true` are returned.
+- Active universities with an exact matching `emailDomain` are returned first.
+- All other active universities with `settings.allowPersonalEmails=true` are also returned (deduplicated). `allowPersonalEmails` defaults to `false` and must be explicitly opted into.
+- Students are never admitted to a university that has not opted into personal-email enrollment.
 - Each eligible university returns `id`, `name`, `shortName` (if set), and `logo` (if set).
 - `id` is the value to pass as `universityId` to `/auth/register` and `/auth/login`.
 - Error: `400 VALIDATION_ERROR` for an invalid email.
@@ -233,6 +234,7 @@ Content-Type: application/json
       "universityId": "674a8f9e1234567890abcdef",
       "emailVerified": false
     },
+    "emailSent": true,
     "message": "Registration successful. Please check your email to verify your account."
   }
 }
@@ -257,6 +259,7 @@ Content-Type: application/json
 
 **Limitations**:
 - Verification email delivery requires Resend configuration; tests use the mock adapter.
+- If delivery fails, `emailSent` is `false` and the response asks the user to request a new verification email; the account still exists.
 - ⚠️ `universityId` is required; obtain eligible IDs from `POST /auth/check-email`.
 - The backend does not select or rewrite `universityId` from the email domain during registration.
 
@@ -278,12 +281,14 @@ Content-Type: application/json
 **Request Body**:
 ```json
 {
-  "token": "a3c5e9f2b8d4c6e8f0a2b4c6d8e0f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d4e6"
+  "token": "a3c5e9f2b8d4c6e8f0a2b4c6d8e0f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d4e6",
+  "password": "SecurePass123!"
 }
 ```
 
 **Required Fields**:
 - `token` - 64-character hex string from verification email
+- `password` - New password meeting password validation rules; this is set when the mailbox owner redeems the link and replaces any password supplied during registration
 
 **Success Response** (200 OK):
 ```json
@@ -306,13 +311,15 @@ Content-Type: application/json
 **Error Responses**:
 | Status | Error Code | Description |
 |--------|------------|-------------|
-| 400 | `VALIDATION_ERROR` | Token missing or invalid format |
+| 400 | `VALIDATION_ERROR` | Token/password missing, password weak, or invalid format |
 | 400 | `INVALID_VERIFICATION_TOKEN` | Token invalid, expired, or already used |
 
 **Notes**:
 - Token valid for 24 hours after registration
 - Token is single-use (deleted after verification)
-- After verification, user can login
+- Redemption sets the password chosen by the mailbox owner; the registration submitter's password is not activated
+- The university admission policy is re-checked at verification
+- After verification, user can login with the password set during verification
 
 **Limitations**:
 - In tests, capture `verificationToken` from the service return value; the database stores only its hash.
@@ -498,12 +505,13 @@ Cookie: refreshToken=<cookie>; csrfToken=<cookie>
 | Status | Error Code | Description |
 |--------|------------|-------------|
 | 403 | `CSRF_TOKEN_MISSING` / `CSRF_TOKEN_INVALID` / `CSRF_ORIGIN_REQUIRED` / `CSRF_ORIGIN_INVALID` | CSRF or origin check failed before controller |
-| 500 | `INTERNAL_ERROR` | Unexpected server failure (cookies are still cleared in `finally`) |
+| 500 | `INTERNAL_ERROR` | Unexpected server failure; cookies are preserved so the client can retry server-side revocation |
 
 **Behavior**:
 - When a valid refresh token cookie is present, revokes the entire token family for that device session.
 - Missing, invalid, expired, or unknown refresh tokens still return `200` ("Logged out successfully") and clear cookies.
-- Always clears both `refreshToken` (HttpOnly) and `csrfToken` cookies when the controller runs, with matching `Path=/api/v1/auth` and cookie attributes.
+- Clears both `refreshToken` (HttpOnly) and `csrfToken` cookies after successful logout, no cookie, or a definitive 401 token rejection. Transient/5xx failures preserve cookies so logout can be retried.
+- If family revocation fails before committing, the session may remain usable until revoked or it expires; retrying logout with the preserved cookie completes revocation.
 - Revoking the family also invalidates access tokens carrying that `familyId` on their next authenticated request (`TOKEN_REVOKED`).
 - Other devices use separate families and remain logged in.
 - Frontend should clear in-memory access/CSRF tokens and redirect to login.
@@ -932,9 +940,11 @@ Canonical roles (`ROLES`): `student`, `moderator`, `admin`.
   - If refresh or logout returns `CSRF_TOKEN_INVALID` or `CSRF_TOKEN_MISSING`, fetch a fresh token from `GET /auth/csrf-token` and retry once
 - [ ] Clear auth state on logout
 - [ ] On definitive refresh 401 codes (`INVALID_REFRESH_TOKEN`, `TOKEN_REUSE_DETECTED`, `TOKEN_REVOKED`, `USER_NOT_FOUND`, etc.), force re-login and clear state
-- [ ] On refresh 5xx, do not assume the session is invalid; the backend preserves the refresh cookie
+- [ ] On refresh 5xx or `503 AUTH_SERVICE_UNAVAILABLE` from protected routes, do not assume the session is invalid and do not force refresh; the backend preserves the refresh cookie
 - [ ] On authentication failures (`TOKEN_REVOKED`, `TOKEN_REUSE_DETECTED`, `EMAIL_NOT_VERIFIED`, or `USER_NOT_FOUND` from a session endpoint such as `/auth/me`), force re-login and clear state
 - [ ] Treat `USER_NOT_FOUND` from a public-profile request (`GET /auth/users/:id/profile`) as a profile-not-found error; do not clear the requester's valid session
+- [ ] Treat `AUTH_SERVICE_UNAVAILABLE` from protected routes as a temporary service error (not a credential failure); show a retry state and keep the session
+- [ ] After password change/reset, any session created with the new password must survive cleanup; only older credential generations are revoked
 
 ### API Client Setup
 
@@ -956,14 +966,15 @@ axios.interceptors.request.use((config) => {
 
 let refreshPromise = null;
 
-async function refreshSession() {
+function refreshSession() {
   if (!refreshPromise) {
-    refreshPromise = (async () => {
-      // Do not read the csrfToken cookie from a frontend page at `/` (its path is `/api/v1/auth`).
-      // Obtain it from the login/refresh response or a credentialed GET /api/v1/auth/csrf-token request.
+    const performRefresh = async () => {
+      // getCsrfToken() returns the in-memory token from login/MFA/refresh responses.
+      // Do not read the csrfToken cookie via document.cookie: its path is /api/v1/auth,
+      // so frontend pages at `/` cannot access it.
       let csrfToken = getCsrfToken();
       if (!csrfToken) {
-        const csrfRes = await api.get('/auth/csrf-token');
+        const csrfRes = await api.get('/auth/csrf-token', { withCredentials: true });
         csrfToken = csrfRes.data.data.csrfToken;
         setCsrfToken(csrfToken);
       }
@@ -980,9 +991,21 @@ async function refreshSession() {
       setAccessToken(data.data.accessToken);
       setCsrfToken(data.data.csrfToken);
       return data.data;
-    })().finally(() => {
-      refreshPromise = null;
-    });
+    };
+
+    const runRefresh = () => {
+      // Coordinate across tabs sharing the HttpOnly refresh cookie.
+      if (!navigator.locks) {
+        return performRefresh();
+      }
+      return navigator.locks.request('nexora-auth-refresh', performRefresh);
+    };
+
+    refreshPromise = Promise.resolve()
+      .then(runRefresh)
+      .finally(() => {
+        refreshPromise = null;
+      });
   }
 
   return refreshPromise;
@@ -1014,6 +1037,11 @@ axios.interceptors.response.use(
       }
     }
 
+    if (error.response?.status === 503 && error.response?.data?.error?.code === 'AUTH_SERVICE_UNAVAILABLE') {
+      // Temporary auth backend failure: keep the current session and surface a retry state.
+      return Promise.reject(error);
+    }
+
     return Promise.reject(error);
   }
 );
@@ -1041,11 +1069,12 @@ function normalizeUser(user) {
 ### Registration Flow
 
 1. User enters email; call `POST /auth/check-email` to get eligible universities
-2. Select/auto-select `universityId`, then collect password and fullName
+2. Select/auto-select `universityId`, then collect password and fullName. Always provide an independent university selection path if the user's valid university is not in the discovery results (for example, another university that accepts personal email or already holds the account).
 3. Validate password client-side (8+ chars, uppercase, lowercase, number, special)
 4. POST `/auth/register` with email, password, fullName, universityId
-5. On success: Show "Check your email" message
-6. In tests, capture the verification token from the service return value; never extract raw tokens from logs
+5. On success: show "Check your email" when `emailSent` is true; if `emailSent` is false, tell the user delivery failed and offer `/auth/resend-verification`
+6. Verification link opens `/verify-email?token=...`, asks the mailbox owner to choose a password, then POSTs `/auth/verify-email` with `{ token, password }`
+7. In tests, capture the verification token from the service return value; never extract raw tokens from logs
 
 ### Login Flow
 

@@ -58,6 +58,7 @@ export const authValidation = {
   verifyEmail: z.object({
     body: z.object({
       token: tokenSchema,
+      password: passwordSchema,
     }),
   }),
 

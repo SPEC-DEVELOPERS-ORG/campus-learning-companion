@@ -315,10 +315,12 @@ curl -X POST http://localhost:5000/api/v1/auth/check-email \
   -H "Content-Type: application/json" \
   -d '{"email": "john@gmail.com"}'
 
-# Step 2: Verify the email using the token from the email/service
+# Step 2: Verify the email using the token from the email/service.
+# The mailbox owner chooses the password at redemption; it replaces the
+# password supplied during registration.
 curl -X POST http://localhost:5000/api/v1/auth/verify-email \
   -H "Content-Type: application/json" \
-  -d '{"token": "VERIFICATION_TOKEN"}'
+  -d '{"token": "VERIFICATION_TOKEN", "password": "SecurePass123!"}'
 
 # Step 3: Login with the returned universityId
 curl -X POST http://localhost:5000/api/v1/auth/login \

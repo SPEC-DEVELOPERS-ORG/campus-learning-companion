@@ -1,12 +1,16 @@
 import { MemoryRouter } from 'react-router-dom';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ResetPasswordPage } from './ResetPasswordPage.jsx';
 
-function renderPage() {
+vi.mock('../services/authService.js', () => ({
+  resetPassword: vi.fn().mockResolvedValue({ message: 'Password reset successful.' }),
+}));
+
+function renderPage(entry = '/reset-password?token=reset-token') {
   render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[entry]}>
       <ResetPasswordPage />
     </MemoryRouter>,
   );
@@ -34,7 +38,7 @@ describe('ResetPasswordPage password confirmation', () => {
     );
 
     await user.click(screen.getByRole('button', { name: 'Update password' }));
-    expect(await screen.findByText('Password form validated (UI preview)')).toBeInTheDocument();
+    expect(await screen.findByText('Password updated')).toBeInTheDocument();
   });
 
   it('still enforces the provisional minimum password length', async () => {

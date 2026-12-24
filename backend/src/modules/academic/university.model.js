@@ -14,7 +14,7 @@ import { ROLES } from '../../shared/constants/roles.js';
  *
  * AUTHENTICATION EXTENSIONS:
  * - shortName, country, website, logo: Optional metadata
- * - settings.allowPersonalEmails: Allow Gmail, Yahoo, etc. (default true)
+ * - settings.allowPersonalEmails: Allow Gmail, Yahoo, etc. (opt-in, default false)
  * - settings.requireEmailVerification: Email verification requirement (default true)
  *
  * @module University
@@ -89,7 +89,7 @@ const universitySchema = new mongoose.Schema(
     settings: {
       allowPersonalEmails: {
         type: Boolean,
-        default: true, // Allow Gmail, Yahoo, etc. by default
+        default: false, // Personal-email enrollment must be explicitly opted into
       },
       requireEmailVerification: {
         type: Boolean,
@@ -174,7 +174,7 @@ universitySchema.methods.getPublicInfo = function() {
  * @returns {boolean} True if email is allowed
  */
 universitySchema.methods.isEmailAllowed = function(email) {
-  if (this.settings.allowPersonalEmails) {
+  if (this.settings?.allowPersonalEmails === true) {
     return true;
   }
 
@@ -190,9 +190,10 @@ universitySchema.methods.isEmailAllowed = function(email) {
  * Find universities by email address.
  * 
  * This supports personal email registration flow:
- * - University emails: Return universities with exact emailDomain match
- * - Non-university emails: Return all universities with allowPersonalEmails=true
- * 
+ * - Exact domain matches are listed first
+ * - Universities that explicitly allow personal emails (opt-in) are also listed,
+ *   including when an exact domain match exists
+ *
  * This ensures discovery is consistent with registration's isEmailAllowed() logic,
  * which accepts ANY email when allowPersonalEmails=true (not just known providers).
  *
@@ -206,24 +207,29 @@ universitySchema.statics.findByEmailDomain = async function(email) {
     return [];
   }
 
-  // First check for exact university domain match
   const domainMatch = await this.find({
     isActive: true,
     emailDomain: emailDomainFromAddress,
   });
 
-  if (domainMatch.length > 0) {
-    // University email - return exact match only
-    return domainMatch;
-  }
-
-  // Not a university email - return all universities that allow personal emails
-  // This matches registration behavior: when allowPersonalEmails=true,
-  // isEmailAllowed() returns true for ANY email, not just known providers
-  return await this.find({
+  // Universities that explicitly opt into personal-email enrollment accept any
+  // address, including addresses whose domain also matches another university.
+  // Return exact-domain matches first, followed by other opted-in universities.
+  const personalMatches = await this.find({
     isActive: true,
     'settings.allowPersonalEmails': true,
   });
+
+  const seen = new Set();
+  const combined = [];
+  for (const university of [...domainMatch, ...personalMatches]) {
+    const id = university._id.toString();
+    if (!seen.has(id)) {
+      seen.add(id);
+      combined.push(university);
+    }
+  }
+  return combined;
 };
 
 export const University =

@@ -225,9 +225,24 @@ refreshTokenSchema.statics.revokeFamily = async function (family, userId) {
  * @param {ObjectId} userId - User's ID
  * @returns {Promise<number>} Number of tokens revoked
  */
-refreshTokenSchema.statics.revokeAllUserTokens = async function (userId) {
+refreshTokenSchema.statics.revokeAllUserTokens = async function (
+  userId,
+  { beforeTokenVersion } = {}
+) {
   const now = new Date();
-  const families = await this.distinct('family', { userId });
+  const tokenFilter = { userId, isRevoked: false };
+
+  // When called after a credential change, only revoke sessions issued with an
+  // older credential generation. Sessions created in the meantime with the new
+  // tokenVersion must survive cleanup.
+  if (Number.isInteger(beforeTokenVersion)) {
+    tokenFilter.$or = [
+      { tokenVersion: { $lt: beforeTokenVersion } },
+      { tokenVersion: { $exists: false } },
+    ];
+  }
+
+  const families = await this.distinct('family', tokenFilter);
 
   if (families.length > 0) {
     await RefreshTokenFamily.updateMany(
@@ -236,15 +251,12 @@ refreshTokenSchema.statics.revokeAllUserTokens = async function (userId) {
     );
   }
 
-  const result = await this.updateMany(
-    { userId, isRevoked: false },
-    {
-      $set: {
-        isRevoked: true,
-        revokedAt: now,
-      },
-    }
-  );
+  const result = await this.updateMany(tokenFilter, {
+    $set: {
+      isRevoked: true,
+      revokedAt: now,
+    },
+  });
   return result.modifiedCount;
 };
 

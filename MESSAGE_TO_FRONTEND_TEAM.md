@@ -21,12 +21,13 @@ Great news - the backend is fully set up and running. The authentication, CSRF/c
 
 1. **User enters email** → Frontend calls `POST /auth/check-email`
 2. **Backend discovers eligible active universities**:
-   - If an active university has an exact matching `emailDomain`, only exact match(es) are returned.
-   - Otherwise, all active universities with `settings.allowPersonalEmails=true` are returned.
-3. **User selects university** → (auto-select if only one)
+   - Active exact `emailDomain` matches are returned first.
+   - Other active universities that explicitly opt into `settings.allowPersonalEmails=true` are also returned (default is `false`).
+   - Always provide an independent university selection path; discovery is a helper, not an authorization decision or a complete account lookup.
+3. **User selects university** → (auto-select if only one, with a way to choose another valid university)
 4. **Complete auth** → Register or login with the returned `universityId`
 
-Registration validates the selected university's policy (`allowPersonalEmails=true` accepts any email; `false` requires an exact `emailDomain` match).
+Registration, email verification, and login validate the selected university's policy (`allowPersonalEmails=true` accepts any email; `false` requires an exact `emailDomain` match). Verification requires the mailbox owner to choose a password: `POST /auth/verify-email` accepts `{ token, password }`.
 
 **This supports:**
 - ✅ Personal emails (Gmail, Yahoo, Outlook, etc.)

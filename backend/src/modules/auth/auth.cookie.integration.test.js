@@ -313,6 +313,39 @@ function refreshRequest(refreshCookie, csrf, origin = ORIGIN) {
       assert(refreshAfterLogout.body.error.code === 'MISSING_REFRESH_TOKEN', 'Cookie must be gone');
     });
 
+    await runTest('Logout preserves cookies when server-side revocation fails transiently', async () => {
+      const user = await createUser('logout-transient-cookie@cookie-test.edu');
+      const session = await loginAgent(user.email);
+      const originalRevokeFamily = RefreshToken.revokeFamily;
+
+      RefreshToken.revokeFamily = async () => {
+        throw new Error('simulated transient database failure');
+      };
+
+      try {
+        const failed = await session.agent
+          .post('/api/v1/auth/logout')
+          .set('origin', ORIGIN)
+          .set('x-csrf-token', session.csrfToken)
+          .expect(500);
+
+        const clearingRefresh = findSetCookie(failed.headers['set-cookie'], 'refreshToken');
+        assert(
+          !clearingRefresh || !clearingRefresh.startsWith('refreshToken=;'),
+          'Transient logout failure must preserve the refresh cookie'
+        );
+      } finally {
+        RefreshToken.revokeFamily = originalRevokeFamily;
+      }
+
+      const retried = await session.agent
+        .post('/api/v1/auth/logout')
+        .set('origin', ORIGIN)
+        .set('x-csrf-token', session.csrfToken)
+        .expect(200);
+      assert(hasClearingRefreshCookie(retried), 'Retried logout must clear the refresh cookie');
+    });
+
     await runTest('Password change invalidates the refresh cookie session', async () => {
       const user = await createUser('password-cookie@cookie-test.edu');
       const session = await loginAgent(user.email);
