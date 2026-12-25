@@ -739,8 +739,8 @@ export async function* generateAnswerStream({ question, signal } = {}) {
       } catch {
         // Ignore release errors if the reader is already closed.
       }
-      releaseSlot();
     }
+    releaseSlot();
   }
 }
 

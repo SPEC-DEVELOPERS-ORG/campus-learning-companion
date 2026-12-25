@@ -1037,3 +1037,32 @@ test('nvidia stream rejects oversized unterminated line with trailing CR', async
     restoreEnv(savedEnv);
   }
 });
+
+test('nvidia stream releases provider slot when fetch rejects before reader acquisition', async () => {
+  const savedEnv = saveEnv();
+  configureNvidiaEnv();
+  const prevLimit = env.aiMaxConcurrentRequests;
+  env.aiMaxConcurrentRequests = 1;
+  const originalFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = async () => {
+      throw new Error('network down');
+    };
+
+    await assert.rejects(
+      () => collect(generateNvidiaStream({ question: TEST_QUESTION })),
+      (err) => err?.name === 'NvidiaNetworkError'
+    );
+
+    globalThis.fetch = async () =>
+      sseResponse(['data: {"choices":[{"delta":{"content":"recovered"}}]}\n\n', 'data: [DONE]\n\n']);
+
+    const chunks = await collect(generateNvidiaStream({ question: TEST_QUESTION }));
+    assert.deepEqual(chunks, ['recovered']);
+  } finally {
+    env.aiMaxConcurrentRequests = prevLimit;
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
