@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext.jsx';
+import { NexoraBrand } from './NexoraBrand.jsx';
 import './layout.css';
 
 const navItems = [
@@ -59,13 +60,7 @@ export function AppLayout() {
       <header className="app-header">
         <div className="container app-header-inner">
           <NavLink to="/" className="brand" aria-label="NEXORA home" onClick={closeMenu}>
-            <span className="brand-mark" aria-hidden="true">
-              N
-            </span>
-            <span className="brand-wordmark">
-              <span className="brand-name">NEXORA</span>
-              <span className="brand-sub">Jimma University</span>
-            </span>
+            <NexoraBrand size="md" showSubtitle />
           </NavLink>
 
           <button
@@ -165,10 +160,7 @@ export function AppLayout() {
         <div className="container app-footer-inner">
           <div className="footer-brand-block">
             <NavLink to="/" className="brand footer-brand" aria-label="NEXORA home">
-              <span className="brand-mark brand-mark-sm" aria-hidden="true">
-                N
-              </span>
-              <span className="brand-name">NEXORA</span>
+              <NexoraBrand size="sm" />
             </NavLink>
             <p className="footer-tagline">
               Built for Jimma University students to discover, request, and share academic

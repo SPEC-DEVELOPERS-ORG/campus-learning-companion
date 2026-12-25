@@ -1,4 +1,5 @@
 import { Link, Outlet, useLocation } from 'react-router-dom';
+import { NexoraBrand } from './NexoraBrand.jsx';
 import './layout.css';
 
 const FULLSCREEN_AUTH_PATHS = new Set(['/login', '/register']);
@@ -16,10 +17,7 @@ export function AuthLayout() {
         {hideChrome ? null : (
           <header className="auth-header">
             <Link to="/" className="brand" aria-label="NEXORA home">
-              <span className="brand-mark" aria-hidden="true">
-                N
-              </span>
-              <span className="brand-name">NEXORA</span>
+              <NexoraBrand size="md" />
             </Link>
             <p className="auth-tagline">Student Resource Hub</p>
           </header>

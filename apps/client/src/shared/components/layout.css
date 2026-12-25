@@ -18,63 +18,87 @@
   min-height: var(--header-height);
   display: flex;
   align-items: center;
-  gap: var(--space-4);
-  padding-block: 0.625rem;
+  gap: var(--space-3);
+  padding-block: 0.65rem;
   flex-wrap: wrap;
 }
 
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 0.625rem;
   color: var(--color-text);
-  font-weight: 700;
   text-decoration: none;
   flex-shrink: 0;
+  border-radius: var(--radius-md);
 }
 
 .brand:hover {
   text-decoration: none;
 }
 
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.brand-lockup-sm {
+  gap: 0.55rem;
+}
+
 .brand-mark {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #1646e6 0%, #091d78 100%);
-  color: white;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 1.05rem;
-  font-weight: 800;
-  box-shadow: 0 4px 12px rgba(20, 67, 222, 0.24);
+  flex-shrink: 0;
+  box-shadow: 0 3px 10px rgba(9, 29, 120, 0.22);
+  transition: transform var(--transition), box-shadow var(--transition);
+}
+
+.brand:hover .brand-mark {
+  transform: translateY(-1px);
+  box-shadow: 0 5px 14px rgba(20, 67, 222, 0.26);
+}
+
+.brand-emblem {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
 .brand-mark-sm {
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  font-size: 0.92rem;
 }
 
 .brand-wordmark {
   display: flex;
   flex-direction: column;
-  line-height: 1.1;
+  justify-content: center;
+  gap: 0.12rem;
+  line-height: 1;
 }
 
 .brand-name {
-  font-size: 1.05rem;
+  font-size: 1.0625rem;
   font-weight: 800;
-  letter-spacing: 0.03em;
-  color: #0d1b3e;
+  letter-spacing: 0.08em;
+  color: #0b193c;
+}
+
+.brand-lockup-sm .brand-name {
+  font-size: 0.96rem;
+  letter-spacing: 0.07em;
 }
 
 .brand-sub {
   font-size: 0.6875rem;
-  font-weight: 500;
-  letter-spacing: 0.02em;
+  font-weight: 600;
+  letter-spacing: 0.03em;
   color: var(--color-text-muted);
 }
 
@@ -305,27 +329,45 @@
 
 @media (min-width: 768px) {
   .app-header-inner {
+    min-height: 68px;
     flex-wrap: nowrap;
+    gap: var(--space-4);
+    padding-block: 0.7rem;
+  }
+
+  .brand-mark {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+  }
+
+  .brand-name {
+    font-size: 1.125rem;
   }
 
   .app-nav {
     display: flex;
     flex-direction: row;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--space-2);
     order: 0;
     width: auto;
     padding-top: 0;
     border-top: none;
-    margin-left: var(--space-3);
+    margin-left: auto;
+    padding-right: var(--space-4);
+    border-right: 1px solid var(--color-border);
   }
 
   .header-actions {
     order: 0;
+    margin-left: 0;
+    flex-shrink: 0;
   }
 
   .nav-link {
-    padding: 0.48rem 0.85rem;
+    padding: 0.5rem 0.9rem;
+    white-space: nowrap;
   }
 
   .nav-mobile-actions,
@@ -335,10 +377,6 @@
 
   .header-auth-btn {
     display: inline-flex;
-  }
-
-  .user-label {
-    display: inline;
   }
 
   .page-container {
@@ -355,5 +393,15 @@
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
+  }
+}
+
+@media (min-width: 1024px) {
+  .container.app-header-inner {
+    width: min(80%, 1440px);
+  }
+
+  .user-label {
+    display: inline;
   }
 }
