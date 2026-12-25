@@ -22,9 +22,10 @@ import {
   ACTIVITY_ACTIONS,
   getActivityContext,
   recordActivity,
+  sanitizeDiagnosticRequestId,
+  sanitizeDiagnosticUniversityId,
 } from '../../shared/services/activityLog.service.js';
 import { ensureCsrfToken } from '../../shared/middleware/csrf.middleware.js';
-import { University } from '../academic/university.model.js';
 import {
   REFRESH_COOKIE_NAME,
   clearCsrfCookie,
@@ -39,6 +40,19 @@ function asyncHandler(fn) {
   return (req, res, next) => {
     Promise.resolve(fn(req, res, next)).catch(next);
   };
+}
+
+const ANONYMOUS_AUTH_EVENTS = Object.freeze({
+  PASSWORD_RESET_REQUESTED: 'AUTH_PASSWORD_RESET_REQUESTED',
+  EMAIL_VERIFICATION_REQUESTED: 'AUTH_EMAIL_VERIFICATION_REQUESTED',
+});
+
+function logAnonymousAuthRequest(event, req, universityId) {
+  logger.info('Anonymous authentication request', {
+    event,
+    universityId: sanitizeDiagnosticUniversityId(universityId),
+    requestId: sanitizeDiagnosticRequestId(req?.requestId),
+  });
 }
 
 /**
@@ -83,11 +97,10 @@ export const register = asyncHandler(async (req, res) => {
 
   await recordActivity({
     universityId: result.user.universityId,
-    actorId: result.user.id,
+    actorUserId: result.user.id,
     action: ACTIVITY_ACTIONS.USER_REGISTERED,
-    entityType: 'User',
-    entityId: result.user.id,
-    metadata: { role: result.user.role },
+    targetType: 'User',
+    targetId: result.user.id,
     context: getActivityContext(req),
   });
 
@@ -115,10 +128,10 @@ export const verifyEmail = asyncHandler(async (req, res) => {
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user.id,
+    actorUserId: user.id,
     action: ACTIVITY_ACTIONS.EMAIL_VERIFIED,
-    entityType: 'User',
-    entityId: user.id,
+    targetType: 'User',
+    targetId: user.id,
     context: getActivityContext(req),
   });
 
@@ -135,47 +148,23 @@ export const verifyEmail = asyncHandler(async (req, res) => {
 export const login = asyncHandler(async (req, res) => {
   const { email, password, universityId, deviceInfo } = req.validated.body;
 
-  let result;
-  try {
-    result = await authService.login({
+  const result = await authService.login(
+    {
       email,
       password,
       universityId,
       deviceInfo,
-    });
-  } catch (err) {
-    if (
-      err instanceof AppError &&
-      ['INVALID_CREDENTIALS', 'EMAIL_NOT_VERIFIED'].includes(err.code)
-    ) {
-      const universityExists = await University.exists({ _id: universityId });
-      if (universityExists) {
-        await recordActivity({
-          universityId,
-          action: ACTIVITY_ACTIONS.LOGIN_FAILED,
-          entityType: 'User',
-          metadata: {
-            reason: err.code,
-            universityAttribution: 'unverified',
-          },
-          context: getActivityContext(req),
-        });
-      }
-    }
-    throw err;
-  }
+    },
+    getActivityContext(req)
+  );
 
   if (result.mfaRequired || result.mfaEnrollmentRequired) {
     await recordActivity({
       universityId: result.user.universityId,
-      actorId: result.user.id,
+      actorUserId: result.user.id,
       action: ACTIVITY_ACTIONS.MFA_CHALLENGE_ISSUED,
-      entityType: 'User',
-      entityId: result.user.id,
-      metadata: {
-        mfaRequired: Boolean(result.mfaRequired),
-        enrollmentRequired: Boolean(result.mfaEnrollmentRequired),
-      },
+      targetType: 'User',
+      targetId: result.user.id,
       context: getActivityContext(req),
     });
 
@@ -184,11 +173,10 @@ export const login = asyncHandler(async (req, res) => {
 
   await recordActivity({
     universityId: result.user.universityId,
-    actorId: result.user.id,
+    actorUserId: result.user.id,
     action: ACTIVITY_ACTIONS.LOGIN_SUCCESS,
-    entityType: 'User',
-    entityId: result.user.id,
-    metadata: { deviceInfo: deviceInfo || 'unknown' },
+    targetType: 'User',
+    targetId: result.user.id,
     context: getActivityContext(req),
   });
 
@@ -306,14 +294,11 @@ export const resendVerificationEmail = asyncHandler(async (req, res) => {
 
   // Send verification email only if user exists and is unverified
   if (result.user && result.verificationToken) {
-    await recordActivity({
-      universityId,
-      actorId: null,
-      action: ACTIVITY_ACTIONS.EMAIL_VERIFICATION_REQUESTED,
-      entityType: 'User',
-      entityId: result.user.id,
-      context: getActivityContext(req),
-    });
+    logAnonymousAuthRequest(
+      ANONYMOUS_AUTH_EVENTS.EMAIL_VERIFICATION_REQUESTED,
+      req,
+      universityId
+    );
   } else if (result.deliveryFailed) {
     console.error(`[Auth] Failed to resend verification email to ${email}`);
   }
@@ -340,14 +325,11 @@ export const forgotPassword = asyncHandler(async (req, res) => {
 
   // Send reset email only if user exists
   if (result.user && result.resetToken) {
-    await recordActivity({
-      universityId,
-      actorId: null,
-      action: ACTIVITY_ACTIONS.PASSWORD_RESET_REQUESTED,
-      entityType: 'User',
-      entityId: result.user.id,
-      context: getActivityContext(req),
-    });
+    logAnonymousAuthRequest(
+      ANONYMOUS_AUTH_EVENTS.PASSWORD_RESET_REQUESTED,
+      req,
+      universityId
+    );
   } else if (result.deliveryFailed) {
     console.error(`[Auth] Failed to send password reset email to ${email}`);
   }

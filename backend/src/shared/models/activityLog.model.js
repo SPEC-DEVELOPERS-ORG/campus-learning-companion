@@ -8,10 +8,10 @@ const activityLogSchema = new mongoose.Schema(
       required: [true, 'University ID is required'],
     },
 
-    actorId: {
+    actorUserId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
-      default: null,
+      required: [true, 'Actor user ID is required'],
     },
 
     action: {
@@ -22,55 +22,38 @@ const activityLogSchema = new mongoose.Schema(
       maxlength: [100, 'Action cannot exceed 100 characters'],
     },
 
-    entityType: {
+    targetType: {
       type: String,
-      required: [true, 'Entity type is required'],
       trim: true,
-      maxlength: [100, 'Entity type cannot exceed 100 characters'],
+      maxlength: [100, 'Target type cannot exceed 100 characters'],
     },
 
-    entityId: {
-      type: String,
-      default: null,
-      trim: true,
-      maxlength: [128, 'Entity ID cannot exceed 128 characters'],
+    targetId: {
+      type: mongoose.Schema.Types.ObjectId,
     },
 
-    metadata: {
-      type: mongoose.Schema.Types.Mixed,
-      default: () => ({}),
-    },
-
-    ipAddress: {
+    reason: {
       type: String,
-      default: null,
       trim: true,
-      maxlength: [100, 'IP address cannot exceed 100 characters'],
-    },
-
-    userAgent: {
-      type: String,
-      default: null,
-      trim: true,
-      maxlength: [500, 'User agent cannot exceed 500 characters'],
+      maxlength: [500, 'Reason cannot exceed 500 characters'],
     },
 
     requestId: {
       type: String,
-      default: null,
       trim: true,
       maxlength: [100, 'Request ID cannot exceed 100 characters'],
     },
   },
   {
-    timestamps: true,
+    timestamps: {
+      createdAt: true,
+      updatedAt: false,
+    },
     collection: 'activityLogs',
   }
 );
 
 activityLogSchema.index({ universityId: 1, createdAt: -1 });
-activityLogSchema.index({ actorId: 1, createdAt: -1 });
-activityLogSchema.index({ action: 1, createdAt: -1 });
-activityLogSchema.index({ entityType: 1, entityId: 1 });
+activityLogSchema.index({ actorUserId: 1, createdAt: -1 });
 
 export const ActivityLog = mongoose.model('ActivityLog', activityLogSchema);

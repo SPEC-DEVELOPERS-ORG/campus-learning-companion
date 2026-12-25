@@ -27,8 +27,6 @@ export const ACTIVITY_ACTIONS = Object.freeze({
 
 export function getActivityContext(req) {
   return {
-    ipAddress: req?.ip || req?.socket?.remoteAddress || null,
-    userAgent: req?.get?.('user-agent') || null,
     requestId: req?.requestId || null,
   };
 }
@@ -45,37 +43,94 @@ function boundedString(value, maxLength) {
   return text.length > maxLength ? text.slice(0, maxLength) : text;
 }
 
+const DIAGNOSTIC_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+const DIAGNOSTIC_UNIVERSITY_ID_PATTERN = /^[a-f0-9]{24}$/i;
+
+export function sanitizeDiagnosticRequestId(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 100 || !DIAGNOSTIC_REQUEST_ID_PATTERN.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function sanitizeDiagnosticUniversityId(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  let text;
+  try {
+    text = String(value);
+  } catch {
+    return null;
+  }
+  return DIAGNOSTIC_UNIVERSITY_ID_PATTERN.test(text) ? text : null;
+}
+
+const TRUSTED_ACTIVITY_ACTIONS = new Set(Object.values(ACTIVITY_ACTIONS));
+
+function trustedDiagnosticAction(action) {
+  return typeof action === 'string' && TRUSTED_ACTIVITY_ACTIONS.has(action) ? action : null;
+}
+
 export async function recordActivity({
   universityId,
-  actorId = null,
+  actorUserId,
   action,
-  entityType,
-  entityId = null,
-  metadata = {},
+  targetType,
+  targetId,
+  reason,
   context = {},
 }) {
-  if (!universityId || !action || !entityType) {
+  if (!universityId || !actorUserId || !action) {
     return null;
   }
 
+  const entry = {
+    universityId,
+    actorUserId,
+    action,
+    requestId: boundedString(context.requestId, 100),
+  };
+  if (targetType) {
+    entry.targetType = targetType;
+  }
+  if (targetId) {
+    entry.targetId = targetId;
+  }
+  if (reason) {
+    entry.reason = boundedString(reason, 500);
+  }
+
   try {
-    return await ActivityLog.create({
-      universityId,
-      actorId: actorId || null,
-      action,
-      entityType,
-      entityId: boundedString(entityId, 128),
-      metadata,
-      ipAddress: boundedString(context.ipAddress, 100),
-      userAgent: boundedString(context.userAgent, 500),
-      requestId: boundedString(context.requestId, 100),
-    });
-  } catch (error) {
+    return await ActivityLog.create(entry);
+  } catch {
     logger.error('Failed to record activity log', {
-      action,
-      entityType,
-      error: error.message,
+      event: 'ACTIVITY_LOG_PERSISTENCE_FAILED',
+      action: trustedDiagnosticAction(action),
     });
     return null;
+  }
+}
+
+export function recordActivityBestEffort(params) {
+  const action = trustedDiagnosticAction(params?.action);
+  const logScheduleFailure = () => {
+    logger.error('Failed to schedule activity log', {
+      event: 'ACTIVITY_LOG_SCHEDULE_FAILED',
+      action,
+    });
+  };
+
+  try {
+    const pending = recordActivity(params);
+    if (pending && typeof pending.catch === 'function') {
+      pending.catch(logScheduleFailure);
+    }
+  } catch {
+    logScheduleFailure();
   }
 }

@@ -246,7 +246,7 @@ function nextTotp(secret) {
         .expect(401);
 
       assert(res.body.error.code === 'INVALID_MFA_CODE', 'Expected INVALID_MFA_CODE');
-      const log = await ActivityLog.findOne({ action: 'MFA_VERIFICATION_FAILED', actorId: admin._id }).lean();
+      const log = await ActivityLog.findOne({ action: 'MFA_VERIFICATION_FAILED', actorUserId: admin._id }).lean();
       assert(log, 'Failed MFA verification must be audited');
       assert(!JSON.stringify(log).includes(secret), 'MFA secret must not be logged');
     });

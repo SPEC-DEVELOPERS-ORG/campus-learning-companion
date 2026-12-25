@@ -32,11 +32,15 @@ import { RefreshTokenFamily } from './refreshTokenFamily.model.js';
 import { University } from '../academic/university.model.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../shared/errors/AppError.js';
+import { logger } from '../../shared/utils/logger.js';
 import { HTTP_STATUS } from '../../shared/constants/statusCodes.js';
 import { ROLES } from '../../shared/constants/roles.js';
 import {
   ACTIVITY_ACTIONS,
   recordActivity,
+  recordActivityBestEffort,
+  sanitizeDiagnosticRequestId,
+  sanitizeDiagnosticUniversityId,
 } from '../../shared/services/activityLog.service.js';
 import {
   buildOtpauthUrl,
@@ -318,7 +322,7 @@ export async function verifyEmail(token, { password } = {}) {
  * - Email verification enforcement
  * - Token family created for refresh token rotation
  */
-export async function login({ email, password, universityId, deviceInfo }) {
+export async function login({ email, password, universityId, deviceInfo }, activityContext = {}) {
   // Find user by email and university
   const user = await User.findOne({ email, universityId }).select('+password');
   if (!user) {
@@ -329,17 +333,41 @@ export async function login({ email, password, universityId, deviceInfo }) {
     } catch {
       // Ignore dummy verification errors and return the generic auth error below.
     }
+    logger.warn('Authentication failed for unknown account', {
+      event: 'AUTH_LOGIN_UNKNOWN_USER',
+      reason: 'INVALID_CREDENTIALS',
+      universityId: sanitizeDiagnosticUniversityId(universityId),
+      requestId: sanitizeDiagnosticRequestId(activityContext?.requestId),
+    });
     throw new AppError('Invalid credentials', HTTP_STATUS.UNAUTHORIZED, 'INVALID_CREDENTIALS');
   }
 
   // Verify password
   const isPasswordValid = await user.verifyPassword(password);
   if (!isPasswordValid) {
+    recordActivityBestEffort({
+      universityId: user.universityId,
+      actorUserId: user._id,
+      action: ACTIVITY_ACTIONS.LOGIN_FAILED,
+      targetType: 'User',
+      targetId: user._id,
+      reason: 'INVALID_CREDENTIALS',
+      context: activityContext,
+    });
     throw new AppError('Invalid credentials', HTTP_STATUS.UNAUTHORIZED, 'INVALID_CREDENTIALS');
   }
 
   // Enforce email verification
   if (!user.emailVerified) {
+    recordActivityBestEffort({
+      universityId: user.universityId,
+      actorUserId: user._id,
+      action: ACTIVITY_ACTIONS.LOGIN_FAILED,
+      targetType: 'User',
+      targetId: user._id,
+      reason: 'EMAIL_NOT_VERIFIED',
+      context: activityContext,
+    });
     throw new AppError(
       'Email not verified. Please verify your email before logging in.',
       HTTP_STATUS.UNAUTHORIZED,
@@ -411,6 +439,44 @@ export async function login({ email, password, universityId, deviceInfo }) {
  * - Mark old token as revoked, issue new token in same family
  * - New token extends expiry (sliding window)
  */
+async function recordRefreshTokenFamilyActivity({
+  universityId,
+  actorUserId,
+  action,
+  familyId,
+  reason,
+  context,
+}) {
+  if (!familyId) {
+    return;
+  }
+
+  let family;
+  try {
+    family = await RefreshTokenFamily.findOne({ familyId }).select('_id').lean();
+  } catch {
+    logger.error('Failed to resolve refresh token family for activity log', {
+      event: 'ACTIVITY_FAMILY_LOOKUP_FAILED',
+      action,
+    });
+    return;
+  }
+
+  if (!family?._id) {
+    return;
+  }
+
+  await recordActivity({
+    universityId,
+    actorUserId,
+    action,
+    targetType: 'RefreshTokenFamily',
+    targetId: family._id,
+    reason,
+    context,
+  });
+}
+
 export async function refresh(token, activityContext = {}) {
   // Verify JWT signature and extract payload
   let payload;
@@ -476,13 +542,12 @@ export async function refresh(token, activityContext = {}) {
     if (existingToken.isRevoked) {
       // Token was already used - reuse attack detected
       await RefreshToken.revokeFamily(existingToken.family, existingToken.userId);
-      await recordActivity({
+      await recordRefreshTokenFamilyActivity({
         universityId: payload.universityId,
-        actorId: existingToken.userId,
+        actorUserId: existingToken.userId,
         action: ACTIVITY_ACTIONS.TOKEN_REUSE_DETECTED,
-        entityType: 'RefreshTokenFamily',
-        entityId: existingToken.family,
-        metadata: { reason: 'REVOKED_TOKEN_REUSE' },
+        familyId: existingToken.family,
+        reason: 'REVOKED_TOKEN_REUSE',
         context: activityContext,
       });
       throw new AppError(
@@ -504,13 +569,12 @@ export async function refresh(token, activityContext = {}) {
   const familyActive = await RefreshTokenFamily.isActive(tokenDoc.family);
   if (!familyActive) {
     await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
-    await recordActivity({
+    await recordRefreshTokenFamilyActivity({
       universityId: payload.universityId,
-      actorId: tokenDoc.userId,
+      actorUserId: tokenDoc.userId,
       action: ACTIVITY_ACTIONS.TOKEN_REUSE_DETECTED,
-      entityType: 'RefreshTokenFamily',
-      entityId: tokenDoc.family,
-      metadata: { reason: 'FAMILY_REVOKED' },
+      familyId: tokenDoc.family,
+      reason: 'FAMILY_REVOKED',
       context: activityContext,
     });
     throw new AppError(
@@ -580,13 +644,12 @@ export async function refresh(token, activityContext = {}) {
       { _id: refreshTokenDoc._id },
       { $set: { isRevoked: true, revokedAt: new Date() } }
     );
-    await recordActivity({
+    await recordRefreshTokenFamilyActivity({
       universityId: payload.universityId,
-      actorId: tokenDoc.userId,
+      actorUserId: tokenDoc.userId,
       action: ACTIVITY_ACTIONS.TOKEN_REUSE_DETECTED,
-      entityType: 'RefreshTokenFamily',
-      entityId: tokenDoc.family,
-      metadata: { reason: 'FAMILY_REVOKED_DURING_ROTATION' },
+      familyId: tokenDoc.family,
+      reason: 'FAMILY_REVOKED_DURING_ROTATION',
       context: activityContext,
     });
     throw new AppError(
@@ -596,13 +659,11 @@ export async function refresh(token, activityContext = {}) {
     );
   }
 
-  await recordActivity({
+  await recordRefreshTokenFamilyActivity({
     universityId: payload.universityId,
-    actorId: tokenDoc.userId,
+    actorUserId: tokenDoc.userId,
     action: ACTIVITY_ACTIONS.TOKEN_REFRESHED,
-    entityType: 'RefreshTokenFamily',
-    entityId: tokenDoc.family,
-    metadata: { deviceInfo: tokenDoc.deviceInfo || 'unknown' },
+    familyId: tokenDoc.family,
     context: activityContext,
   });
 
@@ -646,13 +707,11 @@ export async function logout(token, activityContext = {}) {
   // End the session: revoke the family so the rotated successor is invalidated too.
   await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
 
-  await recordActivity({
+  await recordRefreshTokenFamilyActivity({
     universityId: payload.universityId,
-    actorId: tokenDoc.userId,
+    actorUserId: tokenDoc.userId,
     action: ACTIVITY_ACTIONS.LOGOUT,
-    entityType: 'RefreshTokenFamily',
-    entityId: tokenDoc.family,
-    metadata: { deviceInfo: tokenDoc.deviceInfo || 'unknown' },
+    familyId: tokenDoc.family,
     context: activityContext,
   });
 }
@@ -1087,10 +1146,10 @@ export async function resetPassword({ token, newPassword }, activityContext = {}
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.PASSWORD_RESET_COMPLETED,
-    entityType: 'User',
-    entityId: user._id,
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
@@ -1163,10 +1222,10 @@ export async function changePassword(
 
   await recordActivity({
     universityId: updatedUser.universityId,
-    actorId: updatedUser._id,
+    actorUserId: updatedUser._id,
     action: ACTIVITY_ACTIONS.PASSWORD_CHANGED,
-    entityType: 'User',
-    entityId: updatedUser._id,
+    targetType: 'User',
+    targetId: updatedUser._id,
     context: activityContext,
   });
 
@@ -1206,11 +1265,10 @@ export async function requestAccountDeletion(
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.ACCOUNT_DELETION_REQUESTED,
-    entityType: 'User',
-    entityId: user._id,
-    metadata: { status: 'pending' },
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
@@ -1246,11 +1304,10 @@ export async function cancelAccountDeletionRequest(userId, activityContext = {})
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.ACCOUNT_DELETION_REQUEST_CANCELLED,
-    entityType: 'User',
-    entityId: user._id,
-    metadata: { status: 'cancelled' },
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
@@ -1318,11 +1375,11 @@ function mfaUserResponse(user) {
 async function recordMfaFailure(user, reason, activityContext) {
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.MFA_VERIFICATION_FAILED,
-    entityType: 'User',
-    entityId: user._id,
-    metadata: { reason },
+    targetType: 'User',
+    targetId: user._id,
+    reason,
     context: activityContext,
   });
 }
@@ -1409,10 +1466,10 @@ export async function startMfaEnrollment({ mfaToken }, activityContext = {}) {
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.MFA_ENROLLMENT_STARTED,
-    entityType: 'User',
-    entityId: user._id,
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
@@ -1519,10 +1576,10 @@ export async function confirmMfaEnrollment(
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.MFA_ENABLED,
-    entityType: 'User',
-    entityId: user._id,
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
@@ -1614,21 +1671,20 @@ export async function verifyMfaLogin(
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.MFA_VERIFICATION_SUCCEEDED,
-    entityType: 'User',
-    entityId: user._id,
-    metadata: { method },
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
   if (method === 'recovery') {
     await recordActivity({
       universityId: user.universityId,
-      actorId: user._id,
+      actorUserId: user._id,
       action: ACTIVITY_ACTIONS.MFA_RECOVERY_CODE_USED,
-      entityType: 'User',
-      entityId: user._id,
+      targetType: 'User',
+      targetId: user._id,
       context: activityContext,
     });
   }
@@ -1753,12 +1809,12 @@ export async function disableMfa(
     if (!updated) {
       await recordActivity({
         universityId: user.universityId,
-        actorId: user._id,
+        actorUserId: user._id,
         action: ACTIVITY_ACTIONS.MFA_VERIFICATION_FAILED,
-        entityType: 'User',
-        entityId: user._id,
+        targetType: 'User',
+        targetId: user._id,
         context: activityContext,
-        metadata: { method: 'recovery_code' },
+        reason: 'RECOVERY_CODE_INVALID',
       });
       throw new AppError('Invalid MFA code or recovery code', HTTP_STATUS.UNAUTHORIZED, 'INVALID_MFA_CODE');
     }
@@ -1797,10 +1853,10 @@ export async function disableMfa(
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.MFA_DISABLED,
-    entityType: 'User',
-    entityId: user._id,
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
@@ -1857,10 +1913,10 @@ export async function regenerateMfaRecoveryCodes(
 
   await recordActivity({
     universityId: user.universityId,
-    actorId: user._id,
+    actorUserId: user._id,
     action: ACTIVITY_ACTIONS.MFA_RECOVERY_CODES_REGENERATED,
-    entityType: 'User',
-    entityId: user._id,
+    targetType: 'User',
+    targetId: user._id,
     context: activityContext,
   });
 
