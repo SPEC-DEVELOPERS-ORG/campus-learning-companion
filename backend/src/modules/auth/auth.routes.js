@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { authController } from './auth.controller.js';
 import { authValidation } from './auth.validation.js';
 import { validate } from '../../shared/middleware/validate.middleware.js';
-import { authMiddleware } from '../../shared/middleware/auth.middleware.js';
+import { authMiddleware, optionalAuthMiddleware } from '../../shared/middleware/auth.middleware.js';
 import { csrfProtection } from '../../shared/middleware/csrf.middleware.js';
 import {
   loginRateLimiter,
@@ -162,7 +162,7 @@ router.get(
 
 router.post(
   '/mfa/disable',
-  authMiddleware,
+  optionalAuthMiddleware,
   mfaVerifyRateLimiter,
   validate(authValidation.disableMfa),
   authController.disableMfa

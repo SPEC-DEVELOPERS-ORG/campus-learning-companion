@@ -261,6 +261,33 @@ let databaseUri;
       }
     });
 
+    await runTest('Refresh rejects an inactive university without issuing new credentials', async () => {
+      const email = 'inactive-refresh@security-test.edu';
+      const loginResult = await createVerifiedUser(email);
+      const user = await User.findOne({ email });
+
+      try {
+        await University.updateOne({ _id: testUniversityId }, { $set: { isActive: false } });
+        let error;
+        try {
+          await authService.refresh(loginResult.refreshToken);
+        } catch (err) {
+          error = err;
+        }
+        assert.ok(error, 'Refresh must fail for an inactive university');
+        assert.strictEqual(error.statusCode, 400);
+        assert.strictEqual(error.code, 'UNIVERSITY_NOT_FOUND');
+
+        const activeTokens = await RefreshToken.countDocuments({
+          userId: user._id,
+          isRevoked: false,
+        });
+        assert.strictEqual(activeTokens, 0, 'No new active refresh token may be issued');
+      } finally {
+        await University.updateOne({ _id: testUniversityId }, { $set: { isActive: true } });
+      }
+    });
+
     await runTest('Family revocation invalidates access tokens carrying the family claim', async () => {
       const email = 'family-access-revocation@security-test.edu';
       const loginResult = await createVerifiedUser(email);

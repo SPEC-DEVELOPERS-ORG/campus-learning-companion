@@ -515,11 +515,11 @@ export const getMfaStatus = asyncHandler(async (req, res) => {
 });
 
 export const disableMfa = asyncHandler(async (req, res) => {
-  const { userId } = req.user;
-  const { password, code, recoveryCode } = req.validated.body;
+  const userId = req.user?.userId;
+  const { mfaToken, password, code, recoveryCode } = req.validated.body;
 
   const result = await authService.disableMfa(
-    { userId, password, code, recoveryCode },
+    { userId, mfaToken, password, code, recoveryCode },
     getActivityContext(req)
   );
 

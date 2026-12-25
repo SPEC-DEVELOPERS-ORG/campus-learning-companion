@@ -117,6 +117,18 @@ const userSchema = new mongoose.Schema(
       select: false,
     },
 
+    emailVerificationPendingToken: {
+      type: String,
+      default: null,
+      select: false,
+    },
+
+    emailVerificationPendingExpires: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+
     passwordResetToken: {
       type: String,
       default: null,
@@ -131,6 +143,18 @@ const userSchema = new mongoose.Schema(
     },
 
     passwordResetExpires: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+
+    passwordResetPendingToken: {
+      type: String,
+      default: null,
+      select: false,
+    },
+
+    passwordResetPendingExpires: {
       type: Date,
       default: null,
       select: false,
@@ -392,8 +416,12 @@ userSchema.methods.toJSON = function () {
   delete userObject.password;
   delete userObject.emailVerificationToken;
   delete userObject.emailVerificationExpires;
+  delete userObject.emailVerificationPendingToken;
+  delete userObject.emailVerificationPendingExpires;
   delete userObject.passwordResetToken;
   delete userObject.passwordResetExpires;
+  delete userObject.passwordResetPendingToken;
+  delete userObject.passwordResetPendingExpires;
   delete userObject.tokenVersion;
   delete userObject.mfaSecret;
   delete userObject.mfaPendingSecret;

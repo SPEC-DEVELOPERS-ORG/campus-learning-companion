@@ -207,6 +207,36 @@ export async function verifyEmail(token, { password } = {}) {
   // a registration submitter from choosing a password for someone else's email.
   const hashedPassword = await User.hashPassword(password);
 
+  // Look up the user by token (read-only) so the university policy can be
+  // enforced before the token is consumed.
+  const tokenCandidate = await User.findOne(
+    { emailVerificationToken: tokenHash },
+    'universityId email'
+  );
+  if (!tokenCandidate) {
+    throw new AppError(
+      'Invalid or expired verification token',
+      HTTP_STATUS.BAD_REQUEST,
+      'INVALID_VERIFICATION_TOKEN'
+    );
+  }
+
+  const candidateUniversity = await University.findById(tokenCandidate.universityId);
+  if (!candidateUniversity || !candidateUniversity.isActive) {
+    throw new AppError(
+      'University not found',
+      HTTP_STATUS.BAD_REQUEST,
+      'UNIVERSITY_NOT_FOUND'
+    );
+  }
+  if (!candidateUniversity.isEmailAllowed(tokenCandidate.email)) {
+    throw new AppError(
+      `This university requires a ${candidateUniversity.emailDomain} email address`,
+      HTTP_STATUS.BAD_REQUEST,
+      'EMAIL_NOT_ALLOWED'
+    );
+  }
+
   // Atomically verify email, replace the credential, and clear token
   // Prevents race conditions where multiple requests could verify simultaneously
   const user = await User.findOneAndUpdate(
@@ -223,8 +253,12 @@ export async function verifyEmail(token, { password } = {}) {
       $unset: {
         emailVerificationToken: 1,
         emailVerificationExpires: 1,
+        emailVerificationPendingToken: 1,
+        emailVerificationPendingExpires: 1,
         passwordResetToken: 1,
         passwordResetExpires: 1,
+        passwordResetPendingToken: 1,
+        passwordResetPendingExpires: 1,
       },
     },
     {
@@ -495,6 +529,15 @@ export async function refresh(token, activityContext = {}) {
     );
   }
 
+  // Credential issuance requires the university to remain active. This also
+  // makes refresh consistent with login and MFA completion.
+  try {
+    await assertUniversityActiveForUser(user);
+  } catch (error) {
+    await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
+    throw error;
+  }
+
   if (user.role === ROLES.ADMIN) {
     if (!user.mfaEnabled) {
       await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
@@ -624,6 +667,159 @@ export async function logout(token, activityContext = {}) {
  * - Only generates token for unverified users
  * - Invalidates previous verification token
  */
+/**
+ * Build a filter matching the observed credential generation.
+ *
+ * Legacy records without tokenVersion are treated as version 0.
+ *
+ * @param {*} value - Observed tokenVersion
+ * @returns {Object} MongoDB filter fragment
+ */
+function buildTokenVersionFilter(value) {
+  const version = normalizeStoredTokenVersion(value);
+  if (version === 0) {
+    return {
+      $or: [
+        { tokenVersion: 0 },
+        { tokenVersion: null },
+        { tokenVersion: { $exists: false } },
+      ],
+    };
+  }
+  return { tokenVersion: version };
+}
+
+/**
+ * Stage a newly generated delivery token while leaving the previously
+ * delivered token active until delivery succeeds.
+ *
+ * Staging is conditional on the observed active token and credential
+ * generation. If the token or credential generation changed meanwhile,
+ * this request must not replace or resurrect anything.
+ *
+ * @param {Object} user - User document observed before token generation
+ * @param {string} tokenHash - Hash of the new token
+ * @param {Date} expires - Expiry for the new token
+ * @param {string} tokenField - Active token hash field
+ * @param {string} pendingTokenField - Pending token hash field
+ * @param {string} pendingExpiresField - Pending expiry field
+ * @returns {Promise<boolean>} Whether the token was staged
+ */
+async function stageDeliveryToken(
+  user,
+  tokenHash,
+  expires,
+  tokenField,
+  pendingTokenField,
+  pendingExpiresField
+) {
+  const observedToken = user[tokenField] ?? null;
+  const result = await User.updateOne(
+    {
+      _id: user._id,
+      [tokenField]: observedToken,
+      ...buildTokenVersionFilter(user.tokenVersion),
+    },
+    {
+      $set: {
+        [pendingTokenField]: tokenHash,
+        [pendingExpiresField]: expires,
+      },
+    }
+  );
+  return result.matchedCount === 1;
+}
+
+/**
+ * Promote a delivered token to active.
+ *
+ * Activation is conditional on the credential generation (and any extra
+ * predicate), so a reset/credential change that happened during delivery
+ * cannot be undone by this request. The previous active token remains
+ * untouched on failure.
+ *
+ * @param {Object} user - User document observed before token generation
+ * @param {string} tokenHash - Hash of the delivered token
+ * @param {Date} expires - Expiry for the delivered token
+ * @param {string} tokenField - Active token hash field
+ * @param {string} expiresField - Active expiry field
+ * @param {string} pendingTokenField - Pending token hash field
+ * @param {string} pendingExpiresField - Pending expiry field
+ * @param {Object} [extraFilter={}] - Additional activation conditions
+ */
+async function activateDeliveredToken(
+  user,
+  tokenHash,
+  expires,
+  tokenField,
+  expiresField,
+  pendingTokenField,
+  pendingExpiresField,
+  extraFilter = {}
+) {
+  await User.updateOne(
+    {
+      _id: user._id,
+      ...extraFilter,
+      ...buildTokenVersionFilter(user.tokenVersion),
+    },
+    {
+      $set: {
+        [tokenField]: tokenHash,
+        [expiresField]: expires,
+      },
+    }
+  );
+
+  try {
+    await User.updateOne(
+      { _id: user._id, [pendingTokenField]: tokenHash },
+      { $unset: { [pendingTokenField]: 1, [pendingExpiresField]: 1 } }
+    );
+  } catch (cleanupError) {
+    console.error(
+      `Failed to clear pending ${pendingTokenField}:`,
+      cleanupError?.message || cleanupError
+    );
+  }
+}
+
+/**
+ * Roll back a failed delivery by discarding only this request's staged
+ * token. The previously delivered active token is never rewritten, so a
+ * consumed reset link cannot be restored.
+ *
+ * Rollback is conditional on the staged token and credential generation.
+ * Rollback failures are logged; the generic response is preserved.
+ *
+ * @param {Object} user - User document observed before token generation
+ * @param {string} tokenHash - Hash of the staged token to discard
+ * @param {string} pendingTokenField - Pending token hash field
+ * @param {string} pendingExpiresField - Pending expiry field
+ */
+async function discardPendingDeliveryToken(
+  user,
+  tokenHash,
+  pendingTokenField,
+  pendingExpiresField
+) {
+  try {
+    await User.updateOne(
+      {
+        _id: user._id,
+        [pendingTokenField]: tokenHash,
+        ...buildTokenVersionFilter(user.tokenVersion),
+      },
+      { $unset: { [pendingTokenField]: 1, [pendingExpiresField]: 1 } }
+    );
+  } catch (rollbackError) {
+    console.error(
+      `Failed to discard pending ${pendingTokenField}:`,
+      rollbackError?.message || rollbackError
+    );
+  }
+}
+
 export async function resendVerification({ email, universityId, deliver }) {
   const user = await User.findOne({ email, universityId }).select(
     '+emailVerificationToken +emailVerificationExpires'
@@ -638,18 +834,29 @@ export async function resendVerification({ email, universityId, deliver }) {
     };
   }
 
-  const previousToken = user.emailVerificationToken ?? null;
-  const previousExpires = user.emailVerificationExpires ?? null;
-
   // Generate new email verification token
   const verificationToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = User.hashToken(verificationToken);
   const expires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
 
-  await User.updateOne(
-    { _id: user._id },
-    { $set: { emailVerificationToken: tokenHash, emailVerificationExpires: expires } }
+  const staged = await stageDeliveryToken(
+    user,
+    tokenHash,
+    expires,
+    'emailVerificationToken',
+    'emailVerificationPendingToken',
+    'emailVerificationPendingExpires'
   );
+  if (!staged) {
+    return {
+      user: {
+        id: user._id,
+        email: user.email,
+        fullName: user.fullName,
+      },
+      verificationToken: null,
+    };
+  }
 
   if (typeof deliver === 'function') {
     let delivery;
@@ -664,16 +871,11 @@ export async function resendVerification({ email, universityId, deliver }) {
     }
 
     if (!delivery?.success) {
-      // Restore the previously delivered link when the replacement could not
-      // be delivered, unless another request already stored a newer token.
-      await User.updateOne(
-        { _id: user._id, emailVerificationToken: tokenHash },
-        {
-          $set: {
-            emailVerificationToken: previousToken,
-            emailVerificationExpires: previousExpires,
-          },
-        }
+      await discardPendingDeliveryToken(
+        user,
+        tokenHash,
+        'emailVerificationPendingToken',
+        'emailVerificationPendingExpires'
       );
       return {
         user: {
@@ -686,6 +888,17 @@ export async function resendVerification({ email, universityId, deliver }) {
       };
     }
   }
+
+  await activateDeliveredToken(
+    user,
+    tokenHash,
+    expires,
+    'emailVerificationToken',
+    'emailVerificationExpires',
+    'emailVerificationPendingToken',
+    'emailVerificationPendingExpires',
+    { emailVerified: false }
+  );
 
   return {
     user: {
@@ -726,18 +939,29 @@ export async function forgotPassword({ email, universityId, deliver }) {
     };
   }
 
-  const previousToken = user.passwordResetToken ?? null;
-  const previousExpires = user.passwordResetExpires ?? null;
-
   // Generate password reset token
   const resetToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = User.hashToken(resetToken);
   const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
 
-  await User.updateOne(
-    { _id: user._id },
-    { $set: { passwordResetToken: tokenHash, passwordResetExpires: expires } }
+  const staged = await stageDeliveryToken(
+    user,
+    tokenHash,
+    expires,
+    'passwordResetToken',
+    'passwordResetPendingToken',
+    'passwordResetPendingExpires'
   );
+  if (!staged) {
+    return {
+      user: {
+        id: user._id,
+        email: user.email,
+        fullName: user.fullName,
+      },
+      resetToken: null,
+    };
+  }
 
   if (typeof deliver === 'function') {
     let delivery;
@@ -752,15 +976,11 @@ export async function forgotPassword({ email, universityId, deliver }) {
     }
 
     if (!delivery?.success) {
-      // Keep a previously delivered reset link usable when replacement delivery fails.
-      await User.updateOne(
-        { _id: user._id, passwordResetToken: tokenHash },
-        {
-          $set: {
-            passwordResetToken: previousToken,
-            passwordResetExpires: previousExpires,
-          },
-        }
+      await discardPendingDeliveryToken(
+        user,
+        tokenHash,
+        'passwordResetPendingToken',
+        'passwordResetPendingExpires'
       );
       return {
         user: {
@@ -773,6 +993,16 @@ export async function forgotPassword({ email, universityId, deliver }) {
       };
     }
   }
+
+  await activateDeliveredToken(
+    user,
+    tokenHash,
+    expires,
+    'passwordResetToken',
+    'passwordResetExpires',
+    'passwordResetPendingToken',
+    'passwordResetPendingExpires'
+  );
 
   return {
     user: {
@@ -822,7 +1052,9 @@ export async function resetPassword({ token, newPassword }, activityContext = {}
       },
       $unset: {
         passwordResetToken: 1,
-        passwordResetExpires: 1
+        passwordResetExpires: 1,
+        passwordResetPendingToken: 1,
+        passwordResetPendingExpires: 1
       }
     },
     {
@@ -895,7 +1127,12 @@ export async function changePassword(
       $set: { password: hashedPassword },
       $inc: { tokenVersion: 1 },
       // Invalidate any outstanding password-reset link for this account.
-      $unset: { passwordResetToken: 1, passwordResetExpires: 1 },
+      $unset: {
+        passwordResetToken: 1,
+        passwordResetExpires: 1,
+        passwordResetPendingToken: 1,
+        passwordResetPendingExpires: 1,
+      },
     },
     {
       new: true,
@@ -1186,6 +1423,10 @@ export async function confirmMfaEnrollment(
 
   assertMfaTokenVersion(user, payload);
 
+  // Check the university is still active before the enrollment code is
+  // verified and credentials are issued.
+  await assertUniversityActiveForUser(user);
+
   if (!user.emailVerified) {
     throw new AppError(
       'Email not verified. Please verify your email before enrolling in MFA.',
@@ -1291,6 +1532,10 @@ export async function verifyMfaLogin(
 
   assertMfaTokenVersion(user, payload);
 
+  // Check the university is still active before any MFA factor is
+  // consumed or credentials are issued.
+  await assertUniversityActiveForUser(user);
+
   if (!user.emailVerified) {
     throw new AppError(
       'Email not verified. Please verify your email before completing MFA.',
@@ -1387,15 +1632,57 @@ export async function getMfaStatus(userId) {
 }
 
 export async function disableMfa(
-  { userId, password, code, recoveryCode },
+  { userId, mfaToken, password, code, recoveryCode },
   activityContext = {}
 ) {
-  const user = await User.findById(userId).select(
-    '+password +mfaSecret +mfaRecoveryCodes +mfaLastUsedTimeStep +mfaEnabledAt'
-  );
+  let user;
+  let requireCredentialGeneration = false;
+  const selectFields =
+    '+password +mfaSecret +mfaRecoveryCodes +mfaLastUsedTimeStep +mfaEnabledAt';
 
-  if (!user) {
-    throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+  if (userId) {
+    user = await User.findById(userId).select(selectFields);
+    if (!user) {
+      throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+    }
+  } else if (mfaToken) {
+    const payload = verifyMfaToken(mfaToken, 'mfa_login');
+    user = await User.findById(payload.userId).select(selectFields);
+    if (!user) {
+      throw new AppError('User not found', HTTP_STATUS.NOT_FOUND, 'USER_NOT_FOUND');
+    }
+
+    assertMfaTokenVersion(user, payload);
+    await assertUniversityActiveForUser(user);
+
+    if (!user.emailVerified) {
+      throw new AppError(
+        'Email not verified. Please verify your email before completing MFA.',
+        HTTP_STATUS.UNAUTHORIZED,
+        'EMAIL_NOT_VERIFIED'
+      );
+    }
+    if (user.role !== ROLES.ADMIN) {
+      throw new AppError(
+        'MFA is only required for Admin accounts',
+        HTTP_STATUS.FORBIDDEN,
+        'MFA_NOT_ALLOWED'
+      );
+    }
+    if (!user.mfaEnabled || !user.mfaSecret) {
+      throw new AppError('MFA is not enabled', HTTP_STATUS.BAD_REQUEST, 'MFA_NOT_ENABLED');
+    }
+
+    // A login-issued MFA token belongs to a credential generation. Disabling
+    // must not consume a factor or act on credentials after a reset/password
+    // change or another MFA disable.
+    requireCredentialGeneration = true;
+  } else {
+    throw new AppError(
+      'Access token is required',
+      HTTP_STATUS.UNAUTHORIZED,
+      'MISSING_ACCESS_TOKEN'
+    );
   }
 
   const isPasswordValid = await user.verifyPassword(password);
@@ -1410,6 +1697,10 @@ export async function disableMfa(
     };
   }
 
+  const credentialGenerationFilter = requireCredentialGeneration
+    ? buildTokenVersionFilter(user.tokenVersion)
+    : {};
+
   let revokeBeforeVersion;
 
   if (recoveryCode) {
@@ -1417,6 +1708,7 @@ export async function disableMfa(
     const updated = await User.findOneAndUpdate(
       {
         _id: user._id,
+        ...credentialGenerationFilter,
         mfaEnabled: true,
         mfaEnabledAt: user.mfaEnabledAt,
         mfaRecoveryCodes: hash,
@@ -1453,6 +1745,7 @@ export async function disableMfa(
     const disableResult = await User.updateOne(
       {
         _id: user._id,
+        ...credentialGenerationFilter,
         mfaEnabled: true,
         mfaEnabledAt: user.mfaEnabledAt,
       },
@@ -1517,8 +1810,28 @@ export async function regenerateMfaRecoveryCodes(
   await verifyMfaCode(user, { code }, activityContext);
 
   const recoveryCodes = generateRecoveryCodes();
-  user.mfaRecoveryCodes = recoveryCodes.map(hashRecoveryCode);
-  await user.save();
+
+  // Regenerate only if the observed MFA enrollment is still the current
+  // one; a newer enrollment must not be overwritten.
+  const updated = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      mfaEnabled: true,
+      mfaSecret: user.mfaSecret,
+      mfaPendingSecret: null,
+    },
+    {
+      $set: { mfaRecoveryCodes: recoveryCodes.map(hashRecoveryCode) },
+    }
+  );
+
+  if (!updated) {
+    throw new AppError(
+      'MFA enrollment changed. Please retry recovery code regeneration.',
+      HTTP_STATUS.CONFLICT,
+      'MFA_ENROLLMENT_CONFLICT'
+    );
+  }
 
   await recordActivity({
     universityId: user.universityId,
@@ -1806,6 +2119,22 @@ export async function getPublicProfile(targetUserId, requestingUniversityId) {
   }
 
   return user.getPublicProfile();
+}
+
+/**
+ * Assert the user's university still exists and is active.
+ *
+ * Used on credential-issuing paths (e.g. verifyMfaLogin) before any MFA
+ * factor is consumed.
+ *
+ * @param {Object} user - User document (needs universityId)
+ * @throws {AppError} 400 UNIVERSITY_NOT_FOUND
+ */
+async function assertUniversityActiveForUser(user) {
+  const university = await University.findById(user.universityId);
+  if (!university || !university.isActive) {
+    throw new AppError('University not found', HTTP_STATUS.BAD_REQUEST, 'UNIVERSITY_NOT_FOUND');
+  }
 }
 
 /**

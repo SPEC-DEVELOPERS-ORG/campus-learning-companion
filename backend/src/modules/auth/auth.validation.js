@@ -141,6 +141,7 @@ export const authValidation = {
   disableMfa: z.object({
     body: z
       .object({
+        mfaToken: tokenSchema.optional(),
         password: z.string().min(1, 'Password is required'),
         code: z.string().trim().regex(/^\d{6}$/, 'MFA code must be 6 digits').optional(),
         recoveryCode: z.string().trim().min(1, 'Recovery code is required').optional(),

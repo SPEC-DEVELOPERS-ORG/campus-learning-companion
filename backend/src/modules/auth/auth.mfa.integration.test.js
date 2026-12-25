@@ -418,6 +418,127 @@ function nextTotp(secret) {
         .expect(401);
     });
 
+    await runTest('MFA disable with an MFA temp token rejects missing factors and expired or wrong-purpose tokens', async () => {
+      const secret = generateTotpSecret();
+      const admin = await createAdmin('admin-disable-token-validation@mfa-test.edu', {
+        withMfa: true,
+        secret,
+        recoveryCodes: [RECOVERY_CODE],
+      });
+      const loginRes = await login(admin.email).expect(200);
+      const mfaToken = loginRes.body.data.mfaToken;
+      const stored = await User.findById(admin._id);
+      const tokenVersion = Number.isInteger(stored.tokenVersion) ? stored.tokenVersion : 0;
+
+      const missingFactor = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken, password: PASSWORD })
+        .expect(400);
+      assert(
+        missingFactor.body.error.code === 'VALIDATION_ERROR',
+        'Password alone must not disable MFA'
+      );
+
+      const expiredToken = jwt.sign(
+        { userId: admin._id.toString(), purpose: 'mfa_login', tkv: tokenVersion },
+        env.jwtAccessSecret,
+        { expiresIn: -10 }
+      );
+      const expiredRes = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken: expiredToken, password: PASSWORD, recoveryCode: RECOVERY_CODE })
+        .expect(401);
+      assert(expiredRes.body.error.code === 'INVALID_MFA_TOKEN', 'Expired MFA token must be rejected');
+
+      const wrongPurposeToken = jwt.sign(
+        { userId: admin._id.toString(), purpose: 'mfa_enrollment', tkv: tokenVersion },
+        env.jwtAccessSecret,
+        { expiresIn: '5m' }
+      );
+      const wrongPurposeRes = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken: wrongPurposeToken, password: PASSWORD, recoveryCode: RECOVERY_CODE })
+        .expect(401);
+      assert(
+        wrongPurposeRes.body.error.code === 'INVALID_MFA_TOKEN',
+        'Wrong-purpose MFA token must be rejected'
+      );
+
+      const unchanged = await User.findById(admin._id).select(
+        '+mfaRecoveryCodes +mfaEnabled +mfaSecret'
+      );
+      assert(unchanged.mfaEnabled === true, 'Rejected tokens must leave MFA enabled');
+      assert(
+        unchanged.mfaRecoveryCodes.includes(hashRecoveryCode(RECOVERY_CODE)),
+        'Rejected tokens must not consume the recovery code'
+      );
+
+      const success = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken, password: PASSWORD, recoveryCode: RECOVERY_CODE })
+        .expect(200);
+      assert(success.body.data.message.includes('MFA disabled'), 'Valid token should still disable MFA');
+    });
+
+    await runTest('MFA disable accepts a login-issued mfaToken with recovery code for a locked-out admin', async () => {
+      const secret = generateTotpSecret();
+      const admin = await createAdmin('admin-disable-token-recovery@mfa-test.edu', {
+        withMfa: true,
+        secret,
+        recoveryCodes: [RECOVERY_CODE],
+      });
+
+      const loginRes = await login(admin.email).expect(200);
+      const mfaToken = loginRes.body.data.mfaToken;
+      assert(typeof mfaToken === 'string', 'Login must return an MFA temp token');
+
+      const invalidPassword = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken, password: 'WrongPass123!', recoveryCode: RECOVERY_CODE })
+        .expect(400);
+      assert(
+        invalidPassword.body.error.code === 'INVALID_CURRENT_PASSWORD',
+        'Wrong password must be rejected'
+      );
+
+      const unchanged = await User.findById(admin._id).select(
+        '+mfaRecoveryCodes +mfaEnabled +mfaSecret'
+      );
+      assert(unchanged.mfaEnabled === true, 'Wrong password must leave MFA enabled');
+      assert(
+        unchanged.mfaRecoveryCodes.includes(hashRecoveryCode(RECOVERY_CODE)),
+        'Wrong password must not consume the recovery code'
+      );
+
+      const disableRes = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken, password: PASSWORD, recoveryCode: RECOVERY_CODE })
+        .expect(200);
+      assert(disableRes.body.data.message.includes('MFA disabled'), 'Disable message expected');
+
+      const stored = await User.findById(admin._id).select(
+        '+mfaRecoveryCodes +mfaEnabled +mfaSecret'
+      );
+      assert(stored.mfaEnabled === false, 'MFA must be disabled');
+      assert(stored.mfaSecret === null, 'MFA secret must be cleared');
+      assert(stored.mfaRecoveryCodes.length === 0, 'Recovery codes must be cleared');
+
+      const replay = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken, password: PASSWORD, recoveryCode: 'ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ' })
+        .expect(401);
+      assert(
+        replay.body.error.code === 'INVALID_MFA_TOKEN',
+        'MFA temp token must be invalidated after disabling MFA'
+      );
+
+      const nextLogin = await login(admin.email).expect(200);
+      assert(
+        nextLogin.body.data.mfaEnrollmentRequired === true,
+        'Admin must be required to enroll again'
+      );
+    });
+
     await runTest('Admin access tokens without an MFA claim are rejected', async () => {
       const secret = generateTotpSecret();
       const admin = await createAdmin('admin-bypass@mfa-test.edu', { withMfa: true, secret });
@@ -479,6 +600,102 @@ function nextTotp(secret) {
         .expect(401);
 
       assert(res.body.error.code === 'INVALID_ACCESS_TOKEN', 'Temporary MFA token must not be an access token');
+    });
+
+    await runTest('Inactive university is rejected before consuming MFA factors or issuing credentials', async () => {
+      const secret = generateTotpSecret();
+      const admin = await createAdmin('admin-inactive-university@mfa-test.edu', {
+        withMfa: true,
+        secret,
+        recoveryCodes: [RECOVERY_CODE],
+      });
+      const loginRes = await login(admin.email).expect(200);
+      const mfaToken = loginRes.body.data.mfaToken;
+
+      try {
+        await University.updateOne({ _id: universityId }, { $set: { isActive: false } });
+
+        const codeRes = await request(app)
+          .post('/api/v1/auth/mfa/verify')
+          .send({ mfaToken, code: generateTotp(secret) })
+          .expect(400);
+        assert(codeRes.body.error.code === 'UNIVERSITY_NOT_FOUND', 'Expected UNIVERSITY_NOT_FOUND');
+
+        const afterTotp = await User.findById(admin._id).select(
+          '+mfaLastUsedTimeStep +mfaRecoveryCodes'
+        );
+        assert(afterTotp.mfaLastUsedTimeStep === -1, 'TOTP code/time step must not be consumed');
+        assert(
+          afterTotp.mfaRecoveryCodes.includes(hashRecoveryCode(RECOVERY_CODE)),
+          'Recovery code must not be consumed by a TOTP attempt'
+        );
+
+        const recoveryRes = await request(app)
+          .post('/api/v1/auth/mfa/verify')
+          .send({ mfaToken, recoveryCode: RECOVERY_CODE })
+          .expect(400);
+        assert(
+          recoveryRes.body.error.code === 'UNIVERSITY_NOT_FOUND',
+          'Expected UNIVERSITY_NOT_FOUND'
+        );
+
+        const afterRecovery = await User.findById(admin._id).select(
+          '+mfaLastUsedTimeStep +mfaRecoveryCodes'
+        );
+        assert(afterRecovery.mfaLastUsedTimeStep === -1, 'Recovery attempt must not consume TOTP state');
+        assert(
+          afterRecovery.mfaRecoveryCodes.includes(hashRecoveryCode(RECOVERY_CODE)),
+          'Recovery code must not be consumed while university is inactive'
+        );
+
+        const disableRes = await request(app)
+          .post('/api/v1/auth/mfa/disable')
+          .send({ mfaToken, password: PASSWORD, recoveryCode: RECOVERY_CODE })
+          .expect(400);
+        assert(
+          disableRes.body.error.code === 'UNIVERSITY_NOT_FOUND',
+          'MFA disable must reject an inactive university'
+        );
+        const afterDisable = await User.findById(admin._id).select(
+          '+mfaRecoveryCodes +mfaEnabled +mfaSecret'
+        );
+        assert(afterDisable.mfaEnabled === true, 'MFA disable must not run for an inactive university');
+        assert(
+          afterDisable.mfaRecoveryCodes.includes(hashRecoveryCode(RECOVERY_CODE)),
+          'Disable attempt must not consume a recovery code while university is inactive'
+        );
+
+        const activeSessions = await RefreshToken.countDocuments({
+          userId: admin._id,
+          isRevoked: false,
+        });
+        assert(activeSessions === 0, 'No credential may be issued for an inactive university');
+      } finally {
+        await University.updateOne({ _id: universityId }, { $set: { isActive: true } });
+      }
+
+      const success = await request(app)
+        .post('/api/v1/auth/mfa/verify')
+        .send({ mfaToken, recoveryCode: RECOVERY_CODE })
+        .expect(200);
+      assert(typeof success.body.data.accessToken === 'string', 'Recovery code should still work');
+    });
+
+    await runTest('MFA disable is rate limited', async () => {
+      const mfaToken = 'rate-limit-disable-token';
+      for (let i = 0; i < 5; i += 1) {
+        const res = await request(app)
+          .post('/api/v1/auth/mfa/disable')
+          .send({ mfaToken, password: PASSWORD, recoveryCode: RECOVERY_CODE });
+        assert(res.status === 401, `Attempt ${i + 1} should be 401, got ${res.status}`);
+        assert(res.body.error.code === 'INVALID_MFA_TOKEN', 'Expected invalid MFA token');
+      }
+
+      const limited = await request(app)
+        .post('/api/v1/auth/mfa/disable')
+        .send({ mfaToken, password: PASSWORD, recoveryCode: RECOVERY_CODE })
+        .expect(429);
+      assert(limited.body.error.code === 'RATE_LIMIT_EXCEEDED', 'Expected rate limit');
     });
 
     await runTest('MFA verification is rate limited', async () => {

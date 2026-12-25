@@ -185,7 +185,7 @@ Content-Type: application/json
 - Response depends only on active university domain policy, never on whether an account exists.
 - Active universities with an exact matching `emailDomain` are returned first.
 - All other active universities with `settings.allowPersonalEmails=true` are also returned (deduplicated). `allowPersonalEmails` defaults to `false` and must be explicitly opted into.
-- Students are never admitted to a university that has not opted into personal-email enrollment.
+- Exact domain matches are admitted regardless of `allowPersonalEmails` (registration's `isEmailAllowed()` accepts an exact `emailDomain` match even when `allowPersonalEmails=false`); `allowPersonalEmails=true` additionally admits any email address.
 - Each eligible university returns `id`, `name`, `shortName` (if set), and `logo` (if set).
 - `id` is the value to pass as `universityId` to `/auth/register` and `/auth/login`.
 - Error: `400 VALIDATION_ERROR` for an invalid email.
@@ -514,7 +514,8 @@ Cookie: refreshToken=<cookie>; csrfToken=<cookie>
 - If family revocation fails before committing, the session may remain usable until revoked or it expires; retrying logout with the preserved cookie completes revocation.
 - Revoking the family also invalidates access tokens carrying that `familyId` on their next authenticated request (`TOKEN_REVOKED`).
 - Other devices use separate families and remain logged in.
-- Frontend should clear in-memory access/CSRF tokens and redirect to login.
+- After a successful logout (or a definitive failure such as a 401 token rejection), the frontend should clear in-memory access/CSRF tokens and redirect to login.
+- On a failed logout (e.g. a transient 5xx where the backend preserved the refresh cookie), show the error and allow retry; do not redirect or clear auth state before a definitive outcome.
 
 ---
 
@@ -826,10 +827,12 @@ Get a user's public profile. The authenticated user's own profile is served by `
 | POST | `/auth/mfa/enroll/verify` | MFA temp token | `{ mfaToken, code, deviceInfo? }` | `{ user, accessToken, refreshTokenExpiresAt, csrfToken, recoveryCodes }` |
 | POST | `/auth/mfa/verify` | MFA temp token | `{ mfaToken, code? , recoveryCode?, deviceInfo? }` | `{ user, accessToken, refreshTokenExpiresAt, csrfToken }` |
 | GET | `/auth/mfa/status` | Bearer | none | `{ enabled, recoveryCodesRemaining }` |
-| POST | `/auth/mfa/disable` | Bearer | `{ password, code? , recoveryCode? }` | `{ message }` |
+| POST | `/auth/mfa/disable` | Bearer or MFA temp token | `{ password, code? , recoveryCode? , mfaToken? }` | `{ message }` |
 | POST | `/auth/mfa/recovery-codes/regenerate` | Bearer | `{ password, code }` | `{ recoveryCodes }` |
 
-`code` is required for recovery-code regeneration and must be a current TOTP code; recovery codes cannot authorize regeneration. `code` or `recoveryCode` is required for MFA verification and disable. Recovery codes are returned once and are stored only as hashes. An administrator relying only on recovery codes should disable MFA (using password and a recovery code) and re-enroll rather than replace the set.
+`code` is required for recovery-code regeneration and must be a current TOTP code; recovery codes cannot authorize regeneration. `code` or `recoveryCode` is required for MFA verification and disable. Recovery codes are returned once and are stored only as hashes. An administrator relying only on recovery codes can disable MFA and re-enroll rather than replace the set.
+
+`POST /auth/mfa/disable` accepts either a Bearer session or a login-issued MFA temp token (`mfaToken` in the body, no Bearer required). The temp-token path validates token version, active university, verified email, Admin role, active MFA, and password before consuming a TOTP step or recovery code. Disabling increments `tokenVersion` and revokes all sessions, which also invalidates the temp token.
 
 Cookie attributes:
 - `refreshToken`: `HttpOnly`; `Path=/api/v1/auth`; `SameSite=Lax` in development and `SameSite=None; Secure` in production; expiry follows the refresh token.
@@ -956,13 +959,48 @@ const api = axios.create({
   withCredentials: true,
 });
 
-axios.interceptors.request.use((config) => {
+api.interceptors.request.use((config) => {
   const accessToken = getAccessToken(); // from context/state
   if (accessToken) {
     config.headers.Authorization = `Bearer ${accessToken}`;
   }
   return config;
 });
+
+const CSRF_RETRY_CODES = new Set(['CSRF_TOKEN_INVALID', 'CSRF_TOKEN_MISSING']);
+
+async function fetchCsrfToken() {
+  const csrfRes = await api.get('/auth/csrf-token', { withCredentials: true });
+  const csrfToken = csrfRes.data.data.csrfToken;
+  setCsrfToken(csrfToken);
+  return csrfToken;
+}
+
+// Use for CSRF-protected cookie requests (`/auth/refresh`, `/auth/logout`).
+// On a CSRF error, fetch a fresh token and retry once only.
+async function postWithCsrfRetry(url, body = {}, config = {}) {
+  const send = (csrfToken) =>
+    api.post(url, body, {
+      ...config,
+      withCredentials: true,
+      headers: { ...(config.headers || {}), 'X-CSRF-Token': csrfToken },
+    });
+
+  let csrfToken = getCsrfToken();
+  if (!csrfToken) {
+    csrfToken = await fetchCsrfToken();
+  }
+
+  try {
+    return await send(csrfToken);
+  } catch (error) {
+    if (!CSRF_RETRY_CODES.has(error.response?.data?.error?.code)) {
+      throw error;
+    }
+    const freshCsrfToken = await fetchCsrfToken();
+    return send(freshCsrfToken);
+  }
+}
 
 let refreshPromise = null;
 
@@ -972,21 +1010,7 @@ function refreshSession() {
       // getCsrfToken() returns the in-memory token from login/MFA/refresh responses.
       // Do not read the csrfToken cookie via document.cookie: its path is /api/v1/auth,
       // so frontend pages at `/` cannot access it.
-      let csrfToken = getCsrfToken();
-      if (!csrfToken) {
-        const csrfRes = await api.get('/auth/csrf-token', { withCredentials: true });
-        csrfToken = csrfRes.data.data.csrfToken;
-        setCsrfToken(csrfToken);
-      }
-
-      const { data } = await api.post(
-        '/auth/refresh',
-        {},
-        {
-          withCredentials: true,
-          headers: { 'X-CSRF-Token': csrfToken },
-        }
-      );
+      const { data } = await postWithCsrfRetry('/auth/refresh');
 
       setAccessToken(data.data.accessToken);
       setCsrfToken(data.data.csrfToken);
@@ -1011,7 +1035,7 @@ function refreshSession() {
   return refreshPromise;
 }
 
-axios.interceptors.response.use(
+api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config;
@@ -1026,7 +1050,7 @@ axios.interceptors.response.use(
       try {
         const refreshed = await refreshSession();
         originalRequest.headers.Authorization = `Bearer ${refreshed.accessToken}`;
-        return axios(originalRequest);
+        return api(originalRequest);
       } catch (refreshError) {
         if (refreshError.response?.status === 401) {
           // Definitive auth failure: redirect to login
@@ -1101,11 +1125,12 @@ function normalizeUser(user) {
 ### Logout Flow
 
 1. POST `/auth/logout` with `credentials: 'include'` and `X-CSRF-Token`
-2. Clear access token from memory
+2. On success (or a definitive failure such as a 401 token rejection), clear access token from memory
 3. Clear the CSRF token from memory
 4. Cancel refresh timer
 5. Clear auth context
 6. Redirect to login page
+On a failed logout (e.g. a transient 5xx where the backend preserved the refresh cookie), show the error and allow retry; do not redirect or clear auth state before a definitive outcome.
 
 ---
 

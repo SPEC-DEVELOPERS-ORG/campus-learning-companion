@@ -217,14 +217,15 @@ async function seed() {
           universityId: fixture.universityId,
         });
         if (existing) {
-          return existing;
+          return { user: existing, created: false };
         }
       }
-      return User.create(fixture);
+      const user = await User.create(fixture);
+      return { user, created: true };
     }
 
     // Create test users
-    const testUser = await ensureFixtureUser({
+    const testUserResult = await ensureFixtureUser({
       email: 'test@gmail.com',
       password: 'Password123!', // Will be hashed automatically
       fullName: 'Test User',
@@ -232,9 +233,9 @@ async function seed() {
       role: 'student',
       emailVerified: true, // Skip verification for dev
     });
-    console.log('✅ Ensured test user: test@gmail.com');
+    console.log(`✅ Ensured test user: ${testUserResult.user.email}`);
 
-    const testAdmin = await ensureFixtureUser({
+    const testAdminResult = await ensureFixtureUser({
       email: 'admin@gmail.com',
       password: 'Password123!',
       fullName: 'Test Admin',
@@ -242,19 +243,22 @@ async function seed() {
       role: 'admin',
       emailVerified: true,
     });
-    console.log('✅ Ensured test admin: admin@gmail.com');
+    console.log(`✅ Ensured test admin: ${testAdminResult.user.email}`);
 
-    console.log('\n📋 TEST CREDENTIALS:');
-    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-    console.log('University ID:', jimmaUniversity._id.toString());
-    console.log('University Name:', jimmaUniversity.name);
-    console.log('\nStudent Account:');
-    console.log('  Email: test@gmail.com');
-    console.log('  Password: Password123!');
-    console.log('\nAdmin Account:');
-    console.log('  Email: admin@gmail.com');
-    console.log('  Password: Password123!');
-    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
+    // Print default passwords only for accounts that were newly created.
+    const createdAccounts = [testUserResult, testAdminResult].filter((r) => r.created);
+    if (createdAccounts.length > 0) {
+      console.log('\n📋 TEST CREDENTIALS (newly created accounts only):');
+      console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+      console.log('University ID:', jimmaUniversity._id.toString());
+      console.log('University Name:', jimmaUniversity.name);
+      for (const { user } of createdAccounts) {
+        console.log(`${user.role === 'admin' ? 'Admin' : 'Student'} Account:`);
+        console.log(`  Email: ${user.email}`);
+        console.log('  Password: Password123!');
+      }
+      console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
+    }
 
     await mongoose.disconnect();
     console.log('✅ Seed complete');

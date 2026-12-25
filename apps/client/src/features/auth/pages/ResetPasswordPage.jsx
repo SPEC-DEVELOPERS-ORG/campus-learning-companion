@@ -28,12 +28,17 @@ export function ResetPasswordPage() {
       }
       return next;
     });
-    setSubmitState('idle');
-    setSubmitError('');
+    // Keep the pending submit state while a request is in flight so a field
+    // edit cannot re-enable submission during a pending request.
+    setSubmitState((prev) => (prev === 'submitting' ? prev : 'idle'));
+    setSubmitError((prev) => (prev === 'submitting' ? prev : ''));
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
+    if (submitState === 'submitting') {
+      return;
+    }
     const nextErrors = {
       password: validatePassword(values.password),
       confirmPassword: validatePasswordMatch(values.password, values.confirmPassword),

@@ -242,7 +242,19 @@ refreshTokenSchema.statics.revokeAllUserTokens = async function (
     ];
   }
 
-  const families = await this.distinct('family', tokenFilter);
+  // Family discovery must not filter on the per-token isRevoked flag:
+  // a family whose tokens were all revoked individually still needs its
+  // family document revoked. The version boundary still applies here so
+  // families with surviving sessions are not revoked.
+  const discoveryFilter = { userId };
+  if (Number.isInteger(beforeTokenVersion)) {
+    discoveryFilter.$or = [
+      { tokenVersion: { $lt: beforeTokenVersion } },
+      { tokenVersion: { $exists: false } },
+    ];
+  }
+
+  const families = await this.distinct('family', discoveryFilter);
 
   if (families.length > 0) {
     await RefreshTokenFamily.updateMany(

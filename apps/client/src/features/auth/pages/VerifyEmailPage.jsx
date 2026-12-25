@@ -38,12 +38,17 @@ export function VerifyEmailPage() {
       }
       return next;
     });
-    setSubmitState('idle');
-    setSubmitError('');
+    // Keep the pending submit state while a request is in flight so a field
+    // edit cannot re-enable submission during a pending request.
+    setSubmitState((prev) => (prev === 'submitting' ? prev : 'idle'));
+    setSubmitError((prev) => (prev === 'submitting' ? prev : ''));
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
+    if (submitState === 'submitting') {
+      return;
+    }
     if (!token) {
       setSubmitState('error');
       setSubmitError('This verification link is missing its token.');
@@ -75,12 +80,16 @@ export function VerifyEmailPage() {
     const { name, value } = event.target;
     setResendValues((prev) => ({ ...prev, [name]: value }));
     setResendErrors((prev) => ({ ...prev, [name]: '' }));
-    setResendState('idle');
-    setResendMessage('');
+    // Keep the pending resend state while a request is in flight.
+    setResendState((prev) => (prev === 'submitting' ? prev : 'idle'));
+    setResendMessage((prev) => (prev === 'submitting' ? prev : ''));
   }
 
   async function handleResend(event) {
     event.preventDefault();
+    if (resendState === 'submitting') {
+      return;
+    }
     const emailError = validateEmail(resendValues.email);
     const universityId = resendValues.universityId.trim();
     const universityIdError = /^[a-fA-F0-9]{24}$/.test(universityId)

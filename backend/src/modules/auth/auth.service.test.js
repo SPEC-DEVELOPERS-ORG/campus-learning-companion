@@ -30,6 +30,8 @@ import { University } from '../academic/university.model.js';
 import * as authService from './auth.service.js';
 import { env } from '../../config/env.js';
 import { getTestDatabaseUri } from '../../shared/utils/testDatabaseGuard.js';
+import { encryptMfaSecret } from './mfa.crypto.js';
+import { generateTotp, generateTotpSecret, hashRecoveryCode } from './totp.js';
 
 let testUniversityId;
 
@@ -83,7 +85,13 @@ let testUniversityId;
     await test11e_ResendVerification_ReturnsGenericSuccess_ForNonExistentUser();
     await test11f_ForgotPassword_RestoresPreviousToken_OnDeliveryFailure();
     await test11g_ResendVerification_RestoresPreviousToken_OnDeliveryFailure();
+    await test11h_ForgotPassword_DoesNotInstallAfterCredentialChange();
+    await test11i_ForgotPassword_OverlappingFailedDeliveriesKeepLastDeliveredToken();
+    await test11j_ResendVerification_OverlappingFailedDeliveriesKeepLastDeliveredToken();
+    await test11k_ForgotPassword_LogsRollbackFailuresAndKeepsGenericResponse();
     await test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens();
+    await test12b_RefreshClaimRace_DisableMfaWithoutMfaEnabledRevokesFamily();
+    await test12c_RecoveryCodeRegenerationRace_DoesNotOverwriteReenrolledCodes();
     await test13_VerifyAccessToken_DecodesValidToken();
     await test14_TokenRotation_MaintainsSameFamily();
 
@@ -843,6 +851,323 @@ let testUniversityId;
     });
   }
 
+  async function test11h_ForgotPassword_DoesNotInstallAfterCredentialChange() {
+    await runTest('Test 11h: ForgotPassword does not install a token after credential generation changes', async () => {
+      await User.deleteMany({ email: 'test11h@university.edu' });
+      const { verificationToken } = await authService.register({
+        email: 'test11h@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Race User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
+
+      const first = await authService.forgotPassword({
+        email: 'test11h@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => ({ success: true }),
+      });
+      if (!first.resetToken) throw new Error('First reset token should be delivered');
+
+      const originalUpdateOne = User.updateOne;
+      let enteredResolve;
+      let releaseResolve;
+      const entered = new Promise((resolve) => {
+        enteredResolve = resolve;
+      });
+      const release = new Promise((resolve) => {
+        releaseResolve = resolve;
+      });
+      let intercepted = false;
+
+      User.updateOne = async function (filter, update, options) {
+        const updates = update?.$set || {};
+        if (
+          !intercepted &&
+          (updates.passwordResetToken || updates.passwordResetPendingToken)
+        ) {
+          intercepted = true;
+          enteredResolve();
+          await release;
+        }
+        return originalUpdateOne.call(this, filter, update, options);
+      };
+
+      let pendingForgot;
+      try {
+        pendingForgot = authService.forgotPassword({
+          email: 'test11h@university.edu',
+          universityId: testUniversityId.toString(),
+          deliver: async () => ({ success: false }),
+        });
+        await entered;
+
+        // Consume the previous reset token and bump tokenVersion while the
+        // forgotPassword request is paused before staging its replacement.
+        await authService.resetPassword({
+          token: first.resetToken,
+          newPassword: 'NewerResetPass123!',
+        });
+
+        releaseResolve();
+        const failed = await pendingForgot;
+        if (failed.resetToken !== null) {
+          throw new Error('Stale reset token must not be exposed after credential change');
+        }
+      } finally {
+        User.updateOne = originalUpdateOne;
+        releaseResolve?.();
+        if (pendingForgot) {
+          await pendingForgot.catch(() => {});
+        }
+      }
+
+      const stored = await User.findOne({ email: 'test11h@university.edu' }).select(
+        '+passwordResetToken +passwordResetExpires +passwordResetPendingToken +passwordResetPendingExpires'
+      );
+      if (stored.passwordResetToken) {
+        throw new Error('A token staged before resetPassword must not become active');
+      }
+      if (stored.passwordResetPendingToken) {
+        throw new Error('No stale pending reset token may remain');
+      }
+
+      await authService.login({
+        email: 'test11h@university.edu',
+        password: 'NewerResetPass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      await User.deleteMany({ email: 'test11h@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test11i_ForgotPassword_OverlappingFailedDeliveriesKeepLastDeliveredToken() {
+    await runTest('Test 11i: ForgotPassword overlapping failed deliveries keep the last delivered reset token usable', async () => {
+      await User.deleteMany({ email: 'test11i@university.edu' });
+      const { verificationToken } = await authService.register({
+        email: 'test11i@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Overlap Reset User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
+
+      const first = await authService.forgotPassword({
+        email: 'test11i@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => ({ success: true }),
+      });
+      if (!first.resetToken) throw new Error('First reset token should be delivered');
+
+      let startFirstResolve;
+      let releaseFirstResolve;
+      const firstStarted = new Promise((resolve) => {
+        startFirstResolve = resolve;
+      });
+      const firstGate = new Promise((resolve) => {
+        releaseFirstResolve = resolve;
+      });
+      let startSecondResolve;
+      let releaseSecondResolve;
+      const secondStarted = new Promise((resolve) => {
+        startSecondResolve = resolve;
+      });
+      const secondGate = new Promise((resolve) => {
+        releaseSecondResolve = resolve;
+      });
+
+      const firstReplacement = authService.forgotPassword({
+        email: 'test11i@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => {
+          startFirstResolve();
+          await firstGate;
+          return { success: false, error: 'provider down' };
+        },
+      });
+      await firstStarted;
+
+      const secondReplacement = authService.forgotPassword({
+        email: 'test11i@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => {
+          startSecondResolve();
+          await secondGate;
+          return { success: false, error: 'provider down' };
+        },
+      });
+      await secondStarted;
+
+      releaseFirstResolve();
+      const firstResult = await firstReplacement;
+      releaseSecondResolve();
+      const secondResult = await secondReplacement;
+
+      if (
+        firstResult.resetToken !== null ||
+        firstResult.deliveryFailed !== true ||
+        secondResult.resetToken !== null ||
+        secondResult.deliveryFailed !== true
+      ) {
+        throw new Error('Failed overlapping deliveries must not expose replacement tokens');
+      }
+
+      await authService.resetPassword({
+        token: first.resetToken,
+        newPassword: 'OverlapResetPass123!',
+      });
+      await authService.login({
+        email: 'test11i@university.edu',
+        password: 'OverlapResetPass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      await User.deleteMany({ email: 'test11i@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
+  async function test11j_ResendVerification_OverlappingFailedDeliveriesKeepLastDeliveredToken() {
+    await runTest('Test 11j: ResendVerification overlapping failed deliveries keep the last delivered verification token usable', async () => {
+      await User.deleteMany({ email: 'test11j@university.edu' });
+      const { verificationToken: registrationToken } = await authService.register({
+        email: 'test11j@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Overlap Verify User',
+        universityId: testUniversityId.toString(),
+      });
+      if (!registrationToken) throw new Error('Registration token expected');
+
+      let startFirstResolve;
+      let releaseFirstResolve;
+      const firstStarted = new Promise((resolve) => {
+        startFirstResolve = resolve;
+      });
+      const firstGate = new Promise((resolve) => {
+        releaseFirstResolve = resolve;
+      });
+      let startSecondResolve;
+      let releaseSecondResolve;
+      const secondStarted = new Promise((resolve) => {
+        startSecondResolve = resolve;
+      });
+      const secondGate = new Promise((resolve) => {
+        releaseSecondResolve = resolve;
+      });
+
+      const firstReplacement = authService.resendVerification({
+        email: 'test11j@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => {
+          startFirstResolve();
+          await firstGate;
+          return { success: false, error: 'provider down' };
+        },
+      });
+      await firstStarted;
+
+      const secondReplacement = authService.resendVerification({
+        email: 'test11j@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => {
+          startSecondResolve();
+          await secondGate;
+          return { success: false, error: 'provider down' };
+        },
+      });
+      await secondStarted;
+
+      releaseFirstResolve();
+      const firstResult = await firstReplacement;
+      releaseSecondResolve();
+      const secondResult = await secondReplacement;
+
+      if (
+        firstResult.verificationToken !== null ||
+        firstResult.deliveryFailed !== true ||
+        secondResult.verificationToken !== null ||
+        secondResult.deliveryFailed !== true
+      ) {
+        throw new Error('Failed overlapping deliveries must not expose replacement tokens');
+      }
+
+      await authService.verifyEmail(registrationToken, { password: 'SecurePass123!' });
+
+      await User.deleteMany({ email: 'test11j@university.edu' });
+    });
+  }
+
+  async function test11k_ForgotPassword_LogsRollbackFailuresAndKeepsGenericResponse() {
+    await runTest('Test 11k: ForgotPassword logs rollback failures and keeps the generic response', async () => {
+      await User.deleteMany({ email: 'test11k@university.edu' });
+      const { verificationToken } = await authService.register({
+        email: 'test11k@university.edu',
+        password: 'SecurePass123!',
+        fullName: 'Rollback User',
+        universityId: testUniversityId.toString(),
+      });
+      await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
+
+      const first = await authService.forgotPassword({
+        email: 'test11k@university.edu',
+        universityId: testUniversityId.toString(),
+        deliver: async () => ({ success: true }),
+      });
+      if (!first.resetToken) throw new Error('First reset token should be delivered');
+
+      const originalUpdateOne = User.updateOne;
+      const originalConsoleError = console.error;
+      const logged = [];
+      console.error = (...args) => {
+        logged.push(args);
+      };
+      User.updateOne = async function (filter, update, options) {
+        if (update?.$unset?.passwordResetPendingToken) {
+          throw new Error('simulated rollback failure');
+        }
+        return originalUpdateOne.call(this, filter, update, options);
+      };
+
+      let failed;
+      try {
+        failed = await authService.forgotPassword({
+          email: 'test11k@university.edu',
+          universityId: testUniversityId.toString(),
+          deliver: async () => ({ success: false, error: 'provider down' }),
+        });
+      } finally {
+        User.updateOne = originalUpdateOne;
+        console.error = originalConsoleError;
+      }
+
+      if (failed.resetToken !== null || failed.deliveryFailed !== true) {
+        throw new Error('Rollback failure must keep the generic failed-delivery response');
+      }
+      if (
+        !logged.some((args) =>
+          args.some((arg) => typeof arg === 'string' && arg.includes('Failed to discard pending'))
+        )
+      ) {
+        throw new Error('Rollback failure must be logged');
+      }
+
+      await authService.resetPassword({
+        token: first.resetToken,
+        newPassword: 'RollbackSafePass123!',
+      });
+      await authService.login({
+        email: 'test11k@university.edu',
+        password: 'RollbackSafePass123!',
+        universityId: testUniversityId.toString(),
+      });
+
+      await User.deleteMany({ email: 'test11k@university.edu' });
+      await RefreshToken.deleteMany({});
+    });
+  }
+
   async function test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens() {
     await runTest('Test 12: ResetPassword updates password and revokes all tokens', async () => {
       await User.deleteMany({ email: 'test12@university.edu' });
@@ -904,6 +1229,251 @@ let testUniversityId;
       await User.deleteMany({ email: 'test12@university.edu' });
       await RefreshToken.deleteMany({});
     });
+  }
+
+  async function test12b_RefreshClaimRace_DisableMfaWithoutMfaEnabledRevokesFamily() {
+    await runTest(
+      'Test 12b: disableMfa with MFA already disabled revokes a family after refresh claims its last token',
+      async () => {
+        const email = 'test12b@university.edu';
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+        await RefreshTokenFamily.deleteMany({});
+
+        const { verificationToken } = await authService.register({
+          email,
+          password: 'SecurePass123!',
+          fullName: 'Refresh Race User',
+          universityId: testUniversityId.toString(),
+        });
+        await authService.verifyEmail(verificationToken, { password: 'SecurePass123!' });
+        const loginResult = await authService.login({
+          email,
+          password: 'SecurePass123!',
+          universityId: testUniversityId.toString(),
+        });
+        const user = await User.findOne({ email });
+
+        let enteredResolve;
+        let releaseResolve;
+        const entered = new Promise((resolve) => {
+          enteredResolve = resolve;
+        });
+        const release = new Promise((resolve) => {
+          releaseResolve = resolve;
+        });
+
+        const originalIsActive = RefreshTokenFamily.isActive;
+        let paused = false;
+        RefreshTokenFamily.isActive = async function (familyId) {
+          if (!paused) {
+            paused = true;
+            enteredResolve();
+            await release;
+          }
+          return originalIsActive.call(this, familyId);
+        };
+
+        let refreshOutcome;
+        try {
+          const refreshPromise = authService
+            .refresh(loginResult.refreshToken)
+            .then((value) => ({ status: 'fulfilled', value }))
+            .catch((error) => ({ status: 'rejected', error }));
+
+          await entered;
+
+          // At this point refresh has claimed the old token (isRevoked: true)
+          // but has not generated its successor.
+          const claimed = await RefreshToken.findOne({ userId: user._id });
+          if (!claimed || claimed.isRevoked !== true) {
+            throw new Error('Refresh must have claimed/revoked the old token before pause');
+          }
+
+          // MFA is not enabled for this user, so disableMfa performs only
+          // password verification and revokeAllUserTokens(user._id).
+          const disabled = await authService.disableMfa({
+            userId: user._id.toString(),
+            password: 'SecurePass123!',
+          });
+          if (!disabled?.message) {
+            throw new Error('disableMfa should return its generic success message');
+          }
+
+          releaseResolve();
+          refreshOutcome = await refreshPromise;
+        } finally {
+          RefreshTokenFamily.isActive = originalIsActive;
+          releaseResolve?.();
+        }
+
+        const usableTokens = await RefreshToken.countDocuments({
+          userId: user._id,
+          isRevoked: false,
+        });
+        if (usableTokens !== 0) {
+          throw new Error(`No usable token may remain after disableMfa, found ${usableTokens}`);
+        }
+
+        const activeFamilies = await RefreshTokenFamily.countDocuments({
+          userId: user._id,
+          revokedAt: null,
+        });
+        if (activeFamilies !== 0) {
+          throw new Error(`No active token family may remain after disableMfa, found ${activeFamilies}`);
+        }
+
+        if (refreshOutcome?.status !== 'rejected') {
+          throw new Error('Paused refresh must not issue a successor after disableMfa revokes the family');
+        }
+
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+        await RefreshTokenFamily.deleteMany({});
+      }
+    );
+  }
+
+  async function test12c_RecoveryCodeRegenerationRace_DoesNotOverwriteReenrolledCodes() {
+    await runTest(
+      'Test 12c: recovery-code regeneration racing disable and re-enroll cannot overwrite new codes',
+      async () => {
+        const email = 'test12c@university.edu';
+        const password = 'SecurePass123!';
+        const oldRecoveryCode = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE';
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+
+        const { user, verificationToken } = await authService.register({
+          email,
+          password,
+          fullName: 'MFA Race Admin',
+          universityId: testUniversityId.toString(),
+        });
+        await authService.verifyEmail(verificationToken, { password });
+
+        const oldSecret = generateTotpSecret();
+        await User.updateOne(
+          { _id: user.id },
+          {
+            $set: {
+              role: 'admin',
+              mfaEnabled: true,
+              mfaSecret: encryptMfaSecret(oldSecret),
+              mfaEnabledAt: new Date(),
+              mfaLastUsedTimeStep: -1,
+              mfaRecoveryCodes: [hashRecoveryCode(oldRecoveryCode)],
+            },
+          }
+        );
+
+        const originalFindOneAndUpdate = User.findOneAndUpdate;
+        let enteredResolve;
+        let releaseResolve;
+        const entered = new Promise((resolve) => {
+          enteredResolve = resolve;
+        });
+        const release = new Promise((resolve) => {
+          releaseResolve = resolve;
+        });
+        let paused = false;
+
+        User.findOneAndUpdate = async function (filter, update, options) {
+          if (
+            !paused &&
+            filter?.mfaEnabled === true &&
+            filter?.mfaPendingSecret === null &&
+            filter?.mfaSecret !== undefined &&
+            Object.prototype.hasOwnProperty.call(update?.$set || {}, 'mfaRecoveryCodes')
+          ) {
+            paused = true;
+            enteredResolve();
+            await release;
+          }
+          return originalFindOneAndUpdate.call(this, filter, update, options);
+        };
+
+        let regenerationOutcome;
+        let newRecoveryCodes;
+        try {
+          const regenerationPromise = authService
+            .regenerateMfaRecoveryCodes({
+              userId: user.id.toString(),
+              password,
+              code: generateTotp(oldSecret, { time: Date.now() + 30000 }),
+            })
+            .then((value) => ({ status: 'fulfilled', value }))
+            .catch((error) => ({ status: 'rejected', error }));
+
+          await entered;
+
+          // Old request has verified password/TOTP and observed the old
+          // enrollment, but has not persisted its replacement recovery codes.
+          await authService.disableMfa({
+            userId: user.id.toString(),
+            password,
+            recoveryCode: oldRecoveryCode,
+          });
+
+          const reEnrollmentLogin = await authService.login({
+            email,
+            password,
+            universityId: testUniversityId.toString(),
+          });
+          if (!reEnrollmentLogin.mfaEnrollmentRequired) {
+            throw new Error('Admin must require MFA enrollment after disable');
+          }
+
+          const enrollment = await authService.startMfaEnrollment({
+            mfaToken: reEnrollmentLogin.mfaToken,
+          });
+          const newSecret = enrollment.secret;
+          const confirmation = await authService.confirmMfaEnrollment({
+            mfaToken: reEnrollmentLogin.mfaToken,
+            code: generateTotp(newSecret),
+            deviceInfo: 'race-test',
+          });
+          newRecoveryCodes = confirmation.recoveryCodes;
+
+          releaseResolve();
+          regenerationOutcome = await regenerationPromise;
+        } finally {
+          User.findOneAndUpdate = originalFindOneAndUpdate;
+          releaseResolve?.();
+        }
+
+        if (regenerationOutcome?.status !== 'rejected') {
+          throw new Error('Old regeneration request must fail after disable + re-enroll');
+        }
+        if (regenerationOutcome.error.code !== 'MFA_ENROLLMENT_CONFLICT') {
+          throw new Error(`Expected MFA_ENROLLMENT_CONFLICT, got ${regenerationOutcome.error.code}`);
+        }
+
+        const stored = await User.findById(user.id).select('+mfaRecoveryCodes');
+        const sortedStored = [...stored.mfaRecoveryCodes].sort();
+        const sortedExpected = newRecoveryCodes.map(hashRecoveryCode).sort();
+        if (JSON.stringify(sortedStored) !== JSON.stringify(sortedExpected)) {
+          throw new Error('Old regeneration request overwrote the re-enrolled recovery codes');
+        }
+
+        const finalLogin = await authService.login({
+          email,
+          password,
+          universityId: testUniversityId.toString(),
+        });
+        const verified = await authService.verifyMfaLogin({
+          mfaToken: finalLogin.mfaToken,
+          recoveryCode: newRecoveryCodes[0],
+        });
+        if (!verified.accessToken) {
+          throw new Error('New recovery code must remain usable after the raced regeneration');
+        }
+
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+        await RefreshTokenFamily.deleteMany({});
+      }
+    );
   }
 
   async function test13_VerifyAccessToken_DecodesValidToken() {

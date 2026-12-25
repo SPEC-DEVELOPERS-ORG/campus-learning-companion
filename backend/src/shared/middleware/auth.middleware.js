@@ -57,3 +57,22 @@ export async function authMiddleware(req, _res, next) {
     );
   }
 }
+
+/**
+ * Optional JWT authentication middleware.
+ *
+ * When an Authorization header is present, it is verified exactly like
+ * authMiddleware. When absent, the request continues unauthenticated so a
+ * route can accept another credential (for example, an MFA temp token).
+ *
+ * @param {Object} req - Express request
+ * @param {Object} _res - Express response
+ * @param {Function} next - Express next function
+ */
+export async function optionalAuthMiddleware(req, _res, next) {
+  if (!req.headers.authorization) {
+    next();
+    return;
+  }
+  return authMiddleware(req, _res, next);
+}
