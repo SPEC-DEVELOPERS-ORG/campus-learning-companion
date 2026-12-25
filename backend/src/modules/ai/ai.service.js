@@ -33,7 +33,7 @@ export async function ask({ question, requestId, signal } = {}) {
 
     return { answer };
   } catch (error) {
-    if (error?.name === 'AbortError') {
+    if (error?.name === 'AbortError' || error?.statusCode === 429) {
       throw error;
     }
 
@@ -79,7 +79,7 @@ export async function* askStream({ question, requestId, signal } = {}) {
       throw new Error('AI provider returned an empty stream.');
     }
   } catch (error) {
-    if (error?.name === 'AbortError') {
+    if (error?.name === 'AbortError' || error?.statusCode === 429) {
       throw error;
     }
 

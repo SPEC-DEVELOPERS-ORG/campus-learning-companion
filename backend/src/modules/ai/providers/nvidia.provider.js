@@ -1,5 +1,27 @@
 import { env } from '../../../config/env.js';
 import { buildNexoraMessages } from '../ai.knowledge.js';
+import { AppError } from '../../../shared/errors/AppError.js';
+import { HTTP_STATUS } from '../../../shared/constants/statusCodes.js';
+
+let activeProviderRequests = 0;
+
+function acquireProviderSlot() {
+  const limit = env.aiMaxConcurrentRequests || 10;
+  if (activeProviderRequests >= limit) {
+    throw new AppError(
+      'AI provider is currently busy. Please try again later.',
+      HTTP_STATUS.TOO_MANY_REQUESTS,
+      'AI_PROVIDER_BUSY'
+    );
+  }
+  activeProviderRequests += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeProviderRequests = Math.max(0, activeProviderRequests - 1);
+  };
+}
 
 export const NVIDIA_MAX_TOKENS = 2048;
 // 2048 output tokens can produce several hundred kilobytes of UTF-8 text.
@@ -91,7 +113,7 @@ async function readResponseJsonWithBudget(response, timeoutPromise) {
 
       bytes += value.byteLength;
       if (bytes > NVIDIA_RESPONSE_MAX_BYTES) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         reader.releaseLock?.();
         throw createResponseSizeError();
       }
@@ -195,6 +217,10 @@ function createSseFrameParser(onFrame) {
         return;
       }
 
+      if (breakIndex > MAX_SSE_LINE_LENGTH) {
+        throw createSseLimitError();
+      }
+
       // Hold back a trailing CR because it may be the first half of CRLF split across chunks.
       if (!final && buffer[breakIndex] === '\r' && breakIndex === buffer.length - 1) {
         scanIndex = breakIndex;
@@ -280,6 +306,7 @@ export async function generateAnswer({ question, signal } = {}) {
   }
 
   const baseUrl = assertSecureBaseUrl();
+  const releaseSlot = acquireProviderSlot();
 
   const controller = new AbortController();
   const timeoutError = createTimeoutError();
@@ -348,6 +375,22 @@ export async function generateAnswer({ question, signal } = {}) {
       throw error;
     }
 
+    if (response.status === 202) {
+      await cancelResponseBody(response);
+      throw createProviderError(
+        'The NVIDIA API returned an unexpected pending response.',
+        'NvidiaPendingResponseError'
+      );
+    }
+
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      throw createProviderError(
+        `The NVIDIA API request failed with status ${response.status}.`,
+        'NvidiaHttpError'
+      );
+    }
+
     let payload;
     try {
       payload = await Promise.race([
@@ -372,30 +415,6 @@ export async function generateAnswer({ question, signal } = {}) {
       throw createProviderError(
         'The NVIDIA API returned malformed JSON.',
         'NvidiaResponseParseError'
-      );
-    }
-
-    if (response.status === 202) {
-      try {
-        await response.body?.cancel?.();
-      } catch {
-        // Ignore cleanup errors for rejected upstream responses.
-      }
-      throw createProviderError(
-        'The NVIDIA API returned an unexpected pending response.',
-        'NvidiaPendingResponseError'
-      );
-    }
-
-    if (!response.ok) {
-      try {
-        await response.body?.cancel?.();
-      } catch {
-        // Ignore cleanup errors for rejected upstream responses.
-      }
-      throw createProviderError(
-        `The NVIDIA API request failed with status ${response.status}.`,
-        'NvidiaHttpError'
       );
     }
 
@@ -426,6 +445,7 @@ export async function generateAnswer({ question, signal } = {}) {
 
     throw createProviderError('The NVIDIA API request failed.', 'NvidiaNetworkError');
   } finally {
+    releaseSlot();
     clearTimeout(timerId);
     if (signal) {
       signal.removeEventListener('abort', onExternalAbort);
@@ -449,6 +469,7 @@ export async function* generateAnswerStream({ question, signal } = {}) {
   }
 
   const baseUrl = assertSecureBaseUrl();
+  const releaseSlot = acquireProviderSlot();
   const controller = new AbortController();
   const timeoutError = createTimeoutError();
   let didTimeout = false;
@@ -628,7 +649,7 @@ export async function* generateAnswerStream({ question, signal } = {}) {
 
       responseBytes += value.byteLength;
       if (responseBytes > NVIDIA_RESPONSE_MAX_BYTES) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         throw createResponseSizeError();
       }
 
@@ -718,6 +739,7 @@ export async function* generateAnswerStream({ question, signal } = {}) {
       } catch {
         // Ignore release errors if the reader is already closed.
       }
+      releaseSlot();
     }
   }
 }

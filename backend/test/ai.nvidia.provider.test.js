@@ -1,3 +1,4 @@
+import { generateAnswerStream } from "../src/modules/ai/providers/nvidia.provider.js";
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { env } from '../src/config/env.js';
@@ -752,6 +753,118 @@ test('timer is cleared after network failure', async () => {
     globalThis.fetch = originalFetch;
     globalThis.setTimeout = originalSetTimeout;
     globalThis.clearTimeout = originalClearTimeout;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia provider classifies HTTP 503 empty/HTML and HTTP 202 non-JSON before JSON parsing', async () => {
+  const savedEnv = saveEnv();
+  configureNvidiaEnv();
+  const originalFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = async () => new Response('', { status: 503 });
+    await assert.rejects(
+      () => generateAnswer({ question: 'test' }),
+      (err) => err?.name === 'NvidiaHttpError'
+    );
+
+    globalThis.fetch = async () => new Response('<html>503</html>', { status: 503 });
+    await assert.rejects(
+      () => generateAnswer({ question: 'test' }),
+      (err) => err?.name === 'NvidiaHttpError'
+    );
+
+    globalThis.fetch = async () => new Response('pending', { status: 202 });
+    await assert.rejects(
+      () => generateAnswer({ question: 'test' }),
+      (err) => err?.name === 'NvidiaPendingResponseError'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia provider reports NvidiaResponseSizeError even if reader.cancel never settles', async () => {
+  const savedEnv = saveEnv();
+  configureNvidiaEnv();
+  const originalFetch = globalThis.fetch;
+
+  try {
+    const oversized = new Uint8Array(1024 * 1024 + 10);
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          return {
+            async read() {
+              return { value: oversized, done: false };
+            },
+            cancel() {
+              return new Promise(() => {});
+            },
+            releaseLock() {},
+          };
+        },
+      },
+    });
+
+    await assert.rejects(
+      () => generateAnswer({ question: 'test' }),
+      (err) => err?.name === 'NvidiaResponseSizeError'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia provider enforces shared admission control across JSON and SSE and releases capacity', async () => {
+  const savedEnv = saveEnv();
+  configureNvidiaEnv();
+  const prevLimit = env.aiMaxConcurrentRequests;
+  env.aiMaxConcurrentRequests = 1;
+  const originalFetch = globalThis.fetch;
+
+  let resolveFirst;
+  const firstGate = new Promise((r) => {
+    resolveFirst = r;
+  });
+
+  try {
+    globalThis.fetch = async () => {
+      await firstGate;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const p1 = generateAnswer({ question: 'first' });
+
+    await assert.rejects(
+      () => generateAnswer({ question: 'second-json' }),
+      (err) => err?.statusCode === 429 && err?.code === 'AI_PROVIDER_BUSY'
+    );
+
+    const streamIter = generateAnswerStream({ question: 'second-sse' });
+    await assert.rejects(
+      () => streamIter.next(),
+      (err) => err?.statusCode === 429 && err?.code === 'AI_PROVIDER_BUSY'
+    );
+
+    resolveFirst();
+    assert.equal(await p1, 'ok');
+
+    // Capacity should be released now
+    const p2 = generateAnswer({ question: 'after-release' });
+    assert.equal(await p2, 'ok');
+  } finally {
+    env.aiMaxConcurrentRequests = prevLimit;
+    globalThis.fetch = originalFetch;
     restoreEnv(savedEnv);
   }
 });

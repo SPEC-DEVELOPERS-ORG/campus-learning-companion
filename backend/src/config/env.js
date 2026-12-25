@@ -32,4 +32,5 @@ export const env = {
   aiBaseUrl: readString(process.env.AI_BASE_URL).replace(/\/+$/, '') || DEFAULT_AI_BASE_URL,
   aiApiKey: readString(process.env.AI_API_KEY),
   aiTimeoutMs: parsePositiveInteger(process.env.AI_TIMEOUT_MS, DEFAULT_AI_TIMEOUT_MS),
+  aiMaxConcurrentRequests: parsePositiveInteger(process.env.AI_MAX_CONCURRENT_REQUESTS, 10),
 };

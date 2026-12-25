@@ -1018,3 +1018,22 @@ test('nvidia stream parses a long line across many small chunks with mixed line 
     restoreEnv(savedEnv);
   }
 });
+
+test('nvidia stream rejects oversized unterminated line with trailing CR', async () => {
+  const savedEnv = saveEnv();
+  configureNvidiaEnv();
+  const originalFetch = globalThis.fetch;
+  const oversizedLine = `${'a'.repeat(64 * 1024 + 1)}\r`;
+
+  globalThis.fetch = async () => sseResponse([oversizedLine]);
+
+  try {
+    await assert.rejects(
+      () => collect(generateNvidiaStream({ question: TEST_QUESTION })),
+      (err) => err?.name === 'NvidiaResponseParseError'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
