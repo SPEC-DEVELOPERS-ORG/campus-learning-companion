@@ -4,6 +4,8 @@ import {
   resolveSeedMode,
   resolveSeedTarget,
   assertDatabaseState,
+  formatCreatedAccountCredentialLines,
+  formatUniversityIdLine,
   WIPE_ORDER,
 } from './seed-dev.js';
 
@@ -131,6 +133,39 @@ test('assertDatabaseState allows non-empty database only in WIPE mode', () => {
   assert.doesNotThrow(() =>
     assertDatabaseState({ universityCount: 3, userCount: 5, seedMode: 'wipe' })
   );
+});
+
+test('seed credential formatter prints passwords only for newly created accounts', () => {
+  const createdLines = formatCreatedAccountCredentialLines(
+    {
+      created: true,
+      user: { email: 'admin@gmail.com', role: 'admin' },
+    },
+    'Password123!'
+  );
+  assert.ok(createdLines.some((line) => line.includes('Admin')));
+  assert.ok(createdLines.some((line) => line.includes('admin@gmail.com')));
+  assert.ok(createdLines.some((line) => line.includes('Password123!')));
+
+  assert.deepStrictEqual(
+    formatCreatedAccountCredentialLines(
+      {
+        created: false,
+        user: { email: 'existing@gmail.com', role: 'student' },
+      },
+      'Password123!'
+    ),
+    []
+  );
+});
+
+test('seed university formatter always includes the university ID', () => {
+  const line = formatUniversityIdLine({
+    name: 'Jimma University',
+    _id: '507f1f77bcf86cd799439011',
+  });
+  assert.ok(line.includes('Jimma University'));
+  assert.ok(line.includes('507f1f77bcf86cd799439011'));
 });
 
 test('WIPE_ORDER deletes dependent records before their parents', () => {

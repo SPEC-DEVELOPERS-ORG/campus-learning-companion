@@ -430,6 +430,21 @@ export async function refresh(token, activityContext = {}) {
     throw new AppError('Invalid or expired refresh token', HTTP_STATUS.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN');
   }
 
+  // Check the university before claiming the token so a transient lookup
+  // failure leaves the session and refresh token usable. Revoke the family
+  // only when the university is definitely missing or inactive.
+  try {
+    await assertUniversityActive(universityId);
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'UNIVERSITY_NOT_FOUND') {
+      const existingToken = await RefreshToken.findOne({ tokenId });
+      if (existingToken) {
+        await RefreshToken.revokeFamily(existingToken.family, existingToken.userId);
+      }
+    }
+    throw error;
+  }
+
   // Atomically claim the refresh token (prevents race conditions)
   // Uses findOneAndUpdate to ensure only one concurrent request can claim the token
   const tokenDoc = await RefreshToken.findOneAndUpdate(
@@ -527,15 +542,6 @@ export async function refresh(token, activityContext = {}) {
       HTTP_STATUS.UNAUTHORIZED,
       'TOKEN_REVOKED'
     );
-  }
-
-  // Credential issuance requires the university to remain active. This also
-  // makes refresh consistent with login and MFA completion.
-  try {
-    await assertUniversityActiveForUser(user);
-  } catch (error) {
-    await RefreshToken.revokeFamily(tokenDoc.family, tokenDoc.userId);
-    throw error;
   }
 
   if (user.role === ROLES.ADMIN) {
@@ -746,6 +752,7 @@ async function stageDeliveryToken(
  * @param {string} pendingTokenField - Pending token hash field
  * @param {string} pendingExpiresField - Pending expiry field
  * @param {Object} [extraFilter={}] - Additional activation conditions
+ * @returns {Promise<boolean>} Whether the token was activated
  */
 async function activateDeliveredToken(
   user,
@@ -757,7 +764,7 @@ async function activateDeliveredToken(
   pendingExpiresField,
   extraFilter = {}
 ) {
-  await User.updateOne(
+  const activation = await User.updateOne(
     {
       _id: user._id,
       ...extraFilter,
@@ -782,6 +789,8 @@ async function activateDeliveredToken(
       cleanupError?.message || cleanupError
     );
   }
+
+  return activation.matchedCount === 1;
 }
 
 /**
@@ -889,7 +898,7 @@ export async function resendVerification({ email, universityId, deliver }) {
     }
   }
 
-  await activateDeliveredToken(
+  const activated = await activateDeliveredToken(
     user,
     tokenHash,
     expires,
@@ -906,7 +915,7 @@ export async function resendVerification({ email, universityId, deliver }) {
       email: user.email,
       fullName: user.fullName,
     },
-    verificationToken,
+    verificationToken: activated ? verificationToken : null,
   };
 }
 
@@ -994,7 +1003,7 @@ export async function forgotPassword({ email, universityId, deliver }) {
     }
   }
 
-  await activateDeliveredToken(
+  const activated = await activateDeliveredToken(
     user,
     tokenHash,
     expires,
@@ -1010,7 +1019,7 @@ export async function forgotPassword({ email, universityId, deliver }) {
       email: user.email,
       fullName: user.fullName,
     },
-    resetToken,
+    resetToken: activated ? resetToken : null,
   };
 }
 
@@ -1348,10 +1357,15 @@ async function verifyMfaCode(user, { code, recoveryCode }, activityContext = {})
   const claimed = await User.findOneAndUpdate(
     {
       _id: user._id,
-      $or: [
-        { mfaLastUsedTimeStep: { $lt: timeStep } },
-        { mfaLastUsedTimeStep: null },
-        { mfaLastUsedTimeStep: { $exists: false } },
+      $and: [
+        buildTokenVersionFilter(user.tokenVersion),
+        {
+          $or: [
+            { mfaLastUsedTimeStep: { $lt: timeStep } },
+            { mfaLastUsedTimeStep: null },
+            { mfaLastUsedTimeStep: { $exists: false } },
+          ],
+        },
       ],
     },
     { $set: { mfaLastUsedTimeStep: timeStep } },
@@ -1818,7 +1832,6 @@ export async function regenerateMfaRecoveryCodes(
       _id: user._id,
       mfaEnabled: true,
       mfaSecret: user.mfaSecret,
-      mfaPendingSecret: null,
     },
     {
       $set: { mfaRecoveryCodes: recoveryCodes.map(hashRecoveryCode) },
@@ -2130,11 +2143,15 @@ export async function getPublicProfile(targetUserId, requestingUniversityId) {
  * @param {Object} user - User document (needs universityId)
  * @throws {AppError} 400 UNIVERSITY_NOT_FOUND
  */
-async function assertUniversityActiveForUser(user) {
-  const university = await University.findById(user.universityId);
+async function assertUniversityActive(universityId) {
+  const university = await University.findById(universityId);
   if (!university || !university.isActive) {
     throw new AppError('University not found', HTTP_STATUS.BAD_REQUEST, 'UNIVERSITY_NOT_FOUND');
   }
+}
+
+async function assertUniversityActiveForUser(user) {
+  await assertUniversityActive(user.universityId);
 }
 
 /**

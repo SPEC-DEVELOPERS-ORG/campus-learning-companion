@@ -263,6 +263,45 @@ function refreshRequest(refreshCookie, csrf, origin = ORIGIN) {
       assert(typeof retry.body.data.accessToken === 'string', 'Preserved cookie must still refresh');
     });
 
+    await runTest('Transient university lookup failure preserves the refresh cookie and token family', async () => {
+      const user = await createUser('transient-university@cookie-test.edu');
+      const session = await loginAgent(user.email);
+      const refreshPayload = jwt.decode(session.refreshCookie.replace(/^refreshToken=/, ''));
+      const originalFindById = University.findById;
+      let hasFailed = false;
+
+      University.findById = function (...args) {
+        if (!hasFailed) {
+          hasFailed = true;
+          return Promise.reject(new Error('synthetic transient university lookup failure'));
+        }
+        return originalFindById.apply(this, args);
+      };
+
+      let failed;
+      try {
+        failed = await session.agent
+          .post('/api/v1/auth/refresh')
+          .set('origin', ORIGIN)
+          .set('x-csrf-token', session.csrfToken)
+          .expect(500);
+      } finally {
+        University.findById = originalFindById;
+      }
+
+      assert(hasFailed, 'Expected the university lookup to fail once');
+      assert(!hasClearingRefreshCookie(failed), 'Transient lookup failure must not clear the refresh cookie');
+      const tokenDoc = await RefreshToken.findOne({ tokenId: refreshPayload.jti });
+      assert(tokenDoc && tokenDoc.isRevoked === false, 'Transient lookup failure must not claim or revoke the token');
+
+      const retry = await session.agent
+        .post('/api/v1/auth/refresh')
+        .set('origin', ORIGIN)
+        .set('x-csrf-token', session.csrfToken)
+        .expect(200);
+      assert(typeof retry.body.data.accessToken === 'string', 'Retry with the same cookie must succeed');
+    });
+
     await runTest('Reusing an old refresh cookie revokes the family', async () => {
       const user = await createUser('reuse-cookie@cookie-test.edu');
       const session = await loginAgent(user.email);

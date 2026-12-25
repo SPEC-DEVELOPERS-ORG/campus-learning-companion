@@ -122,6 +122,22 @@ export function assertDatabaseState({ universityCount, userCount, seedMode }) {
   }
 }
 
+export function formatUniversityIdLine(university) {
+  return `University ID (${university.name}): ${university._id.toString()}`;
+}
+
+export function formatCreatedAccountCredentialLines(result, password) {
+  if (!result?.created) {
+    return [];
+  }
+
+  const accountType = result.user.role === 'admin' ? 'Admin' : 'Student';
+  return [
+    `New ${accountType} account: ${result.user.email}`,
+    `  Password: ${password}`,
+  ];
+}
+
 async function seed() {
   try {
     const { mongoUri: dbUri, host, dbName: targetDbName, seedMode } = resolveSeedTarget({
@@ -209,6 +225,8 @@ async function seed() {
     );
 
     const jimmaUniversity = universities[0];
+    console.log(formatUniversityIdLine(jimmaUniversity));
+    const fixturePassword = 'Password123!';
 
     async function ensureFixtureUser(fixture) {
       if (seedMode === 'continue') {
@@ -227,37 +245,28 @@ async function seed() {
     // Create test users
     const testUserResult = await ensureFixtureUser({
       email: 'test@gmail.com',
-      password: 'Password123!', // Will be hashed automatically
+      password: fixturePassword, // Will be hashed automatically
       fullName: 'Test User',
       universityId: jimmaUniversity._id,
       role: 'student',
       emailVerified: true, // Skip verification for dev
     });
     console.log(`✅ Ensured test user: ${testUserResult.user.email}`);
+    for (const line of formatCreatedAccountCredentialLines(testUserResult, fixturePassword)) {
+      console.log(line);
+    }
 
     const testAdminResult = await ensureFixtureUser({
       email: 'admin@gmail.com',
-      password: 'Password123!',
+      password: fixturePassword,
       fullName: 'Test Admin',
       universityId: jimmaUniversity._id,
       role: 'admin',
       emailVerified: true,
     });
     console.log(`✅ Ensured test admin: ${testAdminResult.user.email}`);
-
-    // Print default passwords only for accounts that were newly created.
-    const createdAccounts = [testUserResult, testAdminResult].filter((r) => r.created);
-    if (createdAccounts.length > 0) {
-      console.log('\n📋 TEST CREDENTIALS (newly created accounts only):');
-      console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      console.log('University ID:', jimmaUniversity._id.toString());
-      console.log('University Name:', jimmaUniversity.name);
-      for (const { user } of createdAccounts) {
-        console.log(`${user.role === 'admin' ? 'Admin' : 'Student'} Account:`);
-        console.log(`  Email: ${user.email}`);
-        console.log('  Password: Password123!');
-      }
-      console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
+    for (const line of formatCreatedAccountCredentialLines(testAdminResult, fixturePassword)) {
+      console.log(line);
     }
 
     await mongoose.disconnect();

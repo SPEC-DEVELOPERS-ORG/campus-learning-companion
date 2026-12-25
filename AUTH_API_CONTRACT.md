@@ -832,7 +832,7 @@ Get a user's public profile. The authenticated user's own profile is served by `
 
 `code` is required for recovery-code regeneration and must be a current TOTP code; recovery codes cannot authorize regeneration. `code` or `recoveryCode` is required for MFA verification and disable. Recovery codes are returned once and are stored only as hashes. An administrator relying only on recovery codes can disable MFA and re-enroll rather than replace the set.
 
-`POST /auth/mfa/disable` accepts either a Bearer session or a login-issued MFA temp token (`mfaToken` in the body, no Bearer required). The temp-token path validates token version, active university, verified email, Admin role, active MFA, and password before consuming a TOTP step or recovery code. Disabling increments `tokenVersion` and revokes all sessions, which also invalidates the temp token.
+`POST /auth/mfa/disable` accepts either a Bearer session or a login-issued MFA temp token (`mfaToken` in the body, no Bearer required). When using the temp token, omit the `Authorization` header even if an older access token remains in memory (for example, `skipAuth: true` in the API client below); otherwise the optional auth middleware will try that Bearer token first. The temp-token path validates token version, active university, verified email, Admin role, active MFA, and password before consuming a TOTP step or recovery code. Disabling increments `tokenVersion` and revokes all sessions, which also invalidates the temp token.
 
 Cookie attributes:
 - `refreshToken`: `HttpOnly`; `Path=/api/v1/auth`; `SameSite=Lax` in development and `SameSite=None; Secure` in production; expiry follows the refresh token.
@@ -961,11 +961,19 @@ const api = axios.create({
 
 api.interceptors.request.use((config) => {
   const accessToken = getAccessToken(); // from context/state
-  if (accessToken) {
+  if (accessToken && !config.skipAuth) {
     config.headers.Authorization = `Bearer ${accessToken}`;
   }
   return config;
 });
+
+// MFA temp-token requests skip the Bearer header (for example, when an older
+// access token is still held in memory while MFA is being disabled).
+await api.post(
+  '/auth/mfa/disable',
+  { mfaToken, password, recoveryCode },
+  { skipAuth: true }
+);
 
 const CSRF_RETRY_CODES = new Set(['CSRF_TOKEN_INVALID', 'CSRF_TOKEN_MISSING']);
 

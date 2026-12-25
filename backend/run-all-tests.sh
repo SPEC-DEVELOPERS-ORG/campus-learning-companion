@@ -138,6 +138,7 @@ run_suite "Test Database Guard Tests" node src/shared/utils/testDatabaseGuard.te
 run_suite "Test Database Guard Integration Tests" node src/modules/auth/testDatabaseGuard.integration.test.js
 run_suite "Signing Secret Validation Tests" node src/config/env.test.js
 run_suite "Seed Safety Tests" node seed-dev.test.js
+run_suite "Auth Contract Documentation Tests" node src/modules/auth/auth.contract.test.js
 run_suite "Role Middleware Tests" node src/shared/middleware/role.middleware.test.js
 run_suite "Auth Security Integration Tests" node src/modules/auth/auth.security.integration.test.js
 run_suite "Auth Activity Integration Tests" node src/modules/auth/auth.activity.integration.test.js

@@ -89,9 +89,13 @@ let testUniversityId;
     await test11i_ForgotPassword_OverlappingFailedDeliveriesKeepLastDeliveredToken();
     await test11j_ResendVerification_OverlappingFailedDeliveriesKeepLastDeliveredToken();
     await test11k_ForgotPassword_LogsRollbackFailuresAndKeepsGenericResponse();
+    await test11l_ResendVerification_ReturnsNoTokenWhenActivationFails();
+    await test11m_ForgotPassword_ReturnsNoTokenWhenActivationFails();
     await test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens();
     await test12b_RefreshClaimRace_DisableMfaWithoutMfaEnabledRevokesFamily();
     await test12c_RecoveryCodeRegenerationRace_DoesNotOverwriteReenrolledCodes();
+    await test12d_StaleMfaChallenge_CannotConsumeTotpAfterTokenVersionChange();
+    await test12e_RecoveryCodeRegeneration_IgnoresPendingSecretState();
     await test13_VerifyAccessToken_DecodesValidToken();
     await test14_TokenRotation_MaintainsSameFamily();
 
@@ -1168,6 +1172,117 @@ let testUniversityId;
     });
   }
 
+  async function test11l_ResendVerification_ReturnsNoTokenWhenActivationFails() {
+    await runTest(
+      'Test 11l: ResendVerification returns no token when activation no longer matches',
+      async () => {
+        const email = 'test11l@university.edu';
+        const password = 'SecurePass123!';
+        await User.deleteMany({ email });
+
+        const { verificationToken: firstToken } = await authService.register({
+          email,
+          password,
+          fullName: 'Activation Race User',
+          universityId: testUniversityId.toString(),
+        });
+
+        const raced = await authService.resendVerification({
+          email,
+          universityId: testUniversityId.toString(),
+          deliver: async () => {
+            await authService.verifyEmail(firstToken, { password });
+            return { success: true };
+          },
+        });
+
+        if (raced.verificationToken !== null) {
+          throw new Error('Undeliverable verification token must not be returned');
+        }
+
+        const stored = await User.findOne({ email }).select(
+          '+emailVerificationToken +emailVerificationPendingToken'
+        );
+        if (stored.emailVerificationToken) {
+          throw new Error('No stale verification token may remain active');
+        }
+        if (stored.emailVerificationPendingToken) {
+          throw new Error('No stale pending verification token may remain');
+        }
+
+        await User.deleteMany({ email });
+      }
+    );
+  }
+
+  async function test11m_ForgotPassword_ReturnsNoTokenWhenActivationFails() {
+    await runTest(
+      'Test 11m: ForgotPassword returns no token when activation no longer matches',
+      async () => {
+        const email = 'test11m@university.edu';
+        const password = 'SecurePass123!';
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+
+        const { verificationToken } = await authService.register({
+          email,
+          password,
+          fullName: 'Reset Activation Race User',
+          universityId: testUniversityId.toString(),
+        });
+        await authService.verifyEmail(verificationToken, { password });
+
+        const first = await authService.forgotPassword({
+          email,
+          universityId: testUniversityId.toString(),
+          deliver: async () => ({ success: true }),
+        });
+        if (!first.resetToken) throw new Error('First reset token should be delivered');
+
+        let raced;
+        try {
+          raced = await authService.forgotPassword({
+            email,
+            universityId: testUniversityId.toString(),
+            deliver: async () => {
+              await authService.resetPassword({
+                token: first.resetToken,
+                newPassword: 'RacedResetPass123!',
+              });
+              return { success: true };
+            },
+          });
+        } finally {
+          await RefreshToken.deleteMany({});
+        }
+
+        if (raced.resetToken !== null) {
+          throw new Error('Undeliverable reset token must not be returned');
+        }
+
+        const stored = await User.findOne({ email }).select(
+          '+passwordResetToken +passwordResetPendingToken'
+        );
+        if (stored.passwordResetToken) {
+          throw new Error('No stale reset token may remain active');
+        }
+        if (stored.passwordResetPendingToken) {
+          throw new Error('No stale pending reset token may remain');
+        }
+
+        const loginResult = await authService.login({
+          email,
+          password: 'RacedResetPass123!',
+          universityId: testUniversityId.toString(),
+        });
+        if (!loginResult.accessToken) throw new Error('Completed reset must remain usable');
+
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+      }
+    );
+  }
+
   async function test12_ResetPassword_UpdatesPassword_AndRevokesAllTokens() {
     await runTest('Test 12: ResetPassword updates password and revokes all tokens', async () => {
       await User.deleteMany({ email: 'test12@university.edu' });
@@ -1382,7 +1497,6 @@ let testUniversityId;
           if (
             !paused &&
             filter?.mfaEnabled === true &&
-            filter?.mfaPendingSecret === null &&
             filter?.mfaSecret !== undefined &&
             Object.prototype.hasOwnProperty.call(update?.$set || {}, 'mfaRecoveryCodes')
           ) {
@@ -1472,6 +1586,173 @@ let testUniversityId;
         await User.deleteMany({ email });
         await RefreshToken.deleteMany({});
         await RefreshTokenFamily.deleteMany({});
+      }
+    );
+  }
+
+  async function test12d_StaleMfaChallenge_CannotConsumeTotpAfterTokenVersionChange() {
+    await runTest(
+      'Test 12d: stale MFA challenge cannot consume a TOTP code after tokenVersion changes',
+      async () => {
+        const email = 'test12d@university.edu';
+        const password = 'SecurePass123!';
+        const secret = generateTotpSecret();
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+        await RefreshTokenFamily.deleteMany({});
+
+        const originalFindOneAndUpdate = User.findOneAndUpdate;
+        let enteredResolve;
+        let releaseResolve;
+        const entered = new Promise((resolve) => {
+          enteredResolve = resolve;
+        });
+        const release = new Promise((resolve) => {
+          releaseResolve = resolve;
+        });
+
+        try {
+          const { user, verificationToken } = await authService.register({
+            email,
+            password,
+            fullName: 'Stale MFA Challenge Admin',
+            universityId: testUniversityId.toString(),
+          });
+          await authService.verifyEmail(verificationToken, { password });
+
+          await User.updateOne(
+            { _id: user.id },
+            {
+              $set: {
+                role: 'admin',
+                mfaEnabled: true,
+                mfaSecret: encryptMfaSecret(secret),
+                mfaEnabledAt: new Date(),
+                mfaLastUsedTimeStep: -1,
+              },
+            }
+          );
+
+          const now = Date.now();
+          const code = generateTotp(secret, { time: now });
+          const challenge = await authService.login({
+            email,
+            password,
+            universityId: testUniversityId.toString(),
+          });
+          if (!challenge.mfaToken) throw new Error('Admin login must issue an MFA challenge');
+
+          let paused = false;
+          User.findOneAndUpdate = async function (filter, update, options) {
+            if (
+              !paused &&
+              Object.prototype.hasOwnProperty.call(update?.$set || {}, 'mfaLastUsedTimeStep')
+            ) {
+              paused = true;
+              enteredResolve();
+              await release;
+            }
+            return originalFindOneAndUpdate.call(this, filter, update, options);
+          };
+
+          const attempt = authService
+            .verifyMfaLogin({ mfaToken: challenge.mfaToken, code })
+            .then((value) => ({ status: 'fulfilled', value }))
+            .catch((error) => ({ status: 'rejected', error }));
+
+          await entered;
+          await User.updateOne({ _id: user.id }, { $inc: { tokenVersion: 1 } });
+          releaseResolve();
+
+          const outcome = await attempt;
+          if (outcome.status !== 'rejected') {
+            throw new Error('Stale MFA challenge must not complete after tokenVersion changes');
+          }
+
+          const stored = await User.findById(user.id).select('+mfaLastUsedTimeStep');
+          if (stored.mfaLastUsedTimeStep !== -1) {
+            throw new Error('Stale MFA challenge must not consume the TOTP time step');
+          }
+
+          const freshChallenge = await authService.login({
+            email,
+            password,
+            universityId: testUniversityId.toString(),
+          });
+          const verified = await authService.verifyMfaLogin({
+            mfaToken: freshChallenge.mfaToken,
+            code,
+          });
+          if (!verified.accessToken) {
+            throw new Error('The unconsumed TOTP code must remain usable with a fresh challenge');
+          }
+        } finally {
+          User.findOneAndUpdate = originalFindOneAndUpdate;
+          releaseResolve?.();
+          await User.deleteMany({ email });
+          await RefreshToken.deleteMany({});
+          await RefreshTokenFamily.deleteMany({});
+        }
+      }
+    );
+  }
+
+  async function test12e_RecoveryCodeRegeneration_IgnoresPendingSecretState() {
+    await runTest(
+      'Test 12e: recovery-code regeneration ignores unrelated pending-secret state',
+      async () => {
+        const email = 'test12e@university.edu';
+        const password = 'SecurePass123!';
+        const oldRecoveryCode = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE';
+        const secret = generateTotpSecret();
+        await User.deleteMany({ email });
+
+        try {
+          const { user, verificationToken } = await authService.register({
+            email,
+            password,
+            fullName: 'Recovery Regeneration Admin',
+            universityId: testUniversityId.toString(),
+          });
+          await authService.verifyEmail(verificationToken, { password });
+
+          await User.updateOne(
+            { _id: user.id },
+            {
+              $set: {
+                role: 'admin',
+                mfaEnabled: true,
+                mfaSecret: encryptMfaSecret(secret),
+                mfaPendingSecret: encryptMfaSecret(generateTotpSecret()),
+                mfaEnabledAt: new Date(),
+                mfaLastUsedTimeStep: -1,
+                mfaRecoveryCodes: [hashRecoveryCode(oldRecoveryCode)],
+              },
+            }
+          );
+
+          const result = await authService.regenerateMfaRecoveryCodes({
+            userId: user.id.toString(),
+            password,
+            code: generateTotp(secret),
+          });
+
+          if (!Array.isArray(result.recoveryCodes) || result.recoveryCodes.length !== 10) {
+            throw new Error('Recovery-code regeneration must return ten new codes');
+          }
+
+          const stored = await User.findById(user.id).select('+mfaRecoveryCodes');
+          if (stored.mfaRecoveryCodes.includes(hashRecoveryCode(oldRecoveryCode))) {
+            throw new Error('Old recovery code must be replaced');
+          }
+          const expectedHashes = result.recoveryCodes.map(hashRecoveryCode).sort();
+          const storedHashes = [...stored.mfaRecoveryCodes].sort();
+          if (JSON.stringify(storedHashes) !== JSON.stringify(expectedHashes)) {
+            throw new Error('New recovery-code hashes must be stored');
+          }
+        } finally {
+          await User.deleteMany({ email });
+        }
       }
     );
   }
