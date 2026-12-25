@@ -2400,7 +2400,9 @@ function createHttpTestApp(serviceOverrides = {}) {
   });
   app.use(
     '/api/v1/requests',
-    createRequestRouter(createRequestController(controlledService))
+    createRequestRouter(createRequestController(controlledService), {
+      authMiddleware: (_req, _res, next) => next(),
+    })
   );
   app.use(errorHandler);
 
@@ -2408,7 +2410,7 @@ function createHttpTestApp(serviceOverrides = {}) {
 }
 
 describe('Module 5 — Request Center HTTP Route Integration Tests', () => {
-  it('mounts /api/v1/requests on real app.js, fails closed without req.user, and leaves unrelated routes alone', async () => {
+  it('mounts /api/v1/requests on real app.js, fails closed without a JWT, and leaves unrelated routes alone', async () => {
     await withHttpServer(realApp, async (baseUrl) => {
       const health = await requestHttp(baseUrl, '/health');
       assert.equal(health.status, 200);
@@ -2427,7 +2429,7 @@ describe('Module 5 — Request Center HTTP Route Integration Tests', () => {
         assert.equal(res.status, 401, `${method} ${path} should fail closed with 401`);
         assert.deepEqual(res.json, {
           success: false,
-          error: { code: 'UNAUTHENTICATED', message: 'Authentication required' },
+          error: { code: 'MISSING_ACCESS_TOKEN', message: 'Access token is required' },
         });
       }
 

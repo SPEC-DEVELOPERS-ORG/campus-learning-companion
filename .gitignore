@@ -27,5 +27,6 @@ Thumbs.db
 .idea/
 
 # Runtime / temporary
+nohup.out
 uploads/
 tmp/

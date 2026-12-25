@@ -38,10 +38,11 @@ export function rejectClientUniversityId(req, _res, next) {
 /**
  * Create the Request Center router (/api/v1/requests).
  */
-export function createRequestRouter(controller = requestController) {
+export function createRequestRouter(controller = requestController, options = {}) {
   const router = Router();
+  const authenticate = options.authMiddleware || authMiddleware;
 
-  router.use(authMiddleware, rejectClientUniversityId, universityScopeMiddleware);
+  router.use(authenticate, rejectClientUniversityId, universityScopeMiddleware);
 
   router.get('/', validate(requestValidation.listRequests), controller.listRequests);
   router.get('/similar', validate(requestValidation.checkSimilar), controller.checkSimilar);

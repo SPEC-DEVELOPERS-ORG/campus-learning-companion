@@ -16,7 +16,6 @@ import {
   createAcademicRouter,
   rejectDeferredUniversityCreation,
 } from '../src/modules/academic/academic.routes.js';
-import { authMiddleware } from '../src/shared/middleware/auth.middleware.js';
 import { universityScopeMiddleware } from '../src/shared/middleware/universityScope.middleware.js';
 import { requireRole } from '../src/shared/middleware/role.middleware.js';
 import { validate } from '../src/shared/middleware/validate.middleware.js';
@@ -66,7 +65,12 @@ function createTestApp() {
     }
     next();
   });
-  app.use('/api/v1', createAcademicRouter(createRecordingController()));
+  app.use(
+    '/api/v1',
+    createAcademicRouter(createRecordingController(), {
+      authMiddleware: (_req, _res, next) => next(),
+    })
+  );
   app.use((err, _req, res, _next) => {
     res.status(err.statusCode || 500).json({
       success: false,
@@ -2470,7 +2474,7 @@ describe('Module 2 — Academic Structure (Unit Tests)', () => {
     });
 
     const router = express.Router();
-    router.use(authMiddleware, universityScopeMiddleware);
+    router.use((_req, _res, next) => next(), universityScopeMiddleware);
     router.patch(
       '/requests/:id',
       validate(

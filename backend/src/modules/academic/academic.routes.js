@@ -53,10 +53,11 @@ export function rejectClientUniversityId(req, _res, next) {
 /**
  * Create the Academic Structure router (/api/v1/{universities,departments,courses,curriculum,terms}).
  */
-export function createAcademicRouter(controller = academicController) {
+export function createAcademicRouter(controller = academicController, options = {}) {
   const router = Router();
+  const authenticate = options.authMiddleware || authMiddleware;
 
-  router.use(authMiddleware, rejectClientUniversityId, universityScopeMiddleware);
+  router.use(authenticate, rejectClientUniversityId, universityScopeMiddleware);
 
   // Universities
   router.get(

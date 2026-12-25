@@ -3,10 +3,15 @@ import { HTTP_STATUS } from '../constants/statusCodes.js';
 
 /**
  * Zod request validation middleware.
+ *
+ * Validates req.body, req.query, and req.params against a Zod schema.
  * Accepts a Zod schema shaped as { body?, query?, params? } and validates
  * each present segment, attaching parsed values to req.validated.
  *
- * @param {import('zod').ZodTypeAny} schema
+ * On validation error, returns AppError with 400 status and first error detail.
+ *
+ * @param {import('zod').ZodTypeAny} schema - Zod schema to validate against
+ * @returns {Function} Express middleware
  */
 export function validate(schema) {
   return (req, _res, next) => {
