@@ -5,6 +5,108 @@ import { TextField } from '../../../shared/components/TextField.jsx';
 import { StatusBanner } from '../../../shared/components/StatusBanner.jsx';
 import { validateEmail, validatePassword } from '../../../shared/utils/validation.js';
 import '../../../shared/components/form.css';
+import './login.css';
+
+// Inline SVG icons (the project has no icon library dependency).
+function UniversityBadgeIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="15"
+      height="15"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3L2 8l10 5 10-5-10-5z" />
+      <path d="M6 10.5v5c0 1.66 2.69 3 6 3s6-1.34 6-3v-5" />
+    </svg>
+  );
+}
+
+function AcademicIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 1-3 3H2z" />
+      <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 0 3 3h7a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3z" />
+    </svg>
+  );
+}
+
+function CollaborationIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+      <circle cx="9" cy="7" r="4" />
+      <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+    </svg>
+  );
+}
+
+function ServicesIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+      <rect x="14" y="3" width="7" height="7" rx="1.5" />
+      <rect x="14" y="14" width="7" height="7" rx="1.5" />
+      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+    </svg>
+  );
+}
+
+function SignInIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+      <polyline points="10 17 15 12 10 7" />
+      <line x1="15" y1="12" x2="3" y2="12" />
+    </svg>
+  );
+}
 
 export function LoginPage() {
   const [values, setValues] = useState({ email: '', password: '' });
@@ -38,75 +140,163 @@ export function LoginPage() {
   }
 
   return (
-    <div className="auth-card">
-      <div className="auth-card-header">
-        <p className="eyebrow">Account</p>
-        <h1 className="auth-card-title">Log in</h1>
-        <p className="auth-card-subtitle">Access your NEXORA account.</p>
+    <div className="login-shell">
+      {/* Subtle geometric background decoration isolated from scroll/layout flow */}
+      <div className="login-backdrop" aria-hidden="true">
+        <span className="login-glow login-glow-left" />
+        <span className="login-glow login-glow-right" />
+        <span className="login-ring login-ring-outer" />
+        <span className="login-ring login-ring-inner" />
+        <span className="login-arc" />
       </div>
 
-      {submitState === 'ready' ? (
-        <StatusBanner
-          variant="info"
-          title="Form validated (UI preview)"
-          message="Sign-in is not connected yet. No account was signed in. Backend authentication will be connected after contract confirmation."
-        />
-      ) : null}
+      <div className="login-container">
+        {/* Left welcome section: Jimma University branding, headline,
+            supporting text, and compact benefit rows. */}
+        <section className="login-intro" aria-labelledby="login-intro-heading">
+          <div className="login-intro-content">
+            <p className="login-intro-badge">
+              <span className="login-intro-badge-icon" aria-hidden="true">
+                <UniversityBadgeIcon />
+              </span>
+              <span>Jimma University</span>
+            </p>
 
-      {submitState === 'invalid' ? (
-        <StatusBanner
-          variant="error"
-          title="Check the form"
-          message="Please fix the highlighted fields and try again."
-        />
-      ) : null}
+            <h1 id="login-intro-heading" className="login-intro-title">
+              Welcome to NEXORA.
+            </h1>
 
-      <form className="form" onSubmit={handleSubmit} noValidate>
-        <TextField
-          id="login-email"
-          label="University email"
-          type="email"
-          name="email"
-          value={values.email}
-          onChange={handleChange}
-          placeholder="name@university.edu.et"
-          autoComplete="email"
-          required
-          error={errors.email}
-          hint="Use the university email associated with your account."
-        />
+            <p className="login-intro-lead">
+              Your unified campus companion for learning, resources, and academic life.
+            </p>
 
-        <PasswordField
-          id="login-password"
-          label="Password"
-          name="password"
-          value={values.password}
-          onChange={handleChange}
-          autoComplete="current-password"
-          required
-          error={errors.password}
-          hint="Password rules shown here are provisional UI checks only."
-        />
+            <ul className="login-benefits">
+              <li className="login-benefit">
+                <span className="login-benefit-icon" aria-hidden="true">
+                  <AcademicIcon />
+                </span>
+                <span>Academic resources and learning materials.</span>
+              </li>
+              <li className="login-benefit">
+                <span className="login-benefit-icon" aria-hidden="true">
+                  <CollaborationIcon />
+                </span>
+                <span>Campus requests and student collaboration.</span>
+              </li>
+              <li className="login-benefit">
+                <span className="login-benefit-icon" aria-hidden="true">
+                  <ServicesIcon />
+                </span>
+                <span>Connected university services.</span>
+              </li>
+            </ul>
 
-        <div className="auth-inline-link">
-          <Link to="/forgot-password">Forgot password?</Link>
-        </div>
+            <Link to="/" className="login-back-link">
+              ← Back to home
+            </Link>
+          </div>
+        </section>
 
-        <div className="form-actions">
-          <button type="submit" className="button button-primary button-block">
-            Log in
-          </button>
-        </div>
+        {/* Right login section: prominent white card with curved royal-blue cap. */}
+        <section className="login-panel" aria-label="Sign in">
+          <div className="login-card">
+            <div className="login-card-cap" aria-hidden="true">
+              <svg
+                className="login-card-wave"
+                viewBox="0 0 420 76"
+                preserveAspectRatio="none"
+              >
+                <path
+                  d="M0 0H420V60C342 36 276 28 210 28C144 28 78 36 0 60V0Z"
+                  fill="url(#nexora-cap-gradient)"
+                />
+                <defs>
+                  <linearGradient id="nexora-cap-gradient" x1="0" y1="0" x2="420" y2="76">
+                    <stop offset="0%" stopColor="#0824a8" />
+                    <stop offset="50%" stopColor="#1646e6" />
+                    <stop offset="100%" stopColor="#0a2ec0" />
+                  </linearGradient>
+                </defs>
+              </svg>
+            </div>
 
-        <p className="form-note">
-          UI preview only: this form does not sign you in or contact the backend.
-        </p>
-      </form>
+            <div className="login-card-body">
+              <div className="login-card-header">
+                {/* Circular placeholder monogram: no verified Jimma University
+                    logo asset is present in this repository. */}
+                <div className="login-logo-ring" aria-hidden="true">
+                  <span className="login-logo">JU</span>
+                </div>
+                <p className="login-card-brand">NEXORA</p>
+                <p className="login-subtitle">Sign in to your campus account.</p>
+              </div>
 
-      <div className="auth-links">
-        <p>
-          Need an account? <Link to="/register">Create one</Link>
-        </p>
+              {submitState === 'ready' ? (
+                <StatusBanner
+                  variant="info"
+                  title="Form validated (UI preview)"
+                  message="Sign-in is not connected yet. No account was signed in. Backend authentication will be connected after contract confirmation."
+                />
+              ) : null}
+
+              {submitState === 'invalid' ? (
+                <StatusBanner
+                  variant="error"
+                  title="Check the form"
+                  message="Please fix the highlighted fields and try again."
+                />
+              ) : null}
+
+              <form className="form login-form" onSubmit={handleSubmit} noValidate>
+                <TextField
+                  id="login-email"
+                  label="University email"
+                  type="email"
+                  name="email"
+                  value={values.email}
+                  onChange={handleChange}
+                  placeholder="name@university.edu.et"
+                  autoComplete="email"
+                  required
+                  error={errors.email}
+                  hint="Use the university email associated with your account."
+                />
+
+                <PasswordField
+                  id="login-password"
+                  label="Password"
+                  name="password"
+                  value={values.password}
+                  onChange={handleChange}
+                  placeholder="Enter your password"
+                  autoComplete="current-password"
+                  required
+                  error={errors.password}
+                  hint="Password rules shown here are provisional UI checks only."
+                />
+
+                <div className="auth-inline-link">
+                  <Link to="/forgot-password">Forgot password?</Link>
+                </div>
+
+                <button type="submit" className="login-button">
+                  <SignInIcon />
+                  <span>Sign in</span>
+                </button>
+              </form>
+
+              <p className="form-note">
+                UI preview only: this form does not sign you in or contact the backend.
+              </p>
+
+              <div className="auth-links">
+                <p>
+                  Need an account? <Link to="/register">Create one</Link>
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   );

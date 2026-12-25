@@ -11,6 +11,10 @@ import { ResetPasswordPage } from '../features/auth/pages/ResetPasswordPage.jsx'
 import { HomePage } from '../features/auth/pages/HomePage.jsx';
 import { ProfilePage } from '../features/profile/pages/ProfilePage.jsx';
 import { NotFoundPage } from '../features/auth/pages/NotFoundPage.jsx';
+import { RequestsListPage } from '../features/requests/pages/RequestsListPage.jsx';
+import { RequestDetailsPage } from '../features/requests/pages/RequestDetailsPage.jsx';
+import { CreateRequestPage } from '../features/requests/pages/CreateRequestPage.jsx';
+import { EditRequestPage } from '../features/requests/pages/EditRequestPage.jsx';
 
 export const appRoutes = [
   {
@@ -20,7 +24,14 @@ export const appRoutes = [
       { path: '/profile/:id', element: createElement(ProfilePage) },
       {
         element: createElement(ProtectedRoute),
-        children: [{ path: '/profile', element: createElement(ProfilePage) }],
+        children: [
+          { path: '/profile', element: createElement(ProfilePage) },
+          { path: '/requests', element: createElement(RequestsListPage) },
+          // Static segment first: `/requests/create` must never be treated as a request id.
+          { path: '/requests/create', element: createElement(CreateRequestPage) },
+          { path: '/requests/:id', element: createElement(RequestDetailsPage) },
+          { path: '/requests/:id/edit', element: createElement(EditRequestPage) },
+        ],
       },
       { path: '/home', element: createElement(Navigate, { to: '/', replace: true }) },
     ],

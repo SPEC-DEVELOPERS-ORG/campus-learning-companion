@@ -1,0 +1,526 @@
+/* ============================================================
+   NEXORA homepage styles — strictly scoped to HomePage.
+   Visual identity: deep navy & royal blue university portal.
+   ============================================================ */
+
+.home-page {
+  --home-navy: #040d3a;
+  --home-deep: #091d78;
+  --home-royal: #1443de;
+  --home-royal-dark: #0e33b8;
+  --home-ink: #0d1b3e;
+  --home-muted: #566476;
+
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+/* ---------- Hero ---------- */
+.home-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 20px;
+  padding: var(--space-6) var(--space-5);
+  background:
+    radial-gradient(640px 420px at 88% 12%, rgba(56, 112, 255, 0.36), transparent 65%),
+    radial-gradient(520px 360px at 8% 92%, rgba(16, 54, 196, 0.35), transparent 64%),
+    linear-gradient(128deg, var(--home-navy) 0%, var(--home-deep) 52%, #113ccf 100%);
+  color: #ffffff;
+  box-shadow: 0 22px 48px rgba(6, 19, 71, 0.2);
+}
+
+.home-hero-decor {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.home-hero-glow {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(48px);
+}
+
+.home-hero-glow-a {
+  width: 340px;
+  height: 340px;
+  top: -120px;
+  right: -60px;
+  background: rgba(74, 130, 255, 0.32);
+}
+
+.home-hero-glow-b {
+  width: 280px;
+  height: 280px;
+  bottom: -140px;
+  left: -80px;
+  background: rgba(24, 72, 224, 0.34);
+}
+
+.home-hero-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.home-hero-ring-a {
+  width: 440px;
+  height: 440px;
+  right: -130px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.home-hero-ring-b {
+  width: 300px;
+  height: 300px;
+  right: -60px;
+  top: 50%;
+  transform: translateY(-50%);
+  border-color: rgba(255, 255, 255, 0.07);
+}
+
+.home-hero-grid {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-5);
+  align-items: center;
+}
+
+.home-hero-content {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.home-hero-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.38rem 0.85rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(244, 248, 255, 0.96);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.home-hero-title {
+  font-size: clamp(2rem, 5vw, 3.25rem);
+  font-weight: 800;
+  line-height: 1.06;
+  letter-spacing: -0.025em;
+  color: #ffffff;
+  max-width: 14ch;
+}
+
+.home-hero-lead {
+  font-size: clamp(0.975rem, 1.5vw, 1.1rem);
+  line-height: 1.6;
+  color: rgba(232, 239, 255, 0.86);
+  max-width: 50ch;
+}
+
+.home-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-1);
+  width: 100%;
+}
+
+.home-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 46px;
+  padding: 0.65rem 1.25rem;
+  border-radius: 10px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition:
+    background-color var(--transition),
+    border-color var(--transition),
+    transform var(--transition),
+    box-shadow var(--transition);
+}
+
+.home-btn:hover {
+  text-decoration: none;
+}
+
+.home-btn:active {
+  transform: translateY(1px);
+}
+
+.home-btn-primary {
+  background: #ffffff;
+  color: var(--home-royal-dark);
+  box-shadow: 0 8px 20px rgba(4, 13, 58, 0.25);
+}
+
+.home-btn-primary:hover {
+  background: #eef3ff;
+  box-shadow: 0 10px 24px rgba(4, 13, 58, 0.32);
+}
+
+.home-btn-secondary {
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.home-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.52);
+}
+
+.home-btn:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+/* Right-side module status panel inside the hero */
+.home-hero-panel {
+  border-radius: 14px;
+  padding: var(--space-4);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(10px);
+}
+
+.home-hero-panel-label {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(214, 227, 255, 0.85);
+  margin-bottom: var(--space-3);
+}
+
+.home-module-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.home-module-item {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  background: rgba(6, 19, 71, 0.36);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.home-module-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(232, 240, 255, 0.92);
+}
+
+.home-module-icon-active {
+  background: rgba(31, 143, 95, 0.28);
+  color: #a7f3d0;
+}
+
+.home-module-name {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: #ffffff;
+  min-width: 0;
+}
+
+.home-module-pill {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(226, 234, 255, 0.88);
+  white-space: nowrap;
+}
+
+.home-module-pill-live {
+  background: rgba(16, 185, 129, 0.22);
+  color: #a7f3d0;
+}
+
+/* ---------- Status banner wrapper ---------- */
+.home-status .banner {
+  border-radius: 12px;
+  font-size: var(--text-sm);
+}
+
+/* ---------- Shared section header ---------- */
+.home-section {
+  scroll-margin-top: calc(var(--header-height) + var(--space-5));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.home-section-header {
+  max-width: 640px;
+}
+
+.home-section-eyebrow {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--home-royal);
+  margin-bottom: var(--space-2);
+}
+
+.home-section-title {
+  font-size: clamp(1.4rem, 3vw, 1.9rem);
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--home-ink);
+}
+
+.home-section-lead {
+  margin-top: var(--space-2);
+  font-size: var(--text-base);
+  color: var(--home-muted);
+}
+
+/* ---------- Campus services cards ---------- */
+.home-services-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-4);
+}
+
+.home-service-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  padding: var(--space-5);
+  box-shadow: var(--shadow-sm);
+  transition:
+    transform var(--transition),
+    box-shadow var(--transition),
+    border-color var(--transition);
+}
+
+.home-service-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: #c4d2e4;
+}
+
+.home-service-card-live {
+  border-color: #bfd3ff;
+  box-shadow: 0 8px 24px rgba(20, 67, 222, 0.08);
+}
+
+.home-service-card-live:hover {
+  border-color: #8db0ff;
+}
+
+.home-service-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.home-service-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--color-surface-muted);
+  color: #4b5d73;
+}
+
+.home-service-icon-live {
+  background: var(--color-primary-soft);
+  color: var(--home-royal);
+}
+
+.home-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  background: var(--color-surface-muted);
+  color: #526274;
+  white-space: nowrap;
+}
+
+.home-badge-live {
+  background: var(--color-success-bg);
+  color: #166446;
+}
+
+.home-service-kicker {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--home-royal);
+  margin-bottom: 0.35rem;
+}
+
+.home-service-title {
+  font-size: var(--text-lg);
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--home-ink);
+  margin-bottom: var(--space-2);
+}
+
+.home-service-description {
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--home-muted);
+}
+
+.home-service-footer {
+  margin-top: auto;
+  padding-top: var(--space-4);
+}
+
+.home-service-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--home-royal);
+  text-decoration: none;
+}
+
+.home-service-link:hover {
+  color: var(--home-royal-dark);
+  text-decoration: underline;
+}
+
+.home-service-muted {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: #6b7888;
+}
+
+/* ---------- Why NEXORA ---------- */
+.home-why {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 18px;
+  padding: var(--space-5);
+  box-shadow: var(--shadow-sm);
+}
+
+.home-benefits-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-4);
+}
+
+.home-benefit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: var(--space-4);
+  border-radius: 12px;
+  background: var(--color-bg);
+  border: 1px solid #e6ecf4;
+}
+
+.home-benefit-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--color-primary-soft);
+  color: var(--home-royal);
+  margin-bottom: 0.25rem;
+}
+
+.home-benefit-title {
+  font-size: var(--text-base);
+  font-weight: 700;
+  color: var(--home-ink);
+  line-height: 1.3;
+}
+
+.home-benefit-text {
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--home-muted);
+}
+
+/* ---------- Tablet ---------- */
+@media (min-width: 640px) {
+  .home-hero-actions {
+    width: auto;
+  }
+
+  .home-services-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .home-benefits-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* ---------- Desktop ---------- */
+@media (min-width: 960px) {
+  .home-page {
+    gap: var(--space-7);
+  }
+
+  .home-hero {
+    padding: var(--space-7) var(--space-7);
+  }
+
+  .home-hero-grid {
+    grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.85fr);
+    gap: var(--space-7);
+  }
+
+  .home-services-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-5);
+  }
+
+  .home-why {
+    padding: var(--space-6);
+  }
+}
