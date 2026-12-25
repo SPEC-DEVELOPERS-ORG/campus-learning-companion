@@ -1331,7 +1331,11 @@ async function verifyMfaCode(user, { code, recoveryCode }, activityContext = {})
   if (recoveryCode) {
     const hash = hashRecoveryCode(recoveryCode);
     const result = await User.updateOne(
-      { _id: user._id, mfaRecoveryCodes: hash },
+      {
+        _id: user._id,
+        ...buildTokenVersionFilter(user.tokenVersion),
+        mfaRecoveryCodes: hash,
+      },
       { $pull: { mfaRecoveryCodes: hash } }
     );
 
@@ -1586,7 +1590,11 @@ export async function verifyMfaLogin(
     tokenPair = await generateTokenPair(user, deviceInfo, undefined, { mfaVerified: true });
 
     const consumed = await User.updateOne(
-      { _id: user._id, mfaRecoveryCodes: hash },
+      {
+        _id: user._id,
+        ...buildTokenVersionFilter(user.tokenVersion),
+        mfaRecoveryCodes: hash,
+      },
       { $pull: { mfaRecoveryCodes: hash } }
     );
 
@@ -1723,6 +1731,7 @@ export async function disableMfa(
       {
         _id: user._id,
         ...credentialGenerationFilter,
+        ...buildTokenVersionFilter(user.tokenVersion),
         mfaEnabled: true,
         mfaEnabledAt: user.mfaEnabledAt,
         mfaRecoveryCodes: hash,

@@ -45,5 +45,41 @@ test('Auth contract shows interceptor support for skipping Bearer on MFA temp-to
   );
 });
 
+test('Auth contract wraps MFA disable in a function and clears session state after success', () => {
+  const setupStart = contract.indexOf('### API Client Setup');
+  const setupEnd = contract.indexOf('### User Object Normalization', setupStart);
+  assert.ok(setupStart !== -1 && setupEnd > setupStart, 'API client setup example must exist');
+  const setup = contract.slice(setupStart, setupEnd);
+
+  assert.ok(
+    !/^await api\.post\(\s*['"]\/auth\/mfa\/disable['"]/m.test(setup),
+    'MFA disable request must not run at API client setup time'
+  );
+
+  const disableFunction = setup.match(/async function disableMfa[\s\S]*?\n\}/)?.[0];
+  assert.ok(disableFunction, 'MFA disable request must be inside a disableMfa function');
+  assert.ok(
+    disableFunction.includes('/auth/mfa/disable') && disableFunction.includes('skipAuth: true'),
+    'disableMfa function must call the temp-token disable endpoint without a Bearer header'
+  );
+
+  const callIndex = disableFunction.indexOf('/auth/mfa/disable');
+  const clearTokensIndex = disableFunction.indexOf('clearTokens()');
+  const clearAuthStateIndex = disableFunction.indexOf('clearAuthState()');
+  const redirectIndex = disableFunction.indexOf('redirectToLogin()');
+  assert.ok(
+    clearTokensIndex > callIndex,
+    'Successful disable must clear stored tokens after the request'
+  );
+  assert.ok(
+    clearAuthStateIndex > callIndex,
+    'Successful disable must clear signed-in auth state after the request'
+  );
+  assert.ok(
+    redirectIndex > clearAuthStateIndex,
+    'Successful disable must redirect to login after clearing auth state'
+  );
+});
+
 console.log(`\nTotal: ${passed + failed} | Passed: ${passed} | Failed: ${failed}`);
 process.exit(failed > 0 ? 1 : 0);

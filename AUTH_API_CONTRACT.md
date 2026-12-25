@@ -969,11 +969,18 @@ api.interceptors.request.use((config) => {
 
 // MFA temp-token requests skip the Bearer header (for example, when an older
 // access token is still held in memory while MFA is being disabled).
-await api.post(
-  '/auth/mfa/disable',
-  { mfaToken, password, recoveryCode },
-  { skipAuth: true }
-);
+async function disableMfa({ mfaToken, password, recoveryCode }) {
+  const response = await api.post(
+    '/auth/mfa/disable',
+    { mfaToken, password, recoveryCode },
+    { skipAuth: true }
+  );
+
+  clearTokens();
+  clearAuthState();
+  redirectToLogin();
+  return response;
+}
 
 const CSRF_RETRY_CODES = new Set(['CSRF_TOKEN_INVALID', 'CSRF_TOKEN_MISSING']);
 

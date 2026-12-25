@@ -35,6 +35,23 @@ import { generateTotp, generateTotpSecret, hashRecoveryCode } from './totp.js';
 
 let testUniversityId;
 
+async function waitForRaceGate(entered, attempt, label) {
+  const outcome = Promise.resolve(attempt).then(
+    (value) => ({ status: 'fulfilled', value }),
+    (error) => ({ status: 'rejected', error })
+  );
+  const first = await Promise.race([
+    entered.then(() => ({ entered: true })),
+    outcome.then((result) => ({ entered: false, result })),
+  ]);
+
+  if (!first.entered) {
+    const detail =
+      first.result.error?.message || first.result.value?.error?.message || 'resolved';
+    throw new Error(`${label} settled before reaching the race gate (${detail})`);
+  }
+}
+
 // === TEST RUNNER ===
 (async function runTests() {
   let failureCount = 0;
@@ -96,6 +113,8 @@ let testUniversityId;
     await test12c_RecoveryCodeRegenerationRace_DoesNotOverwriteReenrolledCodes();
     await test12d_StaleMfaChallenge_CannotConsumeTotpAfterTokenVersionChange();
     await test12e_RecoveryCodeRegeneration_IgnoresPendingSecretState();
+    await test12f_StaleMfaChallenge_CannotConsumeRecoveryCodeAfterPasswordReset();
+    await test12g_DisableMfa_CannotConsumeRecoveryCodeAfterTokenVersionChange();
     await test13_VerifyAccessToken_DecodesValidToken();
     await test14_TokenRotation_MaintainsSameFamily();
 
@@ -904,7 +923,7 @@ let testUniversityId;
           universityId: testUniversityId.toString(),
           deliver: async () => ({ success: false }),
         });
-        await entered;
+        await waitForRaceGate(entered, pendingForgot, 'forgotPassword');
 
         // Consume the previous reset token and bump tokenVersion while the
         // forgotPassword request is paused before staging its replacement.
@@ -991,7 +1010,7 @@ let testUniversityId;
           return { success: false, error: 'provider down' };
         },
       });
-      await firstStarted;
+      await waitForRaceGate(firstStarted, firstReplacement, 'first forgotPassword replacement');
 
       const secondReplacement = authService.forgotPassword({
         email: 'test11i@university.edu',
@@ -1002,7 +1021,11 @@ let testUniversityId;
           return { success: false, error: 'provider down' };
         },
       });
-      await secondStarted;
+      await waitForRaceGate(
+        secondStarted,
+        secondReplacement,
+        'second forgotPassword replacement'
+      );
 
       releaseFirstResolve();
       const firstResult = await firstReplacement;
@@ -1070,7 +1093,11 @@ let testUniversityId;
           return { success: false, error: 'provider down' };
         },
       });
-      await firstStarted;
+      await waitForRaceGate(
+        firstStarted,
+        firstReplacement,
+        'first resendVerification replacement'
+      );
 
       const secondReplacement = authService.resendVerification({
         email: 'test11j@university.edu',
@@ -1081,7 +1108,11 @@ let testUniversityId;
           return { success: false, error: 'provider down' };
         },
       });
-      await secondStarted;
+      await waitForRaceGate(
+        secondStarted,
+        secondReplacement,
+        'second resendVerification replacement'
+      );
 
       releaseFirstResolve();
       const firstResult = await firstReplacement;
@@ -1396,7 +1427,7 @@ let testUniversityId;
             .then((value) => ({ status: 'fulfilled', value }))
             .catch((error) => ({ status: 'rejected', error }));
 
-          await entered;
+          await waitForRaceGate(entered, refreshPromise, 'refresh');
 
           // At this point refresh has claimed the old token (isRevoked: true)
           // but has not generated its successor.
@@ -1519,7 +1550,11 @@ let testUniversityId;
             .then((value) => ({ status: 'fulfilled', value }))
             .catch((error) => ({ status: 'rejected', error }));
 
-          await entered;
+          await waitForRaceGate(
+            entered,
+            regenerationPromise,
+            'regenerateMfaRecoveryCodes'
+          );
 
           // Old request has verified password/TOTP and observed the old
           // enrollment, but has not persisted its replacement recovery codes.
@@ -1660,7 +1695,7 @@ let testUniversityId;
             .then((value) => ({ status: 'fulfilled', value }))
             .catch((error) => ({ status: 'rejected', error }));
 
-          await entered;
+          await waitForRaceGate(entered, attempt, 'verifyMfaLogin');
           await User.updateOne({ _id: user.id }, { $inc: { tokenVersion: 1 } });
           releaseResolve();
 
@@ -1752,6 +1787,208 @@ let testUniversityId;
           }
         } finally {
           await User.deleteMany({ email });
+        }
+      }
+    );
+  }
+
+  async function test12f_StaleMfaChallenge_CannotConsumeRecoveryCodeAfterPasswordReset() {
+    await runTest(
+      'Test 12f: stale MFA challenge cannot consume a recovery code after password reset',
+      async () => {
+        const email = 'test12f@university.edu';
+        const password = 'SecurePass123!';
+        const recoveryCode = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE';
+        const recoveryHash = hashRecoveryCode(recoveryCode);
+        const secret = generateTotpSecret();
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+        await RefreshTokenFamily.deleteMany({});
+
+        const originalUpdateOne = User.updateOne;
+        let enteredResolve;
+        let releaseResolve;
+        const entered = new Promise((resolve) => {
+          enteredResolve = resolve;
+        });
+        const release = new Promise((resolve) => {
+          releaseResolve = resolve;
+        });
+        let paused = false;
+
+        try {
+          const { user, verificationToken } = await authService.register({
+            email,
+            password,
+            fullName: 'Recovery Race Admin',
+            universityId: testUniversityId.toString(),
+          });
+          await authService.verifyEmail(verificationToken, { password });
+
+          await User.updateOne(
+            { _id: user.id },
+            {
+              $set: {
+                role: 'admin',
+                mfaEnabled: true,
+                mfaSecret: encryptMfaSecret(secret),
+                mfaEnabledAt: new Date(),
+                mfaLastUsedTimeStep: -1,
+                mfaRecoveryCodes: [recoveryHash],
+              },
+            }
+          );
+
+          const challenge = await authService.login({
+            email,
+            password,
+            universityId: testUniversityId.toString(),
+          });
+          if (!challenge.mfaToken) throw new Error('Admin login must issue an MFA challenge');
+
+          const resetRequest = await authService.forgotPassword({
+            email,
+            universityId: testUniversityId.toString(),
+            deliver: async () => ({ success: true }),
+          });
+          if (!resetRequest.resetToken) throw new Error('Reset token must be delivered');
+
+          User.updateOne = async function (filter, update, options) {
+            if (
+              !paused &&
+              filter?.mfaRecoveryCodes === recoveryHash &&
+              update?.$pull?.mfaRecoveryCodes
+            ) {
+              paused = true;
+              enteredResolve();
+              await release;
+            }
+            return originalUpdateOne.call(this, filter, update, options);
+          };
+
+          const attempt = authService
+            .verifyMfaLogin({ mfaToken: challenge.mfaToken, recoveryCode })
+            .then((value) => ({ status: 'fulfilled', value }))
+            .catch((error) => ({ status: 'rejected', error }));
+
+          await waitForRaceGate(entered, attempt, 'verifyMfaLogin');
+          await authService.resetPassword({
+            token: resetRequest.resetToken,
+            newPassword: 'PasswordResetPass123!',
+          });
+          releaseResolve();
+
+          const outcome = await attempt;
+          if (outcome.status !== 'rejected') {
+            throw new Error('Stale MFA challenge must not complete after a password reset');
+          }
+
+          const stored = await User.findById(user.id).select('+mfaRecoveryCodes');
+          if (!stored.mfaRecoveryCodes.includes(recoveryHash)) {
+            throw new Error('Stale MFA challenge must not consume the recovery code');
+          }
+        } finally {
+          User.updateOne = originalUpdateOne;
+          releaseResolve?.();
+          await User.deleteMany({ email });
+          await RefreshToken.deleteMany({});
+          await RefreshTokenFamily.deleteMany({});
+        }
+      }
+    );
+  }
+
+  async function test12g_DisableMfa_CannotConsumeRecoveryCodeAfterTokenVersionChange() {
+    await runTest(
+      'Test 12g: disableMfa cannot consume a recovery code after tokenVersion changes',
+      async () => {
+        const email = 'test12g@university.edu';
+        const password = 'SecurePass123!';
+        const recoveryCode = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE';
+        const recoveryHash = hashRecoveryCode(recoveryCode);
+        const secret = generateTotpSecret();
+        await User.deleteMany({ email });
+        await RefreshToken.deleteMany({});
+        await RefreshTokenFamily.deleteMany({});
+
+        const originalFindOneAndUpdate = User.findOneAndUpdate;
+        let enteredResolve;
+        let releaseResolve;
+        const entered = new Promise((resolve) => {
+          enteredResolve = resolve;
+        });
+        const release = new Promise((resolve) => {
+          releaseResolve = resolve;
+        });
+        let paused = false;
+
+        try {
+          const { user, verificationToken } = await authService.register({
+            email,
+            password,
+            fullName: 'Disable Race Admin',
+            universityId: testUniversityId.toString(),
+          });
+          await authService.verifyEmail(verificationToken, { password });
+
+          await User.updateOne(
+            { _id: user.id },
+            {
+              $set: {
+                role: 'admin',
+                mfaEnabled: true,
+                mfaSecret: encryptMfaSecret(secret),
+                mfaEnabledAt: new Date(),
+                mfaLastUsedTimeStep: -1,
+                mfaRecoveryCodes: [recoveryHash],
+              },
+            }
+          );
+
+          User.findOneAndUpdate = async function (filter, update, options) {
+            if (
+              !paused &&
+              filter?.mfaRecoveryCodes === recoveryHash &&
+              update?.$set?.mfaEnabled === false
+            ) {
+              paused = true;
+              enteredResolve();
+              await release;
+            }
+            return originalFindOneAndUpdate.call(this, filter, update, options);
+          };
+
+          const attempt = authService
+            .disableMfa({
+              userId: user.id.toString(),
+              password,
+              recoveryCode,
+            })
+            .then((value) => ({ status: 'fulfilled', value }))
+            .catch((error) => ({ status: 'rejected', error }));
+
+          await waitForRaceGate(entered, attempt, 'disableMfa');
+          await User.updateOne({ _id: user.id }, { $inc: { tokenVersion: 1 } });
+          releaseResolve();
+
+          const outcome = await attempt;
+          if (outcome.status !== 'rejected') {
+            throw new Error('Stale disableMfa request must not complete after tokenVersion changes');
+          }
+
+          const stored = await User.findById(user.id).select('+mfaRecoveryCodes +mfaEnabled');
+          if (stored.mfaEnabled !== true) {
+            throw new Error('Stale disableMfa request must leave MFA enabled');
+          }
+          if (!stored.mfaRecoveryCodes.includes(recoveryHash)) {
+            throw new Error('Stale disableMfa request must not consume the recovery code');
+          }
+        } finally {
+          User.findOneAndUpdate = originalFindOneAndUpdate;
+          releaseResolve?.();
+          await User.deleteMany({ email });
+          await RefreshToken.deleteMany({});
+          await RefreshTokenFamily.deleteMany({});
         }
       }
     );
