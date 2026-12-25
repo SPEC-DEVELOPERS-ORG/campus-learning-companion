@@ -2,6 +2,9 @@ import { env } from '../../../config/env.js';
 import { buildNexoraMessages } from '../ai.knowledge.js';
 
 export const NVIDIA_MAX_TOKENS = 2048;
+// 2048 output tokens can produce several hundred kilobytes of UTF-8 text.
+// 1 MiB is a local aggregate transport budget for JSON and SSE bodies.
+export const NVIDIA_RESPONSE_MAX_BYTES = 1024 * 1024;
 const NVIDIA_TEMPERATURE = 1;
 const NVIDIA_TOP_P = 0.95;
 
@@ -11,6 +14,7 @@ const PROVIDER_ERROR_NAMES = new Set([
   'NvidiaHttpError',
   'NvidiaResponseValidationError',
   'NvidiaResponseParseError',
+  'NvidiaResponseSizeError',
 ]);
 
 function isProviderError(error) {
@@ -31,6 +35,86 @@ function createAbortError() {
   const error = new Error('The operation was aborted.');
   error.name = 'AbortError';
   return error;
+}
+
+function createResponseSizeError() {
+  return createProviderError(
+    'The NVIDIA API response exceeded the local response-size limit.',
+    'NvidiaResponseSizeError'
+  );
+}
+
+async function cancelResponseBody(response) {
+  try {
+    await response?.body?.cancel?.();
+  } catch {
+    // Ignore cleanup errors for rejected upstream responses.
+  }
+}
+
+function assertContentLengthWithinBudget(response) {
+  const contentLength = response?.headers?.get?.('content-length');
+  if (contentLength === null || contentLength === undefined) return;
+  const parsed = Number(contentLength);
+  if (Number.isFinite(parsed) && parsed > NVIDIA_RESPONSE_MAX_BYTES) {
+    throw createResponseSizeError();
+  }
+}
+
+async function readResponseJsonWithBudget(response, timeoutPromise) {
+  assertContentLengthWithinBudget(response);
+
+  if (
+    (!response.body || typeof response.body.getReader !== 'function') &&
+    typeof response.json === 'function'
+  ) {
+    return Promise.race([response.json(), timeoutPromise]);
+  }
+
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    throw createProviderError(
+      'The NVIDIA API returned an empty or invalid response.',
+      'NvidiaResponseValidationError'
+    );
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let bytes = 0;
+  let text = '';
+
+  try {
+    for (;;) {
+      const { value, done } = await Promise.race([reader.read(), timeoutPromise]);
+      if (done) break;
+      if (!value) continue;
+
+      bytes += value.byteLength;
+      if (bytes > NVIDIA_RESPONSE_MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock?.();
+        throw createResponseSizeError();
+      }
+
+      try {
+        text += decoder.decode(value, { stream: true });
+      } catch {
+        throw createProviderError(
+          'The NVIDIA API returned malformed JSON.',
+          'NvidiaResponseParseError'
+        );
+      }
+    }
+
+    text += decoder.decode();
+    return JSON.parse(text);
+  } finally {
+    try {
+      reader.releaseLock?.();
+    } catch {
+      // Ignore release errors if the reader is already closed.
+    }
+  }
 }
 
 /**
@@ -83,6 +167,9 @@ function createSseFrameParser(onFrame) {
     if (value.startsWith(' ')) {
       value = value.slice(1);
     }
+    if (dataLines.length > 0) {
+      frameLength += 1;
+    }
     frameLength += value.length;
     if (frameLength > MAX_SSE_FRAME_LENGTH) {
       throw createSseLimitError();
@@ -101,7 +188,7 @@ function createSseFrameParser(onFrame) {
       }
 
       if (breakIndex === -1) {
-        if (buffer.length - scanIndex > MAX_SSE_LINE_LENGTH) {
+        if (buffer.length > MAX_SSE_LINE_LENGTH) {
           throw createSseLimitError();
         }
         scanIndex = buffer.length;
@@ -254,12 +341,33 @@ export async function generateAnswer({ question, signal } = {}) {
       abortPromise,
     ]);
 
+    try {
+      assertContentLengthWithinBudget(response);
+    } catch (error) {
+      await cancelResponseBody(response);
+      throw error;
+    }
+
     let payload;
     try {
-      payload = await Promise.race([response.json(), overallTimeout]);
-    } catch {
+      payload = await Promise.race([
+        readResponseJsonWithBudget(response, overallTimeout),
+        overallTimeout,
+        abortPromise,
+      ]);
+    } catch (error) {
       if (didTimeout) {
         throw timeoutError;
+      }
+      await cancelResponseBody(response);
+      if (isProviderError(error)) {
+        throw error;
+      }
+      if (error instanceof SyntaxError) {
+        throw createProviderError(
+          'The NVIDIA API returned malformed JSON.',
+          'NvidiaResponseParseError'
+        );
       }
       throw createProviderError(
         'The NVIDIA API returned malformed JSON.',
@@ -421,6 +529,13 @@ export async function* generateAnswerStream({ question, signal } = {}) {
       );
     }
 
+    try {
+      assertContentLengthWithinBudget(response);
+    } catch (error) {
+      await cancelResponseBody(response);
+      throw error;
+    }
+
     if (!response.body || typeof response.body.getReader !== 'function') {
       throw createProviderError(
         'The NVIDIA API returned an empty or invalid stream.',
@@ -501,6 +616,7 @@ export async function* generateAnswerStream({ question, signal } = {}) {
     });
 
     reader = response.body.getReader();
+    let responseBytes = 0;
 
     while (!sawDone && !streamDone) {
       const { value, done } = await Promise.race([reader.read(), abortPromise]);
@@ -508,6 +624,14 @@ export async function* generateAnswerStream({ question, signal } = {}) {
         streamDone = true;
         break;
       }
+      if (!value) continue;
+
+      responseBytes += value.byteLength;
+      if (responseBytes > NVIDIA_RESPONSE_MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw createResponseSizeError();
+      }
+
       parser.push(decodeChunk(value, { stream: true }));
 
       while (pendingTokens.length > 0) {

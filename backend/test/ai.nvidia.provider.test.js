@@ -5,7 +5,11 @@ import { AppError } from '../src/shared/errors/AppError.js';
 import { aiService } from '../src/modules/ai/ai.service.js';
 import { NEXORA_SYSTEM_PROMPT } from '../src/modules/ai/ai.knowledge.js';
 import { MOCK_ANSWER } from '../src/modules/ai/providers/mock.provider.js';
-import { NVIDIA_MAX_TOKENS, generateAnswer } from '../src/modules/ai/providers/nvidia.provider.js';
+import {
+  NVIDIA_MAX_TOKENS,
+  NVIDIA_RESPONSE_MAX_BYTES,
+  generateAnswer,
+} from '../src/modules/ai/providers/nvidia.provider.js';
 
 const TEST_API_KEY = 'nvapi-test-secret-key-do-not-log';
 const TEST_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
@@ -57,6 +61,63 @@ function configureNvidiaEnv() {
   env.aiApiKey = TEST_API_KEY;
   env.aiTimeoutMs = 1000;
 }
+
+test('nvidia provider rejects JSON responses over the aggregate byte budget', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  configureNvidiaEnv();
+
+  let cancelled = false;
+  globalThis.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('x'.repeat(NVIDIA_RESPONSE_MAX_BYTES + 1)));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  try {
+    await assert.rejects(
+      generateAnswer({ question: TEST_QUESTION }),
+      (error) => error.name === 'NvidiaResponseSizeError'
+    );
+    assert.equal(cancelled, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia provider protects JSON responses without a reliable Content-Length', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  configureNvidiaEnv();
+
+  globalThis.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('x'.repeat(NVIDIA_RESPONSE_MAX_BYTES + 1)));
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  try {
+    await assert.rejects(
+      generateAnswer({ question: TEST_QUESTION }),
+      (error) => error.name === 'NvidiaResponseSizeError'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
 
 test('nvidia provider sends the documented request and extracts the answer', async () => {
   const savedEnv = saveEnv();

@@ -24,9 +24,14 @@ function BrandIcon() {
   );
 }
 
+export function isAiPath(pathname) {
+  const normalized = typeof pathname === 'string' ? pathname.toLowerCase() : '';
+  return Boolean(matchPath('/ai/*', normalized) || matchPath('/ai', normalized));
+}
+
 export function MainLayout() {
   const { pathname } = useLocation();
-  const isAiRoute = Boolean(matchPath('ai', pathname));
+  const isAiRoute = isAiPath(pathname);
   const [aiActions, setAiActions] = useState(null);
 
   const registerAiActions = useCallback((actions) => {

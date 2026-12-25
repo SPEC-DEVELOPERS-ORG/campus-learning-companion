@@ -9,7 +9,10 @@ import {
   MOCK_STREAM_CHUNKS,
   generateAnswerStream as generateMockStream,
 } from '../src/modules/ai/providers/mock.provider.js';
-import { generateAnswerStream as generateNvidiaStream } from '../src/modules/ai/providers/nvidia.provider.js';
+import {
+  NVIDIA_RESPONSE_MAX_BYTES,
+  generateAnswerStream as generateNvidiaStream,
+} from '../src/modules/ai/providers/nvidia.provider.js';
 
 const TEST_API_KEY = 'nvapi-stream-test-key-do-not-log';
 const TEST_BASE_URL = 'https://integrate.api.nvidia.com/v1';
@@ -118,6 +121,59 @@ test('nvidia stream yields multiple tokens and sends a streaming request', async
     assert.equal(body.messages[1].role, 'user');
     assert.equal(body.messages[1].content, TEST_QUESTION);
     assert.equal(body.max_tokens, 2048);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia stream rejects an aggregate response over the byte budget', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  configureNvidiaEnv();
+
+  let cancelled = false;
+  globalThis.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('x'.repeat(NVIDIA_RESPONSE_MAX_BYTES + 1)));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+    );
+
+  try {
+    await assert.rejects(
+      collect(generateNvidiaStream({ question: TEST_QUESTION })),
+      (error) => error.name === 'NvidiaResponseSizeError'
+    );
+    assert.equal(cancelled, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv(savedEnv);
+  }
+});
+
+test('nvidia stream rejects many valid frames that exceed the aggregate budget', async () => {
+  const savedEnv = saveEnv();
+  const originalFetch = globalThis.fetch;
+  configureNvidiaEnv();
+
+  const piece = 'x'.repeat(8192);
+  const frameCount = Math.ceil(NVIDIA_RESPONSE_MAX_BYTES / piece.length) + 2;
+  const frames = Array.from({ length: frameCount }, () => delta(piece));
+
+  globalThis.fetch = async () => sseResponse(splitEvery(sse(frames), 1024));
+
+  try {
+    await assert.rejects(
+      collect(generateNvidiaStream({ question: TEST_QUESTION })),
+      (error) => error.name === 'NvidiaResponseSizeError'
+    );
   } finally {
     globalThis.fetch = originalFetch;
     restoreEnv(savedEnv);
